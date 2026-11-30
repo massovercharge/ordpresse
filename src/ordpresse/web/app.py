@@ -149,9 +149,13 @@ async def enforce_two_zone_boundary_and_auth(request: Request, call_next):
         return await call_next(request)
 
     # Unauthenticated / Self-authenticating LAN routes
+    if path.startswith("/static/"):
+        resp = await call_next(request)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
+
     if (
         path in ("/login", "/logout", "/health")
-        or path.startswith("/static/")
         or path.startswith("/api/books")
         or is_opds_or_lookup
     ):

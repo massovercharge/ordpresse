@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, field
+import hashlib
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -14,7 +15,21 @@ from ordpresse.services.epub_laundry import EpubLaundryService
 from ordpresse.services.goodreads_sync import GoodreadsSyncService
 from ordpresse.services.mirror_prober import MirrorProberService
 
+
+def _compute_static_assets_hash() -> str:
+    static_dir = Path(__file__).parent / "static"
+    h = hashlib.sha256()
+    for p in sorted(static_dir.rglob("*")):
+        if p.is_file() and p.suffix in (".js", ".css"):
+            h.update(p.name.encode("utf-8"))
+            h.update(p.read_bytes())
+    return h.hexdigest()[:10]
+
+
+STATIC_ASSET_VERSION = _compute_static_assets_hash()
+
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+templates.env.globals["static_version"] = STATIC_ASSET_VERSION
 mirror_prober = MirrorProberService()
 laundry_service = EpubLaundryService()
 goodreads_service = GoodreadsSyncService()

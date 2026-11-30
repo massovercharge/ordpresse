@@ -20,8 +20,14 @@ const LEGACY_HASH_MAP = {
     '#koreader-plugin-section': 'tab-devices'
 };
 
+function isValidTab(tabId) {
+    if (VALID_TABS.includes(tabId)) return true;
+    const el = document.getElementById(tabId);
+    return !!(el && el.classList && el.classList.contains('tab-panel'));
+}
+
 function switchTab(tabId, updateHash = true) {
-    if (!VALID_TABS.includes(tabId)) {
+    if (!isValidTab(tabId)) {
         tabId = 'tab-dictionary';
     }
 
@@ -123,7 +129,7 @@ function initTabs() {
         switchTab(LEGACY_HASH_MAP[initialHash], true);
     } else if (initialHash && initialHash.startsWith('#')) {
         const cleanId = initialHash.substring(1);
-        if (VALID_TABS.includes(cleanId)) {
+        if (isValidTab(cleanId)) {
             switchTab(cleanId, false);
         } else {
             switchTab('tab-dictionary', false);
@@ -139,7 +145,7 @@ function initTabs() {
             switchTab(LEGACY_HASH_MAP[hash], false);
         } else if (hash && hash.startsWith('#')) {
             const cleanId = hash.substring(1);
-            if (VALID_TABS.includes(cleanId)) {
+            if (isValidTab(cleanId)) {
                 switchTab(cleanId, false);
             }
         }

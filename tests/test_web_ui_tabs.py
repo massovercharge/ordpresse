@@ -1,9 +1,15 @@
-"""Tests for restructured Web UI tabs and modular routers."""
+"""Tests for restructured Web UI tabs, cache-busting, and JS tab navigation."""
+
+from pathlib import Path
+import re
+import shutil
+import subprocess
 
 import pytest
 from starlette.testclient import TestClient
 
 from ordpresse.web.app import app
+from ordpresse.web.state import STATIC_ASSET_VERSION
 
 
 @pytest.fixture
@@ -45,14 +51,87 @@ def test_index_page_contains_all_five_tabs(auth_client):
     assert archive_pos < html.index('id="books-archive-section"')
     assert archive_pos < html.index('id="goodreads-sync-section"')
 
-    # Script tags for modular JS
-    assert '/static/js/utils.js' in html
-    assert '/static/js/tabs.js' in html
-    assert '/static/js/preview.js' in html
-    assert '/static/js/build.js' in html
-    assert '/static/js/devices.js' in html
-    assert '/static/js/store.js' in html
-    assert '/static/js/admin.js' in html
+    # Script tags for modular JS must include cache-busting version hash
+    for js_file in ("utils.js", "tabs.js", "preview.js", "build.js", "devices.js", "store.js", "admin.js"):
+        assert f"/static/js/{js_file}?v={STATIC_ASSET_VERSION}" in html
+    assert f"/static/css/custom.css?v={STATIC_ASSET_VERSION}" in html
+
+    # Static JS responses must instruct browsers to revalidate
+    js_resp = auth_client.get("/static/js/tabs.js")
+    assert js_resp.status_code == 200
+    assert js_resp.headers.get("cache-control") == "no-cache"
+
+    # Parity check: every tab button target in HTML must exist in tabs.js VALID_TABS
+    targets = re.findall(r'data-target="([^"]+)"', html)
+    assert set(targets) == {"tab-dictionary", "tab-build", "tab-devices", "tab-store", "tab-archive", "tab-admin"}
+    for t in targets:
+        assert f"'{t}'" in js_resp.text
+
+
+def test_tabs_js_switches_to_archive_in_node(auth_client):
+    """Execute tabs.js in Node with DOM shim to verify clicking Bogarkiv activates tab-archive."""
+    if not shutil.which("node"):
+        pytest.skip("node not available")
+
+    resp = auth_client.get("/")
+    assert resp.status_code == 200
+    targets = re.findall(r'data-target="([^"]+)"', resp.text)
+
+    node_script = r"""
+const fs = require('fs');
+const targets = JSON.parse(process.argv[1]);
+const panels = targets.map(id => {
+    const cls = new Set(['tab-panel', 'hidden']);
+    return {
+        id,
+        classList: {
+            add: (...c) => c.forEach(x => cls.add(x)),
+            remove: (...c) => c.forEach(x => cls.delete(x)),
+            contains: (c) => cls.has(c),
+        },
+    };
+});
+const buttons = targets.map(t => {
+    const cls = new Set(['tab-btn']);
+    const attrs = { 'data-target': t };
+    return {
+        getAttribute: (k) => attrs[k] || null,
+        setAttribute: (k, v) => { attrs[k] = String(v); },
+        addEventListener: () => {},
+        classList: {
+            add: (...c) => c.forEach(x => cls.add(x)),
+            remove: (...c) => c.forEach(x => cls.delete(x)),
+            contains: (c) => cls.has(c),
+        },
+    };
+});
+global.window = { location: { hash: '' }, addEventListener: () => {} };
+global.history = { replaceState: () => {} };
+global.document = {
+    getElementById: (id) => panels.find(p => p.id === id) || null,
+    querySelectorAll: (sel) => sel === '.tab-panel' ? panels : (sel === '.tab-btn' ? buttons : []),
+    addEventListener: () => {},
+};
+eval(fs.readFileSync('src/ordpresse/web/static/js/tabs.js', 'utf8'));
+window.switchTab('tab-archive');
+const archivePanel = panels.find(p => p.id === 'tab-archive');
+const dictPanel = panels.find(p => p.id === 'tab-dictionary');
+if (archivePanel.classList.contains('hidden')) {
+    throw new Error('tab-archive remained hidden after switchTab!');
+}
+if (!dictPanel.classList.contains('hidden')) {
+    throw new Error('tab-dictionary remained visible (fell back to front page)!');
+}
+console.log('TAB_SWITCH_OK');
+"""
+    import json as py_json
+    proc = subprocess.run(
+        ["node", "-e", node_script, py_json.dumps(targets)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "TAB_SWITCH_OK" in proc.stdout
 
 
 def test_api_stats_endpoint(auth_client):
