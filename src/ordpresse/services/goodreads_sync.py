@@ -338,7 +338,11 @@ def parse_want_to_read_html(html: str) -> list[dict]:
         row_id = tr.get("id", "")
         review_id = row_id.replace("review_", "") if row_id.startswith("review_") else ""
 
-        title_link = tr.select_one("td.field.title a[href*='/book/show/'], a.bookTitle[href*='/book/show/'], a[href*='/book/show/']")
+        title_link = (
+            tr.select_one("td.field.title a[href*='/book/show/']")
+            or tr.select_one("a.bookTitle[href*='/book/show/']")
+            or tr.select_one("a[href*='/book/show/']")
+        )
         if not title_link:
             continue
         href = title_link.get("href", "")
@@ -374,7 +378,8 @@ def parse_want_to_read_html(html: str) -> list[dict]:
 
         fmt_el = tr.select_one("td.field.format .value") or tr.select_one("td.field.format")
         edition_format = fmt_el.get_text(" ", strip=True) if fmt_el else ""
-        edition_format = re.sub(r"^format\s*", "", edition_format, flags=re.I).strip()
+        edition_format = re.sub(r"^format\s*", "", edition_format, flags=re.I)
+        edition_format = re.sub(r"\s*\[edit\]\s*$", "", edition_format, flags=re.I).strip()
 
         year_el = tr.select_one("td.field.date_pub_edition .value") or tr.select_one("td.field.date_pub .value")
         pub_year = ""
@@ -789,13 +794,14 @@ class GoodreadsSyncService:
         return resp
 
     async def _fetch_authenticated_identity(self, client: httpx.AsyncClient) -> tuple[str, str, str]:
-        """Probe authenticated Goodreads routes (/review/list, /user/edit, /) to extract user_id, user_name, csrf."""
+        """Probe authenticated Goodreads routes (/user/edit, /, /review/list) to extract user_id, user_name, csrf."""
         last_exc: Optional[Exception] = None
-        for probe_path in ("/review/list", "/user/edit", "/"):
+        for probe_path in ("/user/edit", "/", "/review/list"):
             try:
                 resp = await self._gr_get(client, probe_path)
-            except GoodreadsAuthError:
-                raise
+            except GoodreadsAuthError as exc:
+                last_exc = exc
+                continue
             except Exception as exc:
                 last_exc = exc
                 continue

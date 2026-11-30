@@ -89,7 +89,7 @@ class MockGoodreadsRouter:
         if path == "/user/show":
             return httpx.Response(404, text="Not Found")
 
-        if path == "/review/list":
+        if path in ("/user/edit", "/review/list"):
             return httpx.Response(
                 200,
                 text=(
@@ -105,13 +105,13 @@ class MockGoodreadsRouter:
                 <html><body>
                 <table id="books"><tbody id="booksBody">
                   <tr id="review_9001" class="bookalike review">
-                    <td class="field cover"><img src="https://covers.example/lykkeper.jpg"/></td>
-                    <td class="field title"><a href="/book/show/777111-lykke-per">Lykke-Per</a></td>
+                    <td class="field cover"><a href="/book/show/777111-lykke-per"><img src="https://covers.example/lykkeper.jpg"/></a></td>
+                    <td class="field title"><div class="value"><a href="/book/show/777111-lykke-per" title="Lykke-Per">Lykke-Per</a></div></td>
                     <td class="field author"><a href="/author/show/1">Pontoppidan, Henrik</a></td>
                     <td class="field isbn"><div class="value">870012345X</div></td>
                     <td class="field isbn13"><div class="value">9788702325416</div></td>
                     <td class="field num_pages"><div class="value">742 pages</div></td>
-                    <td class="field format"><div class="value">Paperback</div></td>
+                    <td class="field format"><div class="value">Paperback [edit]</div></td>
                     <td class="field date_pub_edition"><div class="value">2018</div></td>
                     <td class="field num_ratings"><div class="value">12,345</div></td>
                   </tr>
