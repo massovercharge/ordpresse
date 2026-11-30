@@ -527,10 +527,30 @@ def test_goodreads_two_zone_security_and_koreader_api(client, auth_client, monke
     ext_no_key = client.get("/api/v1/koreader/goodreads/status", headers={"CF-Connecting-IP": "198.51.100.5"})
     assert ext_no_key.status_code == 401
 
-    # Valid LAN status check works
+    # Valid LAN status check works and includes visual status fields
     lan_ok = auth_client.get("/api/v1/goodreads/status")
     assert lan_ok.status_code == 200
-    assert "config" in lan_ok.json()
+    cfg_json = lan_ok.json()["config"]
+    assert "goodreads_status" in cfg_json
+    assert "crosspoint_status" in cfg_json
+
+    # CrossPoint save without username must return explicit verification error rather than silent None
+    prev_cfg = db.get_goodreads_config()
+    try:
+        cp_err = auth_client.post(
+            "/api/v1/goodreads/crosspoint/config",
+            json={"crosspoint_enabled": True, "crosspoint_username": "", "crosspoint_password": "pw", "verify": True},
+        )
+        assert cp_err.status_code == 200
+        assert cp_err.json()["verification"]["valid"] is False
+        assert "brugernavn" in cp_err.json()["verification"]["error"].lower()
+    finally:
+        db.save_goodreads_config(
+            crosspoint_enabled=prev_cfg["crosspoint_enabled"],
+            crosspoint_username=prev_cfg["crosspoint_username"],
+            crosspoint_auth_key=prev_cfg["crosspoint_auth_key"],
+            crosspoint_last_error=prev_cfg["crosspoint_last_error"],
+        )
 
     # Valid external KOReader status check works
     ext_ok = client.get(

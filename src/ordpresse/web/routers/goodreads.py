@@ -69,10 +69,32 @@ def get_goodreads_status_admin():
     queue = db.list_goodreads_queue(limit=100)
     cp_snapshots = db.list_crosspoint_snapshots(limit=100)
 
+    gr_configured = bool(cfg.get("cookie_header"))
+    if cfg["enabled"] and cfg.get("session_valid"):
+        gr_status = "active"
+    elif cfg["enabled"] and gr_configured and not cfg.get("session_valid"):
+        gr_status = "expired"
+    elif gr_configured:
+        gr_status = "inactive"
+    else:
+        gr_status = "unconfigured"
+
+    cp_configured = bool(cfg.get("crosspoint_username") and cfg.get("crosspoint_auth_key"))
+    if cfg.get("crosspoint_enabled") and cp_configured and not cfg.get("crosspoint_last_error"):
+        cp_status = "active"
+    elif cfg.get("crosspoint_enabled") and cfg.get("crosspoint_last_error"):
+        cp_status = "error"
+    elif cp_configured:
+        cp_status = "inactive"
+    else:
+        cp_status = "unconfigured"
+
     return {
         "config": {
             "enabled": cfg["enabled"],
-            "has_cookie": bool(cfg.get("cookie_header")),
+            "has_cookie": gr_configured,
+            "goodreads_configured": gr_configured,
+            "goodreads_status": gr_status,
             "cookie_preview": _mask_cookie(cfg.get("cookie_header", "")),
             "user_id": cfg.get("user_id", ""),
             "user_name": cfg.get("user_name", ""),
@@ -84,6 +106,8 @@ def get_goodreads_status_admin():
             "start_threshold_pct": cfg.get("start_threshold_pct", 2.0),
             "finish_threshold_pct": cfg.get("finish_threshold_pct", 98.0),
             "crosspoint_enabled": cfg.get("crosspoint_enabled", False),
+            "crosspoint_configured": cp_configured,
+            "crosspoint_status": cp_status,
             "crosspoint_url": cfg.get("crosspoint_url", DEFAULT_CROSSPOINT_SYNC_URL),
             "crosspoint_username": cfg.get("crosspoint_username", ""),
             "crosspoint_has_key": bool(cfg.get("crosspoint_auth_key")),
@@ -128,6 +152,8 @@ async def save_goodreads_config_admin(payload: GoodreadsConfigPayload):
             except Exception as exc:
                 logger.warning(f"Kunne ikke hente Want-to-Read efter verificering: {exc}")
             flushed = await goodreads_service.flush_queue()
+    elif payload.verify and not saved.get("cookie_header"):
+        verification = {"valid": False, "error": "Indsæt din Goodreads Cookie-header først."}
 
     return {
         "status": "ok",
@@ -216,28 +242,41 @@ async def save_crosspoint_config_admin(payload: CrossPointConfigPayload):
     elif payload.crosspoint_password is not None and payload.crosspoint_password.strip():
         auth_key = hash_kosync_password(payload.crosspoint_password)
 
+    username_to_save: Optional[str] = None
+    if payload.crosspoint_username is not None and payload.crosspoint_username.strip():
+        username_to_save = payload.crosspoint_username.strip()
+
     saved = db.save_goodreads_config(
         crosspoint_enabled=payload.crosspoint_enabled,
         crosspoint_url=payload.crosspoint_url,
-        crosspoint_username=payload.crosspoint_username,
+        crosspoint_username=username_to_save,
         crosspoint_auth_key=auth_key,
         crosspoint_poll_seconds=payload.crosspoint_poll_seconds,
     )
 
     verification = None
     poll_result = None
-    if payload.verify and saved.get("crosspoint_username") and saved.get("crosspoint_auth_key"):
-        verification = await crosspoint_service.verify_connection(
-            base_url=saved.get("crosspoint_url", DEFAULT_CROSSPOINT_SYNC_URL),
-            username=saved["crosspoint_username"],
-            auth_key=saved["crosspoint_auth_key"],
-        )
-        if not verification.get("valid"):
-            db.save_goodreads_config(crosspoint_last_error=verification.get("error", ""))
+    if payload.verify:
+        if not saved.get("crosspoint_username"):
+            err = "Indtast dit CrossPoint-brugernavn (x-auth-user)."
+            db.save_goodreads_config(crosspoint_last_error=err)
+            verification = {"valid": False, "error": err}
+        elif not saved.get("crosspoint_auth_key"):
+            err = "Indtast din CrossPoint-adgangskode."
+            db.save_goodreads_config(crosspoint_last_error=err)
+            verification = {"valid": False, "error": err}
         else:
-            db.save_goodreads_config(crosspoint_last_error="")
-            if payload.sync_now and saved.get("crosspoint_enabled"):
-                poll_result = await crosspoint_service.poll_and_sync(goodreads_service)
+            verification = await crosspoint_service.verify_connection(
+                base_url=saved.get("crosspoint_url", DEFAULT_CROSSPOINT_SYNC_URL),
+                username=saved["crosspoint_username"],
+                auth_key=saved["crosspoint_auth_key"],
+            )
+            if not verification.get("valid"):
+                db.save_goodreads_config(crosspoint_last_error=verification.get("error", ""))
+            else:
+                db.save_goodreads_config(crosspoint_last_error="")
+                if payload.sync_now and saved.get("crosspoint_enabled"):
+                    poll_result = await crosspoint_service.poll_and_sync(goodreads_service)
 
     return {
         "status": "ok",

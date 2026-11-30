@@ -47,9 +47,11 @@ def test_index_page_contains_all_five_tabs(auth_client):
     # Ensure sections live in their dedicated tabs
     store_pos = html.index('id="tab-store"')
     archive_pos = html.index('id="tab-archive"')
+    admin_pos = html.index('id="tab-admin"')
     assert store_pos < html.index('id="plugin-store-section"') < archive_pos
-    assert archive_pos < html.index('id="books-archive-section"')
-    assert archive_pos < html.index('id="goodreads-sync-section"')
+    assert archive_pos < html.index('id="books-archive-section"') < admin_pos
+    assert archive_pos < html.index('id="goodreads-sync-section"') < admin_pos
+    assert admin_pos < html.index('id="goodreads-crosspoint-settings-section"')
 
     # Script tags for modular JS must include cache-busting version hash
     for js_file in ("utils.js", "tabs.js", "preview.js", "build.js", "devices.js", "store.js", "admin.js"):

@@ -16,6 +16,7 @@ const LEGACY_HASH_MAP = {
     '#books-archive-section': 'tab-archive',
     '#articles-and-udklip-section': 'tab-archive',
     '#goodreads-sync-section': 'tab-archive',
+    '#goodreads-crosspoint-settings-section': 'tab-admin',
     '#build-form': 'tab-build',
     '#koreader-plugin-section': 'tab-devices'
 };
@@ -81,8 +82,9 @@ function switchTab(tabId, updateHash = true) {
         if (typeof loadSavedArticles === 'function') loadSavedArticles();
         if (typeof loadUdklipData === 'function') loadUdklipData();
         if (typeof loadGoodreadsStatus === 'function') loadGoodreadsStatus();
-    } else if (tabId === 'tab-admin' && typeof loadAdminStats === 'function') {
-        loadAdminStats();
+    } else if (tabId === 'tab-admin') {
+        if (typeof loadAdminStats === 'function') loadAdminStats();
+        if (typeof loadGoodreadsStatus === 'function') loadGoodreadsStatus();
     }
 }
 
