@@ -1,10 +1,14 @@
 """LAN Web UI Router for Goodreads synchronization settings, edition resolution, and queue management."""
 
 from datetime import datetime
+import io
+import json
 import logging
+import re
 from typing import Optional
+import zipfile
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from ordpresse.db import Database
@@ -57,6 +61,114 @@ def _mask_cookie(cookie: str) -> str:
     if len(c) <= 12:
         return "***"
     return f"{c[:6]}...{c[-6:]} ({len(c)} tegn)"
+
+
+def extract_cookie_header_from_input(raw: str) -> str:
+    """Extract a clean Cookie header value from raw cookies, 'Cookie: ...', or a pasted 'Copy as cURL' command."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+
+    # 1. Chrome/Firefox "Copy as cURL": -b '...' or -H 'cookie: ...'
+    m_b = re.search(r"""(?:^|\s)(?:-b|--cookie)\s+(['"])(.*?)\1""", text, re.S)
+    if m_b:
+        return m_b.group(2).strip()
+
+    m_h = re.search(r"""(?:-H|--header)\s+(['"])cookie\s*:\s*(.*?)\1""", text, re.I | re.S)
+    if m_h:
+        return m_h.group(2).strip()
+
+    # 2. Windows cmd cURL with ^ escapes or double quotes: -H "cookie: ..."
+    m_cmd = re.search(r"""(?:-H|--header)\s+"cookie\s*:\s*([^"]+)" """, text + " ", re.I)
+    if m_cmd:
+        return m_cmd.group(1).replace("^", "").strip()
+
+    # 3. Raw "Cookie: ..." header prefix
+    if re.match(r"^cookie\s*:", text, re.I):
+        return re.sub(r"^cookie\s*:\s*", "", text, flags=re.I).strip()
+
+    return text
+
+
+def build_goodreads_extension_zip(server_origin: str) -> bytes:
+    """Build a minimal Manifest V3 Chrome/Edge/Brave extension ZIP that extracts Goodreads HttpOnly cookies."""
+    origin = (server_origin or "http://192.168.50.5:18088").rstrip("/")
+    manifest = {
+        "manifest_version": 3,
+        "name": "Ordpresse Goodreads Cookie-Henter",
+        "version": "1.0.0",
+        "description": "Henter Goodreads-cookies (inkl. HttpOnly) med ét klik til Den Danske Ordpresse.",
+        "permissions": ["cookies", "clipboardWrite"],
+        "host_permissions": ["https://*.goodreads.com/*"],
+        "action": {
+            "default_popup": "popup.html",
+            "default_title": "Hent Goodreads-cookie til Ordpresse",
+        },
+    }
+    popup_html = """<!doctype html>
+<html lang="da">
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; width: 320px; padding: 16px; margin: 0; }
+  h3 { margin: 0 0 6px; font-size: 14px; color: #34d399; }
+  p { margin: 0 0 12px; font-size: 12px; color: #cbd5e1; line-height: 1.4; }
+  button { width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid rgba(52,211,153,.4); background: rgba(16,185,129,.2); color: #6ee7b7; font-weight: 600; font-size: 12px; cursor: pointer; }
+  button:hover { background: rgba(16,185,129,.3); }
+  .secondary { margin-top: 8px; border-color: #334155; background: #1e293b; color: #e2e8f0; }
+  #status { margin-top: 10px; font-size: 11px; color: #94a3b8; word-break: break-word; }
+</style>
+</head>
+<body>
+  <h3>Ordpresse Goodreads-Henter</h3>
+  <p>Læser alle aktive Goodreads-cookies (inkl. HttpOnly-sessionscookies) og kopierer dem til udklipsholderen.</p>
+  <button id="copyBtn">Kopier Goodreads Cookie-header</button>
+  <button id="openBtn" class="secondary">Åbn Ordpresse Admin</button>
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
+"""
+    popup_js = f"""const ORDPRESSE_ADMIN_URL = {json.dumps(origin + "/#tab-admin")};
+
+async function extractAndCopy() {{
+  const statusEl = document.getElementById("status");
+  try {{
+    const all = await chrome.cookies.getAll({{ domain: "goodreads.com" }});
+    if (!all || all.length === 0) {{
+      statusEl.style.color = "#f87171";
+      statusEl.textContent = "Ingen Goodreads-cookies fundet. Log ind på goodreads.com i browseren først.";
+      return;
+    }}
+    const seen = new Map();
+    for (const c of all) {{
+      if (!seen.has(c.name)) seen.set(c.name, c.value);
+    }}
+    const hasSession = seen.has("session-id") || seen.has("x-main") || seen.has("at-main");
+    const header = Array.from(seen.entries()).map(([k, v]) => `${{k}}=${{v}}`).join("; ");
+    await navigator.clipboard.writeText(header);
+    statusEl.style.color = hasSession ? "#34d399" : "#fbbf24";
+    statusEl.textContent = hasSession
+      ? `Kopierede ${{seen.size}} cookies (inkl. HttpOnly session)! Indsæt med Ctrl+V i Ordpresse Admin.`
+      : `Kopierede ${{seen.size}} cookies, men ingen aktiv login-session fundet. Er du logget ind på goodreads.com?`;
+  }} catch (err) {{
+    statusEl.style.color = "#f87171";
+    statusEl.textContent = "Fejl: " + err.message;
+  }}
+}}
+
+document.getElementById("copyBtn").addEventListener("click", extractAndCopy);
+document.getElementById("openBtn").addEventListener("click", () => {{
+  chrome.tabs.create({{ url: ORDPRESSE_ADMIN_URL }});
+}});
+extractAndCopy();
+"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("ordpresse-goodreads-extension/manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+        zf.writestr("ordpresse-goodreads-extension/popup.html", popup_html)
+        zf.writestr("ordpresse-goodreads-extension/popup.js", popup_js)
+    return buf.getvalue()
 
 
 @router.get("/api/v1/goodreads/status")
@@ -130,9 +242,13 @@ def get_goodreads_status_admin():
 async def save_goodreads_config_admin(payload: GoodreadsConfigPayload):
     """Save Goodreads settings/cookie, optionally verify session, refresh Want-to-Read, and flush queue."""
     db = Database()
+    cleaned_cookie: Optional[str] = None
+    if payload.cookie_header is not None and payload.cookie_header.strip() != "":
+        cleaned_cookie = extract_cookie_header_from_input(payload.cookie_header)
+
     saved = db.save_goodreads_config(
         enabled=payload.enabled,
-        cookie_header=payload.cookie_header if (payload.cookie_header is not None and payload.cookie_header.strip() != "") else None,
+        cookie_header=cleaned_cookie,
         notify_webhook_url=payload.notify_webhook_url,
         min_progress_delta=payload.min_progress_delta,
         start_threshold_pct=payload.start_threshold_pct,
@@ -223,6 +339,20 @@ def delete_goodreads_mapping_admin(book_key: str):
     db = Database()
     deleted = db.delete_goodreads_mapping(book_key)
     return {"status": "ok", "deleted": deleted}
+
+
+@router.get("/api/v1/goodreads/extension.zip")
+def download_goodreads_extension_zip(request: Request):
+    """Download a Manifest V3 browser extension ZIP for 1-click extraction of Goodreads HttpOnly cookies."""
+    origin = str(request.base_url).rstrip("/")
+    zip_bytes = build_goodreads_extension_zip(origin)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="ordpresse-goodreads-extension.zip"',
+        },
+    )
 
 
 @router.post("/api/v1/goodreads/queue/flush")

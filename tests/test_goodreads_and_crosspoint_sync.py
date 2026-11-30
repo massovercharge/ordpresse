@@ -560,6 +560,43 @@ def test_goodreads_two_zone_security_and_koreader_api(client, auth_client, monke
     assert ext_ok.status_code == 200
 
 
+def test_curl_cookie_extraction_and_extension_zip(client, auth_client):
+    """Verify Copy-as-cURL cookie parsing and LAN-only MV3 extension ZIP download."""
+    from ordpresse.web.routers.goodreads import extract_cookie_header_from_input
+
+    assert extract_cookie_header_from_input("session-id=123; ccsid=abc") == "session-id=123; ccsid=abc"
+    assert extract_cookie_header_from_input("Cookie: session-id=123; ccsid=abc") == "session-id=123; ccsid=abc"
+    assert (
+        extract_cookie_header_from_input(
+            "curl 'https://www.goodreads.com/' -H 'accept: text/html' -b 'session-id=999; x-main=xyz'"
+        )
+        == "session-id=999; x-main=xyz"
+    )
+    assert (
+        extract_cookie_header_from_input(
+            "curl 'https://www.goodreads.com/' -H 'Cookie: session-id=888; at-main=tok'"
+        )
+        == "session-id=888; at-main=tok"
+    )
+
+    # Extension ZIP blocked externally and unauthenticated, served on LAN
+    assert client.get("/api/v1/goodreads/extension.zip", headers={"CF-Connecting-IP": "198.51.100.5"}).status_code == 404
+    assert client.get("/api/v1/goodreads/extension.zip").status_code == 401
+
+    ext_res = auth_client.get("/api/v1/goodreads/extension.zip")
+    assert ext_res.status_code == 200
+    assert ext_res.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(ext_res.content), "r") as zf:
+        names = set(zf.namelist())
+        assert "ordpresse-goodreads-extension/manifest.json" in names
+        assert "ordpresse-goodreads-extension/popup.html" in names
+        assert "ordpresse-goodreads-extension/popup.js" in names
+        manifest = json.loads(zf.read("ordpresse-goodreads-extension/manifest.json").decode("utf-8"))
+        assert "cookies" in manifest["permissions"]
+        popup_js = zf.read("ordpresse-goodreads-extension/popup.js").decode("utf-8")
+        assert "chrome.cookies.getAll" in popup_js
+
+
 def test_luajit21_kosync_goodreads_edition_picker_and_finish_rating(tmp_path, client, monkeypatch):
     """Execute ordpresse-kosync.koplugin Goodreads UI flows in real LuaJIT 2.1 VM against FastAPI."""
     spec = importlib.util.spec_from_file_location("test_lua_vm_v160", Path(__file__).parent / "test_lua_vm_v160.py")

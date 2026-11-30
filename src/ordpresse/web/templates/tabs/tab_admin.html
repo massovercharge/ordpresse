@@ -118,11 +118,27 @@
 
                 <div class="space-y-2.5 text-xs">
                     <div>
-                        <label class="block text-[11px] text-slate-400 mb-1">Goodreads Cookie-header (indsæt ny ved fornyelse)</label>
+                        <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
+                            <label class="block text-[11px] text-slate-400">Goodreads Cookie-header (eller indsæt hele <em>Copy as cURL</em>)</label>
+                            <a href="/api/v1/goodreads/extension.zip"
+                                class="text-[11px] text-emerald-300 hover:text-emerald-200 underline font-semibold">
+                                🧩 Hent 1-kliks Chrome/Edge-udvidelse (.zip)
+                            </a>
+                        </div>
                         <textarea id="gr-cookie-input" rows="2" autocomplete="off"
-                            placeholder="Indsæt Cookie-header fra browserens DevTools på goodreads.com..."
+                            placeholder="Indsæt Cookie-header, output fra 1-kliks udvidelsen, eller Copy as cURL fra goodreads.com..."
                             class="w-full px-3 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs font-mono text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500"></textarea>
                         <div id="gr-cookie-preview" class="text-[10px] text-slate-500 mt-1 font-mono"></div>
+                        <details class="mt-1.5 text-[11px] text-slate-400 bg-slate-900/60 border border-slate-800 rounded-lg px-3 py-2">
+                            <summary class="cursor-pointer text-slate-300 hover:text-emerald-300 select-none">
+                                Sådan henter du automatisk med 1 klik (hvorfor bookmarklet ikke virker)
+                            </summary>
+                            <div class="pt-2 space-y-1.5 leading-relaxed">
+                                <p>Goodreads gemmer login-nøglen som en beskyttet <code class="text-amber-300 font-mono">HttpOnly</code>-cookie, som en almindelig bookmarklet i adressefeltet ikke må læse.</p>
+                                <p><strong>Hurtigste vej (1 klik hver 30. dag):</strong> Hent udvidelsen ovenfor, pak den ud, åbn <code class="text-emerald-300 font-mono">chrome://extensions</code> → slå <em>Udviklertilstand</em> til → <em>Indlæs udpakket</em>. Klik på udvidelsens ikon mens du er på goodreads.com, så ligger den komplette Cookie-header i udklipsholderen klar til <kbd class="px-1 bg-slate-800 rounded">Ctrl+V</kbd>.</p>
+                                <p><strong>Alternativ uden udvidelse:</strong> Åbn DevTools (<kbd class="px-1 bg-slate-800 rounded">F12</kbd>) → <em>Network</em> → højreklik på et kald til <code class="text-slate-300 font-mono">goodreads.com</code> → <em>Copy → Copy as cURL</em> og indsæt hele kommandoen her — Ordpresse trækker automatisk cookien ud.</p>
+                            </div>
+                        </details>
                     </div>
                     <div class="grid grid-cols-3 gap-2">
                         <div>
