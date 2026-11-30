@@ -35,6 +35,11 @@ from ordpresse.sources.nordic_1800s import (
 )
 
 
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_CACHE_PATHS: set[str] = set()
+_INITIALIZED_DATASETS_PATHS: set[str] = set()
+
+
 def get_connection(db_path: Path, read_only: bool = False, synchronous_off: bool = False) -> sqlite3.Connection:
     """Open an optimized SQLite connection."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,7 +51,9 @@ def get_connection(db_path: Path, read_only: bool = False, synchronous_off: bool
 
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
-    cursor.execute("PRAGMA journal_mode = WAL;")
+    cursor.execute("PRAGMA busy_timeout = 30000;")
+    if not read_only:
+        cursor.execute("PRAGMA journal_mode = WAL;")
     if synchronous_off:
         cursor.execute("PRAGMA synchronous = OFF;")
     else:
@@ -512,18 +519,30 @@ class Database:
     @property
     def datasets_conn(self) -> sqlite3.Connection:
         if self._datasets_conn is None:
+            key = str(self.datasets_path.resolve())
+            needs_init = (not self.datasets_path.exists()) or (key not in _INITIALIZED_DATASETS_PATHS)
             self._datasets_conn = get_connection(
                 self.datasets_path,
                 synchronous_off=self.bulk_mode,
             )
-            init_datasets_db(self._datasets_conn)
+            if needs_init:
+                with _INIT_LOCK:
+                    if (not self.datasets_path.exists()) or (key not in _INITIALIZED_DATASETS_PATHS):
+                        init_datasets_db(self._datasets_conn)
+                        _INITIALIZED_DATASETS_PATHS.add(key)
         return self._datasets_conn
 
     @property
     def cache_conn(self) -> sqlite3.Connection:
         if self._cache_conn is None:
+            key = str(self.cache_path.resolve())
+            needs_init = (not self.cache_path.exists()) or (key not in _INITIALIZED_CACHE_PATHS)
             self._cache_conn = get_connection(self.cache_path)
-            init_cache_db(self._cache_conn)
+            if needs_init:
+                with _INIT_LOCK:
+                    if (not self.cache_path.exists()) or (key not in _INITIALIZED_CACHE_PATHS):
+                        init_cache_db(self._cache_conn)
+                        _INITIALIZED_CACHE_PATHS.add(key)
         return self._cache_conn
 
     def close(self) -> None:

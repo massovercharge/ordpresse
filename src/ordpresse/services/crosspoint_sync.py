@@ -239,9 +239,25 @@ class CrossPointSyncService:
                     pass
 
             existing_snap = self.db.get_crosspoint_snapshot(doc)
+            start_thresh = float(cfg.get("start_threshold_pct", 2.0))
+            is_old_finished = (
+                not include_old_finished
+                and not force_all
+                and is_finished
+                and remote_ts > 0
+                and (current_ts - remote_ts) > (7 * 86400)
+            )
+            needs_initial_gr_sync = (
+                gr_enabled
+                and existing_snap is not None
+                and int(existing_snap.get("synced_to_goodreads") or 0) == 0
+                and not is_old_finished
+                and (pct > start_thresh or is_finished)
+            )
             changed = (
                 force_all
                 or existing_snap is None
+                or needs_initial_gr_sync
                 or remote_ts > int(existing_snap.get("remote_timestamp") or 0)
                 or abs(pct - float(existing_snap.get("percentage") or 0.0)) >= 0.5
                 or cp_status != str(existing_snap.get("status") or "")
@@ -252,15 +268,7 @@ class CrossPointSyncService:
                 continue
 
             # Baseline protection: on first sight, avoid spamming Goodreads with >7-day-old finished books
-            is_old_finished = (
-                existing_snap is None
-                and not include_old_finished
-                and not force_all
-                and is_finished
-                and remote_ts > 0
-                and (current_ts - remote_ts) > (7 * 86400)
-            )
-            if is_old_finished:
+            if existing_snap is None and is_old_finished:
                 self.db.upsert_crosspoint_snapshot({
                     "document": doc,
                     "title": title,

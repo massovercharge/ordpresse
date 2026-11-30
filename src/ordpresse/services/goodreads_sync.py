@@ -233,6 +233,28 @@ def _parse_int(text: str) -> int:
     return int(digits) if digits else 0
 
 
+def _parse_ratings_count(text: str) -> int:
+    """Parse integer or human-readable rating counts ('1.3 million ratings', '56.7 thousand', '12,345')."""
+    if not text:
+        return 0
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*(million|thousand|[km])\b", text, re.I)
+    if m:
+        num_str = m.group(1).replace(",", ".")
+        try:
+            val = float(num_str)
+        except ValueError:
+            return 0
+        unit = m.group(2).lower()
+        if unit in ("million", "m"):
+            return int(val * 1_000_000)
+        if unit in ("thousand", "k"):
+            return int(val * 1_000)
+    m_num = re.search(r"([\d,.\s]+)\s+rating", text, re.I)
+    if m_num:
+        return _parse_int(m_num.group(1))
+    return _parse_int(text)
+
+
 # ---------------------------------------------------------------------
 # Goodreads HTML / JSON Response Parsers
 # ---------------------------------------------------------------------
@@ -492,13 +514,22 @@ def parse_book_page_html(html: str, fallback_book_id: str = "") -> dict:
             if m_yr:
                 info["pub_year"] = m_yr.group(1)
 
+    if not info["cover_url"]:
+        cov_el = soup.select_one("img.ResponsiveImage, img#coverImage")
+        if cov_el and cov_el.get("src"):
+            info["cover_url"] = str(cov_el["src"]).strip()
+        else:
+            og_img = soup.find("meta", property="og:image")
+            if og_img and og_img.get("content"):
+                info["cover_url"] = str(og_img["content"]).strip()
+
     if not info["work_id"]:
         m_w = re.search(r'"work_id"\s*:\s*(\d+)|/work/editions/(\d+)', html)
         if m_w:
             info["work_id"] = m_w.group(1) or m_w.group(2)
 
-    # 3. Extract existing user review / shelf state if present
-    m_rev = re.search(r'/review/(?:edit|show)/(\d+)|"review_id"\s*:\s*"?(\d+)"?|id=["\']review_(\d+)["\']', html)
+    # 3. Extract existing user review / shelf state if present (avoid public community /review/show/ links)
+    m_rev = re.search(r'/review/edit/(\d+)|"userReviewId"\s*:\s*"?(\d+)"?|id=["\']review_(\d+)["\']', html)
     if m_rev:
         info["review_id"] = m_rev.group(1) or m_rev.group(2) or m_rev.group(3)
 
@@ -525,13 +556,14 @@ def parse_book_page_html(html: str, fallback_book_id: str = "") -> dict:
 
 
 def parse_search_results_html(html: str) -> list[dict]:
-    """Parse Goodreads /search?q=... results table into candidate book dicts."""
+    """Parse Goodreads /search?q=... results (classic tableList and modern React cards) into candidate dicts."""
     if not html:
         return []
     soup = BeautifulSoup(html, "html.parser")
     candidates: list[dict] = []
     seen_ids: set[str] = set()
 
+    # 1. Classic Goodreads table.tableList rows
     for tr in soup.select("table.tableList tr"):
         title_el = tr.select_one("a.bookTitle")
         if not title_el:
@@ -553,10 +585,7 @@ def parse_search_results_html(html: str) -> list[dict]:
         cover_url = cover_el.get("src", "") if cover_el else ""
 
         row_text = tr.get_text(" ", strip=True)
-        ratings_count = 0
-        m_rat = re.search(r"([\d,.\s]+)\s+rating", row_text, re.I)
-        if m_rat:
-            ratings_count = _parse_int(m_rat.group(1))
+        ratings_count = _parse_ratings_count(row_text) if "rating" in row_text.lower() else 0
 
         pub_year = ""
         m_yr = re.search(r"published\s+(1[0-9]{3}|20[0-9]{2})", row_text, re.I)
@@ -594,6 +623,49 @@ def parse_search_results_html(html: str) -> list[dict]:
             "ratings_count": ratings_count,
             "in_want_to_read": False,
         })
+
+    # 2. Modern Goodreads React search cards ([data-testid="book-item-content"])
+    if not candidates:
+        for card in soup.select('[data-testid="book-item-content"]'):
+            title_el = card.select_one('[data-testid="book-item-title"] a[href*="/book/show/"]')
+            if not title_el:
+                continue
+            m_id = re.search(r"/book/show/(\d+)", title_el.get("href", ""))
+            if not m_id:
+                continue
+            book_id = m_id.group(1)
+            if book_id in seen_ids:
+                continue
+            seen_ids.add(book_id)
+
+            title = re.sub(r"\s+", " ", title_el.get_text(" ", strip=True)).strip()
+            author_el = card.select_one('[data-testid="book-item-contributors"] [data-testid="name"], .ContributorLink__name')
+            author = author_el.get_text(" ", strip=True) if author_el else ""
+
+            stats_el = card.select_one('[data-testid="book-item-stats"]')
+            stats_text = stats_el.get_text(" ", strip=True) if stats_el else ""
+            ratings_count = _parse_ratings_count(stats_text) if "rating" in stats_text.lower() else 0
+
+            outer = card.parent.parent if card.parent and card.parent.parent else card.parent
+            img_el = outer.select_one("img") if outer else None
+            cover_url = str(img_el.get("src") or "").strip() if img_el else ""
+            if "no-cover" in cover_url:
+                cover_url = ""
+
+            candidates.append({
+                "goodreads_book_id": book_id,
+                "work_id": "",
+                "title": title,
+                "author": author,
+                "isbn13": "",
+                "num_pages": 0,
+                "pub_year": "",
+                "edition_format": "",
+                "cover_url": cover_url,
+                "ratings_count": ratings_count,
+                "in_want_to_read": False,
+            })
+
     return candidates
 
 
@@ -659,7 +731,10 @@ def score_edition_candidate(
     ):
         return 0.99
 
-    t_sim = _text_similarity(target_title, cand.get("title", ""))
+    cand_title = cand.get("title", "")
+    if target_author and f" by {target_author}".lower() in cand_title.lower():
+        cand_title = re.sub(rf"\s+by\s+{re.escape(target_author)}$", "", cand_title, flags=re.I).strip()
+    t_sim = _text_similarity(target_title, cand_title)
     a_sim = _author_similarity(target_author, cand.get("author", "")) if target_author else 0.7
 
     score = (0.48 * t_sim) + (0.27 * a_sim)
@@ -1055,22 +1130,38 @@ class GoodreadsSyncService:
                         seen_cands.add(bid)
                         candidates.append(direct)
                 else:
-                    for c in parse_search_results_html(search_resp.text)[:8]:
+                    for c in parse_search_results_html(search_resp.text)[:20]:
                         bid = c["goodreads_book_id"]
                         if bid not in seen_cands:
                             c["in_want_to_read"] = bid in wtr_ids
                             seen_cands.add(bid)
                             candidates.append(c)
 
+            # Pre-filter unwanted formats (summaries/audiobooks/study guides) before enriching top 5
+            pre_non_unwanted = [
+                c for c in candidates if not _is_unwanted_format(c.get("edition_format", ""), c.get("title", ""))
+            ]
+            pre_pool = pre_non_unwanted if pre_non_unwanted else candidates
+            pre_pool.sort(
+                key=lambda x: (
+                    1 if x.get("in_want_to_read") else 0,
+                    _author_similarity(clean_author, x.get("author", "")) if clean_author else 0.5,
+                    int(x.get("ratings_count") or 0),
+                ),
+                reverse=True,
+            )
+
             # Enrich top 5 candidates lacking pages/format via their book page
             enriched: list[dict] = []
-            for idx, cand in enumerate(candidates):
+            enriched_ids: set[str] = set()
+            for idx, cand in enumerate(pre_pool):
                 if idx < 5 and (int(cand.get("num_pages") or 0) == 0 or not cand.get("edition_format")):
                     try:
                         b_resp = await self._gr_get(client, f"/book/show/{cand['goodreads_book_id']}")
                         b_info = parse_book_page_html(b_resp.text, fallback_book_id=cand["goodreads_book_id"])
                         cand = {
                             **cand,
+                            "goodreads_book_id": b_info.get("goodreads_book_id") or cand["goodreads_book_id"],
                             "title": b_info.get("title") or cand.get("title", ""),
                             "author": b_info.get("author") or cand.get("author", ""),
                             "work_id": b_info.get("work_id") or cand.get("work_id", ""),
@@ -1081,11 +1172,14 @@ class GoodreadsSyncService:
                             "ratings_count": int(b_info.get("ratings_count") or cand.get("ratings_count") or 0),
                             "isbn13": b_info.get("isbn13") or cand.get("isbn13", ""),
                         }
+                        cand["in_want_to_read"] = cand["goodreads_book_id"] in wtr_ids
                     except GoodreadsAuthError:
                         raise
                     except Exception:
                         pass
-                enriched.append(cand)
+                if cand["goodreads_book_id"] not in enriched_ids:
+                    enriched_ids.add(cand["goodreads_book_id"])
+                    enriched.append(cand)
 
         # Include Want-to-Read partial matches if any weren't already in search results
         for wtr in wtr_items:

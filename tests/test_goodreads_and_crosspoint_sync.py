@@ -26,6 +26,9 @@ from ordpresse.services.goodreads_sync import (
     GoodreadsSyncService,
     extract_isbn_from_epub,
     normalize_isbn,
+    parse_book_page_html,
+    parse_search_results_html,
+    score_edition_candidate,
 )
 from ordpresse.web.auth import create_session_token
 from ordpresse.web.state import crosspoint_service, goodreads_service
@@ -598,6 +601,162 @@ def test_curl_cookie_extraction_and_extension_zip(client, auth_client):
         assert "cookies" in manifest["permissions"]
         popup_js = zf.read("ordpresse-goodreads-extension/popup.js").decode("utf-8")
         assert "chrome.cookies.getAll" in popup_js
+
+
+def test_modern_goodreads_react_search_and_crosspoint_catchup(tmp_path):
+    asyncio.run(_run_modern_goodreads_react_search_and_crosspoint_catchup(tmp_path))
+
+
+async def _run_modern_goodreads_react_search_and_crosspoint_catchup(tmp_path):
+    # 1. Modern logged-in Goodreads /search React card HTML + human-readable ratings
+    react_search_html = """
+    <html><body>
+      <div data-testid="book-item-content">
+        <div data-testid="book-item-title">
+          <a href="/book/show/999111.Summary_The_Old_Man_and_the_Sea">Summary: The Old Man and the Sea by Ernest Hemingway</a>
+        </div>
+        <div data-testid="book-item-contributors">
+          <a data-testid="name">BookCaps Study Guides</a>
+        </div>
+        <div data-testid="book-item-stats">420 ratings</div>
+      </div>
+      <div data-testid="book-item-content">
+        <div data-testid="book-item-title">
+          <a href="/book/show/2165.The_Old_Man_and_the_Sea">The Old Man and the Sea by Ernest Hemingway</a>
+        </div>
+        <div data-testid="book-item-contributors">
+          <a data-testid="name">Ernest Hemingway</a>
+        </div>
+        <div data-testid="book-item-stats">4.2 rating · 1.3 million ratings</div>
+      </div>
+      <div data-testid="book-item-content">
+        <div data-testid="book-item-title">
+          <a href="/book/show/2166.The_Old_Man_Danish">Den gamle mand og havet</a>
+        </div>
+        <div data-testid="book-item-contributors">
+          <a data-testid="name">Ernest Hemingway</a>
+        </div>
+        <div data-testid="book-item-stats">56.7 thousand ratings</div>
+      </div>
+    </body></html>
+    """
+    cands = parse_search_results_html(react_search_html)
+    assert len(cands) == 3
+    real_book = next(c for c in cands if c["goodreads_book_id"] == "2165")
+    assert real_book["ratings_count"] == 1_300_000
+    assert real_book["author"] == "Ernest Hemingway"
+    danish_book = next(c for c in cands if c["goodreads_book_id"] == "2166")
+    assert danish_book["ratings_count"] == 56_700
+
+    # Trailing " by <author>" in modern search card title should still score cleanly
+    summary_cand = next(c for c in cands if c["goodreads_book_id"] == "999111")
+    assert score_edition_candidate(
+        summary_cand,
+        target_title="The Old Man and the Sea",
+        target_author="Ernest Hemingway",
+    ) < 0.40
+    assert score_edition_candidate(
+        real_book,
+        target_title="The Old Man and the Sea",
+        target_author="Ernest Hemingway",
+    ) >= 0.78
+    enriched_book = {**real_book, "num_pages": 127, "edition_format": "Paperback"}
+    assert score_edition_candidate(
+        enriched_book,
+        target_title="The Old Man and the Sea",
+        target_author="Ernest Hemingway",
+    ) >= 0.95
+
+    # 2. parse_book_page_html must ignore public /review/show/<id> links and only match user's own review
+    public_only_html = """
+    <html>
+      <head><meta property="og:image" content="https://images-na.ssl-images-amazon.com/books/2165.jpg" /></head>
+      <body>
+        <a href="/review/show/42248298">Other reader review</a>
+      </body>
+    </html>
+    """
+    parsed_pub = parse_book_page_html(public_only_html)
+    assert parsed_pub["review_id"] == ""
+    assert parsed_pub["cover_url"] == "https://images-na.ssl-images-amazon.com/books/2165.jpg"
+
+    own_review_html = """
+    <html><body>
+      <img class="ResponsiveImage" src="https://images-na.ssl-images-amazon.com/books/own.jpg" />
+      <a href="/review/show/42248298">Stranger review</a>
+      <a href="/review/edit/987654321">Edit my review</a>
+    </body></html>
+    """
+    parsed_own = parse_book_page_html(own_review_html)
+    assert parsed_own["review_id"] == "987654321"
+    assert parsed_own["cover_url"] == "https://images-na.ssl-images-amazon.com/books/own.jpg"
+
+    # 3. CrossPoint catchup: snapshot recorded BEFORE Goodreads was enabled (synced_to_goodreads=0)
+    # must sync on the next poll once Goodreads is enabled even when remote_timestamp is unchanged.
+    db = _isolated_db(tmp_path)
+    now_ts = 1764530000
+    db.save_goodreads_config(
+        enabled=True,
+        cookie_header="session-id=ok",
+        user_id="424242",
+        crosspoint_enabled=True,
+        crosspoint_url="https://sync.crosspointreader.com",
+        crosspoint_username="daniel",
+        crosspoint_auth_key=hash_kosync_password("secret123"),
+    )
+    db.upsert_goodreads_mapping({
+        "partial_md5": "doc_catchup",
+        "title": "Nybyggere",
+        "author": "Vilhelm Moberg",
+        "goodreads_book_id": "102",
+        "status": "matched",
+    })
+    db.upsert_crosspoint_snapshot({
+        "document": "doc_catchup",
+        "title": "Nybyggere",
+        "authors": "Vilhelm Moberg",
+        "percentage": 10.89,
+        "status": "reading",
+        "device": "Xteink X4 Pro",
+        "remote_timestamp": now_ts - 3600,
+        "synced_to_goodreads": 0,
+    })
+
+    gr_mock = MockGoodreadsRouter()
+    gr_svc = GoodreadsSyncService(
+        db=db,
+        transport=httpx.MockTransport(gr_mock.handler),
+        date_provider=lambda: "2026-11-30",
+    )
+
+    def cp_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "document": "doc_catchup",
+                        "title": "Nybyggere",
+                        "authors": "Vilhelm Moberg",
+                        "percentage": 0.1089,
+                        "status": "reading",
+                        "device": "Xteink X4 Pro",
+                        "timestamp": now_ts - 3600,  # Unchanged timestamp
+                    }
+                ]
+            },
+        )
+
+    cp_svc = CrossPointSyncService(db=db, transport=httpx.MockTransport(cp_handler))
+    res = await cp_svc.poll_and_sync(gr_svc, now_ts=now_ts)
+    assert res["synced_to_goodreads"] == 1
+    assert any(
+        p["path"] == "/user_status" and p["data"].get("user_status[percent]") == "11"
+        for p in gr_mock.posts
+    )
+    snap = db.get_crosspoint_snapshot("doc_catchup")
+    assert snap is not None
+    assert int(snap["synced_to_goodreads"]) == 1
 
 
 def test_luajit21_kosync_goodreads_edition_picker_and_finish_rating(tmp_path, client, monkeypatch):
