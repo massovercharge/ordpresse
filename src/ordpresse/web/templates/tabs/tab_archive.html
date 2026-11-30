@@ -1,0 +1,548 @@
+<!-- Tab 5: Bogarkiv, CrossPoint OPDS, Læs Senere, Udklip & Goodreads Sync -->
+<div id="tab-archive" class="tab-panel hidden space-y-8" role="tabpanel" aria-labelledby="btn-tab-archive">
+
+    <!-- Section: 📚 Centralt Bogarkiv & CrossPoint OPDS Katalog -->
+    <div id="books-archive-section"
+        class="bg-slate-900/80 rounded-2xl border border-slate-800 p-6 sm:p-8 shadow-xl space-y-6">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-4 gap-4">
+            <div class="flex items-center gap-3">
+                <div
+                    class="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 text-xl font-bold">
+                    📚
+                </div>
+                <div>
+                    <h3 class="text-lg font-bold text-white tracking-tight flex flex-wrap items-center gap-2">
+                        <span>Centralt Bogarkiv &amp; CrossPoint OPDS</span>
+                        <span
+                            class="text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2.5 py-0.5 rounded-full font-mono font-semibold">OPDS
+                            1.2 Feed</span>
+                        <span
+                            class="text-[10px] bg-blue-500/10 text-blue-400 border border-blue-500/20 px-2 py-0.5 rounded-full font-mono uppercase">CrossPoint
+                            Sync Klar</span>
+                    </h3>
+                    <p class="text-xs text-slate-400">
+                        Bøger hentet via Anna Fetch arkiveres centralt på serveren med kanoniske filnavne og
+                        serveres via OPDS til din lille CrossPoint-læser (Xteink X4 Pro).
+                    </p>
+                </div>
+            </div>
+            <div class="flex items-center gap-2">
+                <button type="button" id="refresh-books-btn"
+                    class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-semibold transition-all flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer"
+                    title="Genindlæs bogarkivet">
+                    <span>↻</span> <span>Opdater arkiv</span>
+                </button>
+            </div>
+        </div>
+
+        <!-- Section: 🧼 Upload & Vask EPUB (Bogvaskeri v2.0) -->
+        <div class="bg-slate-950/60 p-5 rounded-xl border border-cyan-500/30 space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                    <h4 class="text-xs font-semibold text-cyan-300 uppercase tracking-wider flex items-center gap-1.5">
+                        <span>🧼</span> <span>Upload &amp; Vask EPUB til Biblioteket</span>
+                    </h4>
+                    <p class="text-[11px] text-slate-400 mt-0.5">
+                        Upload en lokal EPUB-bog til serverens arkiv. Bogen køres automatisk igennem <strong>Bogvaskeri v2.0</strong> (OCR-heling, dansk typografi «...», CSS/billed-optimering og offline leksikoncache) og placeres i dit OPDS-katalog til Kindle &amp; CrossPoint.
+                    </p>
+                </div>
+                <div class="flex items-center gap-3">
+                    <label class="inline-flex items-center gap-2 cursor-pointer text-xs text-slate-300 select-none">
+                        <input type="checkbox" id="epub-wash-checkbox" checked class="w-4 h-4 rounded border-slate-700 bg-slate-900 text-cyan-500 focus:ring-cyan-500">
+                        <span>Kør Bogvaskeri (Anbefales)</span>
+                    </label>
+                    <span class="text-[10px] bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 px-2 py-0.5 rounded-full font-mono uppercase">Vaskeri v2.0</span>
+                </div>
+            </div>
+
+            <!-- Drag & Drop Zone -->
+            <div id="epub-drop-zone" class="border-2 border-dashed border-slate-700 hover:border-cyan-400 rounded-xl p-6 text-center cursor-pointer transition-all bg-slate-900/40 hover:bg-slate-900/80">
+                <input type="file" id="epub-file-input" accept=".epub" class="hidden">
+                <div class="space-y-2 pointer-events-none">
+                    <div class="text-3xl text-cyan-400">📖 ➔ 🧼</div>
+                    <div class="text-xs text-slate-200 font-medium">
+                        Træk &amp; slip en <code class="text-cyan-300 font-mono">.epub</code> fil her, eller <span class="text-cyan-400 underline">klik for at gennemse computeren</span>
+                    </div>
+                    <p class="text-[11px] text-slate-500">
+                        Bogen vaskes, forsynes med kanonisk filnavn (<code class="text-amber-300 font-mono">Titel_Forfatter.epub</code>) og gøres klar til lynhurtig download via OPDS.
+                    </p>
+                </div>
+            </div>
+
+            <!-- Upload Status / Feedback -->
+            <div id="epub-upload-status" class="hidden p-4 rounded-xl text-xs space-y-2 bg-slate-900 border border-slate-800"></div>
+        </div>
+
+        <!-- OPDS Integration & CrossPoint / Kindle Setup Card -->
+        <div class="bg-slate-950/60 p-5 rounded-xl border border-slate-800 space-y-4">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                    <h4
+                        class="text-xs font-semibold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
+                        <span>📡</span> <span>Forbind Kindle (KOReader) &amp; CrossPoint via OPDS</span>
+                    </h4>
+                    <p class="text-[11px] text-slate-400 mt-0.5">
+                        Brug din Ordpresse API-nøgle til at forbinde dine e-læsere over internettet (<code
+                            class="text-emerald-400 font-mono">https://ordpresse.seame.click</code>) &mdash; også
+                        når du er på farten.
+                    </p>
+                </div>
+
+                <!-- Host Selector: Force seame.click by default -->
+                <div
+                    class="flex items-center gap-3 bg-slate-900/90 px-3 py-1.5 rounded-xl border border-slate-800 text-[11px]">
+                    <span class="text-slate-400 font-medium">Adresse:</span>
+                    <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input type="radio" name="opds-host-mode" id="host-mode-public"
+                            value="https://ordpresse.seame.click" checked
+                            class="text-emerald-500 focus:ring-emerald-500">
+                        <span class="text-emerald-300 font-semibold">🌐 seame.click</span>
+                        <span class="text-slate-500 text-[10px] hidden sm:inline">(Overalt)</span>
+                    </label>
+                    <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input type="radio" name="opds-host-mode" id="host-mode-local"
+                            value="http://192.168.50.5:18088" class="text-slate-400 focus:ring-slate-500">
+                        <span class="text-slate-400">🏠 Lokalt LAN</span>
+                    </label>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                <div class="md:col-span-4 space-y-1">
+                    <label for="opds-api-key-input" class="block text-xs font-medium text-slate-400">Din API-nøgle
+                        (ord_...):</label>
+                    <input type="text" id="opds-api-key-input" placeholder="Indsæt din API-nøgle (ord_...)"
+                        class="w-full px-3 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs font-mono text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500 transition-colors">
+                </div>
+                <div class="md:col-span-8 space-y-1">
+                    <label for="opds-feed-url-input" class="block text-xs font-medium text-slate-400">CrossPoint
+                        OPDS Katalog-URL:</label>
+                    <div class="flex flex-wrap sm:flex-nowrap gap-2">
+                        <input type="text" id="opds-feed-url-input" readonly
+                            value="https://ordpresse.seame.click/opds"
+                            class="flex-1 px-3.5 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs font-mono text-emerald-300 select-all focus:outline-none">
+                        <button type="button" id="copy-opds-url-btn"
+                            class="px-3.5 py-2 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold text-xs rounded-xl transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 shrink-0"
+                            title="Kopier komplet OPDS URL til udklipsholderen">
+                            <span>📋</span> <span id="copy-opds-label">Kopier URL</span>
+                        </button>
+                        <button type="button" id="download-opds-json-btn"
+                            class="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold text-xs rounded-xl transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 shrink-0"
+                            title="Hent opds.json til at lægge direkte i .crosspoint/ på SD-kortet">
+                            <span>⬇</span> <span>Hent opds.json</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Step-by-step CrossPoint guide -->
+            <details open
+                class="bg-slate-900/60 rounded-xl p-4 sm:p-5 border border-slate-800/80 text-xs space-y-4 text-slate-300">
+                <summary
+                    class="font-bold text-sm text-white cursor-pointer hover:text-emerald-300 select-none flex items-center justify-between">
+                    <div class="flex items-center gap-2">
+                        <span>📖</span> <span>3 nemme måder at overføre til CrossPoint (undgå at taste på
+                            e-ink!)</span>
+                    </div>
+                    <span class="text-[11px] text-slate-500 font-normal">Klik for at folde sammen/ud</span>
+                </summary>
+
+                <!-- Methods Grid -->
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2">
+                    <!-- Method 1: Web UI -->
+                    <div class="p-3.5 rounded-xl bg-slate-950/80 border border-emerald-500/30 space-y-2 relative">
+                        <span
+                            class="text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full font-semibold uppercase">Metode
+                            1 (Anbefales)</span>
+                        <h5 class="text-xs font-bold text-white flex items-center gap-1.5">
+                            <span>🌐</span> <span>CrossPoint Web UI</span>
+                        </h5>
+                        <p class="text-[11px] text-slate-400 leading-relaxed">
+                            CrossPoint har en indbygget webside, når den er på Wi-Fi. 0 tastning på e-ink:
+                        </p>
+                        <ol class="list-decimal list-inside text-[11px] text-slate-300 space-y-1">
+                            <li>Tænd Wi-Fi på CrossPoint.</li>
+                            <li>Se IP'en på CrossPoints skærm eller åbn <code
+                                    class="text-amber-300 font-mono">http://crosspoint.local/settings</code> på din
+                                PC/telefon.</li>
+                            <li>Gå til <strong>OPDS</strong>-menuen, tryk <em>Add</em>, og indsæt den kopierede URL
+                                med <strong>Ctrl+V</strong>.</li>
+                        </ol>
+                    </div>
+
+                    <!-- Method 2: SD card opds.json -->
+                    <div class="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
+                        <span
+                            class="text-[10px] bg-blue-500/15 text-blue-300 border border-blue-500/30 px-2 py-0.5 rounded-full font-semibold uppercase">Metode
+                            2 (1-klik fil)</span>
+                        <h5 class="text-xs font-bold text-white flex items-center gap-1.5">
+                            <span>💾</span> <span>Gem på SD-kort / USB-C</span>
+                        </h5>
+                        <p class="text-[11px] text-slate-400 leading-relaxed">
+                            Læg konfigurationsfilen direkte på hukommelseskortet:
+                        </p>
+                        <ol class="list-decimal list-inside text-[11px] text-slate-300 space-y-1">
+                            <li>Tryk på knappen <strong>"⬇ Hent opds.json"</strong> herover.</li>
+                            <li>Slut CrossPoint til computeren via USB-C (eller sæt SD-kortet i PC'en).</li>
+                            <li>Kopier <code class="text-amber-300 font-mono">opds.json</code> ind i mappen <code
+                                    class="text-amber-300 font-mono">.crosspoint/</code> på SD-kortet.</li>
+                        </ol>
+                    </div>
+
+                    <!-- Method 3: Short key / Manual -->
+                    <div class="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
+                        <span
+                            class="text-[10px] bg-slate-800 text-slate-400 border border-slate-700 px-2 py-0.5 rounded-full font-semibold uppercase">Metode
+                            3 (Tast selv)</span>
+                        <h5 class="text-xs font-bold text-white flex items-center gap-1.5">
+                            <span>⌨️</span> <span>Tast selv (Kort URL)</span>
+                        </h5>
+                        <p class="text-[11px] text-slate-400 leading-relaxed">
+                            Du behøver ikke taste den lange nøgle i URL-feltet på skærmen:
+                        </p>
+                        <ul class="list-disc list-inside text-[11px] text-slate-300 space-y-1">
+                            <li><strong>URL:</strong> <code
+                                    class="text-emerald-300 font-mono">https://ordpresse.seame.click/opds</code>
+                                (kun 32 tegn!)</li>
+                            <li><strong>Username:</strong> Din nøgle (eller opret en nem nøgle som <code
+                                    class="text-amber-300 font-mono">ord_x4</code>).</li>
+                            <li><strong>Password:</strong> Efterlades tomt.</li>
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Sync notice -->
+                <div class="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-1.5 text-xs">
+                    <div class="flex items-center gap-2 font-bold text-white">
+                        <span>🔄</span> <span>CrossPoint Sync (KOSync) synkronisering</span>
+                    </div>
+                    <p class="text-slate-400 text-[11px] leading-relaxed">
+                        Sørg for at <strong>CrossPoint Sync</strong> er aktiveret i indstillingerne med samme
+                        KOSync-konto som på din Kindle KOReader. Da Ordpresse altid serverer den rå, uændrede binære
+                        EPUB-fil og standardiserede filnavne (<code
+                            class="text-amber-300 font-mono">Titel_Forfatter.epub</code>), er fil-hashen 100%
+                        identisk på begge enheder — dine læste sider, procent og bogmærker synkroniseres automatisk!
+                    </p>
+                </div>
+
+                <!-- Security & Privacy note -->
+                <div
+                    class="p-3 rounded-lg bg-emerald-500/5 border border-emerald-500/20 flex items-start gap-2.5 text-[11px] text-slate-300">
+                    <span class="text-emerald-400 text-sm">🔒</span>
+                    <div>
+                        <strong class="text-emerald-300">100% Privat &amp; Sikker adgang:</strong>
+                        Dette OPDS-feed er beskyttet af kryptografisk nøglevalidering. Uden en gyldig <code
+                            class="text-emerald-400 font-mono">ord_...</code> API-nøgle afviser serveren
+                        øjeblikkeligt enhver forespørgsel med <code
+                            class="text-slate-400 font-mono">401 Unauthorized</code>. Ingen udenforstående kan se
+                        hvilke bøger du har i biblioteket.
+                    </div>
+                </div>
+            </details>
+        </div>
+
+        <!-- Archived Books List & Stats -->
+        <div class="space-y-3">
+            <div class="flex items-center justify-between">
+                <div class="flex items-center gap-2">
+                    <h4 class="text-xs font-semibold text-slate-300 uppercase tracking-wider">
+                        Arkiverede Bøger i Biblioteket
+                    </h4>
+                    <span id="books-count-badge"
+                        class="text-[10px] bg-slate-800 text-slate-400 px-2 py-0.5 rounded-full font-mono">Indlæser...</span>
+                </div>
+                <div id="books-storage-stat" class="text-xs text-slate-400 font-mono"></div>
+            </div>
+
+            <div class="border border-slate-800 rounded-xl overflow-hidden bg-slate-950/60 shadow-inner">
+                <div class="overflow-x-auto">
+                    <table class="w-full text-left text-xs">
+                        <thead
+                            class="bg-slate-900/90 text-slate-400 uppercase text-[10px] tracking-wider border-b border-slate-800">
+                            <tr>
+                                <th class="py-3 px-4">Titel &amp; Forfatter</th>
+                                <th class="py-3 px-4">Kanonisk Filnavn</th>
+                                <th class="py-3 px-4">Format</th>
+                                <th class="py-3 px-4">Størrelse</th>
+                                <th class="py-3 px-4">Dato</th>
+                                <th class="py-3 px-4 text-right">Handlinger</th>
+                            </tr>
+                        </thead>
+                        <tbody id="books-tbody" class="divide-y divide-slate-800/60 text-slate-300">
+                            <tr>
+                                <td colspan="6" class="py-8 text-center text-slate-500 italic">Indlæser bogarkiv...
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Section: v1.6.0 Læs Senere (Web-til-EPUB) & Synkroniserede Citater/Gloser -->
+    <div id="articles-and-udklip-section"
+        class="bg-slate-900/80 rounded-2xl border border-slate-800 p-6 sm:p-8 shadow-xl space-y-6">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-4 gap-4">
+            <div class="flex items-center gap-3">
+                <div
+                    class="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 text-sm font-mono font-bold">
+                    v1.6
+                </div>
+                <div>
+                    <h3 class="text-lg font-bold text-white tracking-tight">
+                        Læs Senere (Web-til-EPUB) &amp; Synkroniserede Udklip
+                    </h3>
+                    <p class="text-xs text-slate-400">
+                        Gem lange web-artikler som vaskede E-Ink EPUB-filer til din Kindle (<code class="text-amber-300 font-mono">/opds/articles</code>), og gennemse citater &amp; gloser fra KOReader.
+                    </p>
+                </div>
+            </div>
+            <button type="button" id="refresh-v16-btn"
+                class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-semibold transition-all cursor-pointer">
+                ↻ Opdater
+            </button>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <!-- Web-til-EPUB Form & Liste -->
+            <div class="bg-slate-950/60 p-5 rounded-xl border border-slate-800 space-y-4">
+                <h4 class="text-xs font-semibold text-amber-300 uppercase tracking-wider">
+                    Gem Web-Artikel til Kindle ('Læs Senere')
+                </h4>
+                <div class="space-y-2.5">
+                    <input type="url" id="article-url-input"
+                        placeholder="https://... (eller efterlad tom ved indsat tekst bag login)"
+                        class="w-full px-3 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-500">
+                    <div class="grid grid-cols-2 gap-2">
+                        <input type="text" id="article-title-input" placeholder="Valgfri titel..."
+                            class="px-3 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-500">
+                        <input type="text" id="article-author-input" placeholder="Valgfri forfatter/medie..."
+                            class="px-3 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-500">
+                    </div>
+                    <textarea id="article-raw-input" rows="3"
+                        placeholder="Valgfri rå tekst eller HTML (til artikler bag betalingsmur som Weekendavisen/Zetland)..."
+                        class="w-full px-3 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-amber-500"></textarea>
+                    <div class="flex items-center justify-between gap-2">
+                        <span id="article-save-status" class="text-[11px] text-slate-400"></span>
+                        <button type="button" id="article-save-btn"
+                            class="px-4 py-2 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-xl text-xs font-semibold transition-all cursor-pointer">
+                            Konverter &amp; Gem EPUB
+                        </button>
+                    </div>
+                </div>
+
+                <div id="saved-articles-list" class="divide-y divide-slate-800/70 max-h-60 overflow-y-auto text-xs text-slate-300">
+                    <div class="py-3 text-slate-500 italic">Indlæser gemte artikler...</div>
+                </div>
+            </div>
+
+            <!-- Synkroniserede Citater & Gloser -->
+            <div class="bg-slate-950/60 p-5 rounded-xl border border-slate-800 space-y-4">
+                <div class="flex items-center justify-between">
+                    <h4 class="text-xs font-semibold text-cyan-300 uppercase tracking-wider">
+                        Højdepunkter &amp; Glosebog fra KOReader
+                    </h4>
+                    <span id="udklip-count-badge" class="text-[10px] bg-slate-800 text-slate-400 px-2 py-0.5 rounded-full font-mono">0</span>
+                </div>
+                <div id="udklip-highlights-list" class="divide-y divide-slate-800/70 max-h-80 overflow-y-auto text-xs text-slate-300">
+                    <div class="py-3 text-slate-500 italic">Indlæser citater og gloser...</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Section: Goodreads & CrossPoint Sync (Xteink X4 Pro + KOReader) -->
+    <div id="goodreads-sync-section"
+        class="bg-slate-900/80 rounded-2xl border border-slate-800 p-6 sm:p-8 shadow-xl space-y-6">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-4 gap-4">
+            <div class="flex items-center gap-3">
+                <div
+                    class="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 text-lg font-bold">
+                    📚
+                </div>
+                <div>
+                    <h3 class="text-lg font-bold text-white tracking-tight flex flex-wrap items-center gap-2">
+                        <span>Goodreads &amp; CrossPoint Sync</span>
+                        <span id="gr-status-badge"
+                            class="text-[10px] bg-slate-800 text-slate-300 border border-slate-700 px-2.5 py-0.5 rounded-full font-mono">Indlæser...</span>
+                        <span id="gr-wtr-badge"
+                            class="text-[10px] bg-amber-500/10 text-amber-300 border border-amber-500/20 px-2 py-0.5 rounded-full font-mono">0 Want-to-Read</span>
+                    </h3>
+                    <p class="text-xs text-slate-400">
+                        Automatisk synkronisering af start-/slutdatoer, læseprocent og udgave-matching fra både
+                        <strong>sync.crosspointreader.com</strong> (Xteink X4 Pro) og <strong>KOReader</strong>.
+                    </p>
+                </div>
+            </div>
+            <div class="flex items-center gap-2">
+                <button type="button" id="gr-refresh-btn"
+                    class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-semibold transition-all cursor-pointer">
+                    ↻ Opdater
+                </button>
+            </div>
+        </div>
+
+        <!-- Silent Auth Expiry Warning Banner -->
+        <div id="gr-auth-warning" class="hidden p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200 flex items-start justify-between gap-4">
+            <div class="space-y-1">
+                <div class="font-bold text-red-300">⚠️ Goodreads-sessionen er udløbet eller mangler</div>
+                <p id="gr-auth-warning-text" class="text-[11px] text-red-200/80"></p>
+            </div>
+            <button type="button" id="gr-flush-queue-btn"
+                class="px-3 py-1.5 bg-red-500/20 hover:bg-red-500/30 text-red-200 border border-red-500/40 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer">
+                Prøv kø igen
+            </button>
+        </div>
+
+        <!-- Config Grid: Goodreads + CrossPoint -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <!-- Goodreads Settings -->
+            <div class="bg-slate-950/60 p-5 rounded-xl border border-slate-800 space-y-4">
+                <div class="flex items-center justify-between">
+                    <h4 class="text-xs font-semibold text-emerald-300 uppercase tracking-wider">
+                        Goodreads-konto &amp; Match-regler
+                    </h4>
+                    <label class="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                        <input type="checkbox" id="gr-enabled-checkbox" class="rounded border-slate-600 bg-slate-900 text-emerald-500">
+                        <span>Aktivér synk</span>
+                    </label>
+                </div>
+
+                <div class="space-y-2.5 text-xs">
+                    <div>
+                        <label class="block text-[11px] text-slate-400 mb-1">Goodreads Cookie-header (indsæt ny ved fornyelse)</label>
+                        <textarea id="gr-cookie-input" rows="2"
+                            placeholder="Indsæt Cookie-header fra browserens DevTools på goodreads.com..."
+                            class="w-full px-3 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs font-mono text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500"></textarea>
+                        <div id="gr-cookie-preview" class="text-[10px] text-slate-500 mt-1 font-mono"></div>
+                    </div>
+                    <div class="grid grid-cols-3 gap-2">
+                        <div>
+                            <label class="block text-[10px] text-slate-400 mb-1">Start &gt; (%)</label>
+                            <input type="number" id="gr-start-pct" step="0.5" min="0" max="25" value="2"
+                                class="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 font-mono">
+                        </div>
+                        <div>
+                            <label class="block text-[10px] text-slate-400 mb-1">Færdig &ge; (%)</label>
+                            <input type="number" id="gr-finish-pct" step="0.5" min="80" max="100" value="98"
+                                class="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 font-mono">
+                        </div>
+                        <div>
+                            <label class="block text-[10px] text-slate-400 mb-1">Debounce (%)</label>
+                            <input type="number" id="gr-delta-pct" step="1" min="1" max="50" value="5"
+                                class="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 font-mono">
+                        </div>
+                    </div>
+                    <div>
+                        <label class="block text-[11px] text-slate-400 mb-1">Notifikations-webhook ved udløbet cookie (valgfri n8n/Pushover)</label>
+                        <input type="url" id="gr-webhook-input" placeholder="https://..."
+                            class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 placeholder-slate-500">
+                    </div>
+                </div>
+
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <span id="gr-config-status" class="text-[11px] text-slate-400"></span>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button type="button" id="gr-wtr-refresh-btn"
+                            class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 rounded-lg text-xs font-semibold cursor-pointer">
+                            ↻ Hent Want-to-Read
+                        </button>
+                        <button type="button" id="gr-save-btn"
+                            class="px-3.5 py-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 rounded-lg text-xs font-semibold cursor-pointer">
+                            Gem &amp; Verificer
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- CrossPoint Sync Settings (Xteink X4 Pro) -->
+            <div class="bg-slate-950/60 p-5 rounded-xl border border-slate-800 space-y-4">
+                <div class="flex items-center justify-between">
+                    <h4 class="text-xs font-semibold text-blue-300 uppercase tracking-wider">
+                        CrossPoint Sync (Xteink X4 Pro)
+                    </h4>
+                    <label class="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                        <input type="checkbox" id="cp-enabled-checkbox" class="rounded border-slate-600 bg-slate-900 text-blue-500">
+                        <span>Aktivér poller</span>
+                    </label>
+                </div>
+
+                <div class="space-y-2.5 text-xs">
+                    <div>
+                        <label class="block text-[11px] text-slate-400 mb-1">CrossPoint Sync Server URL</label>
+                        <input type="url" id="cp-url-input" value="https://sync.crosspointreader.com"
+                            class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200">
+                    </div>
+                    <div class="grid grid-cols-2 gap-2">
+                        <div>
+                            <label class="block text-[11px] text-slate-400 mb-1">Brugernavn (x-auth-user)</label>
+                            <input type="text" id="cp-username-input" placeholder="dit brugernavn"
+                                class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200">
+                        </div>
+                        <div>
+                            <label class="block text-[11px] text-slate-400 mb-1">Adgangskode (MD5-hashes)</label>
+                            <input type="password" id="cp-password-input" placeholder="••••••••"
+                                class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200">
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-2 gap-2 items-end">
+                        <div>
+                            <label class="block text-[10px] text-slate-400 mb-1">Polling-interval (sek.)</label>
+                            <input type="number" id="cp-poll-sec-input" min="30" max="86400" value="300"
+                                class="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200">
+                        </div>
+                        <div id="cp-last-poll-info" class="text-[11px] text-slate-400 pb-1.5 truncate"></div>
+                    </div>
+                </div>
+
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <span id="cp-config-status" class="text-[11px] text-slate-400"></span>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button type="button" id="cp-sync-now-btn"
+                            class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 rounded-lg text-xs font-semibold cursor-pointer">
+                            ↻ Hent fra CrossPoint nu
+                        </button>
+                        <button type="button" id="cp-save-btn"
+                            class="px-3.5 py-1.5 bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border border-blue-500/30 rounded-lg text-xs font-semibold cursor-pointer">
+                            Gem &amp; Test
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Human-in-the-Loop Edition Picker -->
+        <div id="gr-pending-reviews-box" class="hidden bg-amber-500/5 border border-amber-500/30 rounded-xl p-5 space-y-4">
+            <div class="flex items-center justify-between">
+                <h4 class="text-xs font-bold text-amber-300 uppercase tracking-wider">
+                    Vælg Goodreads-udgave (Afventer brugervalg)
+                </h4>
+                <span id="gr-pending-count-badge" class="text-[10px] bg-amber-500/20 text-amber-300 px-2 py-0.5 rounded-full font-mono">0</span>
+            </div>
+            <div id="gr-pending-reviews-list" class="space-y-4"></div>
+        </div>
+
+        <!-- Bound Mappings & CrossPoint Books -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div class="space-y-2">
+                <h4 class="text-xs font-semibold text-slate-300 uppercase tracking-wider">
+                    Bundne Goodreads-bøger ("Bind én gang")
+                </h4>
+                <div id="gr-mappings-list" class="divide-y divide-slate-800/70 border border-slate-800 rounded-xl bg-slate-950/60 max-h-72 overflow-y-auto text-xs text-slate-300 px-4">
+                    <div class="py-4 text-slate-500 italic">Ingen bøger matchet endnu.</div>
+                </div>
+            </div>
+            <div class="space-y-2">
+                <h4 class="text-xs font-semibold text-slate-300 uppercase tracking-wider">
+                    Seneste bøger fra CrossPoint Sync
+                </h4>
+                <div id="cp-books-list" class="divide-y divide-slate-800/70 border border-slate-800 rounded-xl bg-slate-950/60 max-h-72 overflow-y-auto text-xs text-slate-300 px-4">
+                    <div class="py-4 text-slate-500 italic">Ingen CrossPoint-bøger hentet endnu.</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+
+</div>

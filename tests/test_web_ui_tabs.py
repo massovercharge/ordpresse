@@ -27,6 +27,7 @@ def test_index_page_contains_all_five_tabs(auth_client):
     assert 'data-target="tab-build"' in html
     assert 'data-target="tab-devices"' in html
     assert 'data-target="tab-store"' in html
+    assert 'data-target="tab-archive"' in html
     assert 'data-target="tab-admin"' in html
 
     # Tab panels
@@ -34,7 +35,15 @@ def test_index_page_contains_all_five_tabs(auth_client):
     assert 'id="tab-build"' in html
     assert 'id="tab-devices"' in html
     assert 'id="tab-store"' in html
+    assert 'id="tab-archive"' in html
     assert 'id="tab-admin"' in html
+
+    # Ensure sections live in their dedicated tabs
+    store_pos = html.index('id="tab-store"')
+    archive_pos = html.index('id="tab-archive"')
+    assert store_pos < html.index('id="plugin-store-section"') < archive_pos
+    assert archive_pos < html.index('id="books-archive-section"')
+    assert archive_pos < html.index('id="goodreads-sync-section"')
 
     # Script tags for modular JS
     assert '/static/js/utils.js' in html

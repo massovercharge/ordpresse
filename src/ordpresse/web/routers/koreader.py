@@ -23,7 +23,7 @@ from ordpresse.web.plugin_store import (
     get_plugin_by_id,
     get_plugin_zip,
 )
-from ordpresse.web.state import laundry_service, mirror_prober
+from ordpresse.web.state import goodreads_service, laundry_service, mirror_prober
 
 logger = logging.getLogger(__name__)
 
@@ -425,10 +425,40 @@ class ProgressPushPayload(BaseModel):
     partial_md5: str = ""
     title: str = ""
     author: str = ""
+    isbn: str = ""
     percentage: float = 0.0
     xpointer: str = ""
     chapter_index: Optional[int] = None
     paragraph_index: Optional[int] = None
+    session_seconds: int = 0
+    is_close: bool = False
+    finished: bool = False
+    rating: Optional[int] = Field(default=None, ge=1, le=5)
+
+
+class GoodreadsKoreaderResolvePayload(BaseModel):
+    partial_md5: str = ""
+    title: str = ""
+    author: str = ""
+    goodreads_book_id: str = Field(..., min_length=1)
+
+
+class GoodreadsKoreaderFinishPayload(BaseModel):
+    partial_md5: str = ""
+    title: str = ""
+    author: str = ""
+    isbn: str = ""
+    percentage: float = 100.0
+    rating: Optional[int] = Field(default=None, ge=1, le=5)
+
+
+class GoodreadsKoreaderSyncPayload(BaseModel):
+    partial_md5: str = ""
+    title: str = ""
+    author: str = ""
+    isbn: str = ""
+    percentage: float = 0.0
+    force: bool = True
 
 
 class UdklipSyncPayload(BaseModel):
@@ -440,7 +470,7 @@ class UdklipSyncPayload(BaseModel):
 
 @router.put("/api/v1/koreader/sync/progress")
 async def push_reading_progress_endpoint(payload: ProgressPushPayload, request: Request):
-    """Modtager aktuel læseposition ved sideskift/dvale fra KOReader eller CrossPoint."""
+    """Modtager aktuel læseposition ved sideskift/dvale fra KOReader eller CrossPoint og trigger Goodreads-synk."""
     db = Database()
     api_key = extract_request_api_key(request)
     device = verify_api_key(api_key, db)
@@ -458,7 +488,25 @@ async def push_reading_progress_endpoint(payload: ProgressPushPayload, request: 
         paragraph_index=payload.paragraph_index,
         device_name=device.get("device_name", "KOReader"),
     )
-    return {"status": "ok", "timestamp": rec["updated_at"], "progress": rec}
+
+    gr_result: dict[str, Any] = {"status": "disabled"}
+    try:
+        gr_result = await goodreads_service.sync_reading_event(
+            partial_md5=payload.partial_md5,
+            title=payload.title,
+            author=payload.author,
+            isbn=payload.isbn,
+            percentage=payload.percentage,
+            session_seconds=payload.session_seconds,
+            is_close=payload.is_close,
+            finished=payload.finished,
+            rating=payload.rating,
+        )
+    except Exception as exc:
+        logger.warning(f"Goodreads hook fejl under progress sync: {exc}")
+        gr_result = {"status": "error", "detail": str(exc)}
+
+    return {"status": "ok", "timestamp": rec["updated_at"], "progress": rec, "goodreads": gr_result}
 
 
 @router.get("/api/v1/koreader/sync/progress")
@@ -530,5 +578,107 @@ async def mark_koreader_article_read_endpoint(md5: str, request: Request):
     if not updated:
         raise HTTPException(status_code=404, detail="Artiklen blev ikke fundet.")
     return {"status": "ok", "md5": md5.strip().lower(), "is_read": True}
+
+
+# -------------------------------------------------------------------
+# Goodreads Sync Endpoints for KOReader (API-key authenticated)
+# -------------------------------------------------------------------
+
+
+@router.get("/api/v1/koreader/goodreads/status")
+async def koreader_goodreads_status_endpoint(
+    request: Request,
+    md5: str = "",
+    title: str = "",
+    author: str = "",
+    isbn: str = "",
+    resolve: bool = True,
+):
+    """Returnerer Goodreads-matchstatus og evt. kandidater til valg af udgave på KOReader."""
+    db = Database()
+    api_key = extract_request_api_key(request)
+    verify_api_key(api_key, db)
+
+    cfg = db.get_goodreads_config()
+    if not cfg.get("enabled"):
+        return {"status": "disabled", "candidates": []}
+
+    existing = db.get_goodreads_mapping(partial_md5=md5, title=title, author=author)
+    if existing and existing.get("status") == "matched":
+        return {"status": "matched", "mapping": existing, "candidates": existing.get("candidates", [])}
+    if existing and existing.get("status") == "needs_review" and existing.get("candidates"):
+        return {"status": "needs_review", "mapping": existing, "candidates": existing.get("candidates", [])}
+
+    if not cfg.get("cookie_header"):
+        return {"status": "needs_auth", "detail": "Goodreads-cookie mangler i Web UI.", "candidates": []}
+
+    if not resolve and existing:
+        return {"status": existing.get("status", "needs_review"), "mapping": existing, "candidates": existing.get("candidates", [])}
+
+    try:
+        return await goodreads_service.resolve_book_candidates(
+            partial_md5=md5,
+            title=title,
+            author=author,
+            isbn=isbn,
+        )
+    except Exception as exc:
+        return {"status": "needs_auth" if "udløbet" in str(exc).lower() else "error", "detail": str(exc), "candidates": []}
+
+
+@router.post("/api/v1/koreader/goodreads/resolve")
+async def koreader_goodreads_resolve_endpoint(payload: GoodreadsKoreaderResolvePayload, request: Request):
+    """Binder en bog til brugerens valgte Goodreads-udgave direkte fra KOReader."""
+    db = Database()
+    api_key = extract_request_api_key(request)
+    verify_api_key(api_key, db)
+
+    try:
+        res = await goodreads_service.bind_manual_edition(
+            partial_md5=payload.partial_md5,
+            title=payload.title,
+            author=payload.author,
+            goodreads_book_id=payload.goodreads_book_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return res
+
+
+@router.post("/api/v1/koreader/goodreads/sync")
+async def koreader_goodreads_sync_endpoint(payload: GoodreadsKoreaderSyncPayload, request: Request):
+    """Tvinger øjeblikkelig Goodreads-synkronisering for den åbne bog fra KOReader."""
+    db = Database()
+    api_key = extract_request_api_key(request)
+    verify_api_key(api_key, db)
+
+    return await goodreads_service.sync_reading_event(
+        partial_md5=payload.partial_md5,
+        title=payload.title,
+        author=payload.author,
+        isbn=payload.isbn,
+        percentage=payload.percentage,
+        force=payload.force,
+    )
+
+
+@router.post("/api/v1/koreader/goodreads/finish")
+async def koreader_goodreads_finish_endpoint(payload: GoodreadsKoreaderFinishPayload, request: Request):
+    """Markerer en bog som færdig på Goodreads med dags dato og valgfri 1-5 stjerner."""
+    db = Database()
+    api_key = extract_request_api_key(request)
+    verify_api_key(api_key, db)
+
+    return await goodreads_service.sync_reading_event(
+        partial_md5=payload.partial_md5,
+        title=payload.title,
+        author=payload.author,
+        isbn=payload.isbn,
+        percentage=payload.percentage,
+        is_close=True,
+        finished=True,
+        rating=payload.rating,
+        force=True,
+    )
 
 

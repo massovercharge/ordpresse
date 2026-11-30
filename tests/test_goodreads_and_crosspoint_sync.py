@@ -1,0 +1,631 @@
+"""Comprehensive tests for Goodreads Sync, CrossPoint Reader Sync, Two-Zone Security, and KOReader LuaJIT VM."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import io
+import json
+from pathlib import Path
+import time
+from urllib.parse import parse_qs, unquote
+import zipfile
+
+import httpx
+from lupa.luajit21 import LuaRuntime
+import pytest
+
+from ordpresse.db import Database
+from ordpresse.services.crosspoint_sync import (
+    CrossPointSyncService,
+    extract_title_author_from_item,
+    hash_kosync_password,
+    normalize_crosspoint_percentage,
+)
+from ordpresse.services.goodreads_sync import (
+    GoodreadsSyncService,
+    extract_isbn_from_epub,
+    normalize_isbn,
+)
+from ordpresse.web.auth import create_session_token
+from ordpresse.web.state import crosspoint_service, goodreads_service
+
+
+def _isolated_db(tmp_path: Path) -> Database:
+    return Database(
+        datasets_path=tmp_path / "datasets.sqlite3",
+        cache_path=tmp_path / "cache.sqlite3",
+    )
+
+
+def _make_sample_epub(isbn: str = "9788702325416", title: str = "Kongens Fald", author: str = "Johannes V. Jensen") -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            "</container>",
+        )
+        zf.writestr(
+            "OEBPS/content.opf",
+            f"""<?xml version="1.0" encoding="utf-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+                <dc:title>{title}</dc:title>
+                <dc:creator>{author}</dc:creator>
+                <dc:identifier opf:scheme="ISBN">{isbn}</dc:identifier>
+              </metadata>
+            </package>""",
+        )
+    return buf.getvalue()
+
+
+class MockGoodreadsRouter:
+    """Deterministic HTTP mock for Goodreads HTML & AJAX endpoints."""
+
+    def __init__(self, *, expired: bool = False, initial_shelf: str = "", initial_finished: str = ""):
+        self.expired = expired
+        self.initial_shelf = initial_shelf
+        self.initial_finished = initial_finished
+        self.posts: list[dict] = []
+        self.webhooks: list[dict] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        path = request.url.path
+
+        if "webhook.example" in url:
+            self.webhooks.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"ok": True})
+
+        if self.expired:
+            return httpx.Response(
+                200,
+                text='<html><head><title>Sign in</title></head><body><form name="ap_signin_form" action="/user/sign_in">Sign in to Goodreads</form></body></html>',
+                request=httpx.Request("GET", "https://www.goodreads.com/user/sign_in"),
+            )
+
+        if path == "/user/show":
+            return httpx.Response(
+                200,
+                text=(
+                    '<html><head><meta name="csrf-token" content="csrf_tok_123"></head>'
+                    '<body><a href="/user/show/424242-daniel-w">Daniel W</a></body></html>'
+                ),
+            )
+
+        if path.startswith("/review/list/424242"):
+            return httpx.Response(
+                200,
+                text="""
+                <html><body>
+                <table id="books"><tbody id="booksBody">
+                  <tr id="review_9001" class="bookalike review">
+                    <td class="field cover"><img src="https://covers.example/lykkeper.jpg"/></td>
+                    <td class="field title"><a href="/book/show/777111-lykke-per">Lykke-Per</a></td>
+                    <td class="field author"><a href="/author/show/1">Pontoppidan, Henrik</a></td>
+                    <td class="field isbn"><div class="value">870012345X</div></td>
+                    <td class="field isbn13"><div class="value">9788702325416</div></td>
+                    <td class="field num_pages"><div class="value">742 pages</div></td>
+                    <td class="field format"><div class="value">Paperback</div></td>
+                    <td class="field date_pub_edition"><div class="value">2018</div></td>
+                    <td class="field num_ratings"><div class="value">12,345</div></td>
+                  </tr>
+                </tbody></table>
+                </body></html>
+                """,
+            )
+
+        if path == "/search":
+            q = unquote(request.url.params.get("q", ""))
+            if "9780306406157" in q:
+                # Real 302 redirect to book page just like Goodreads ISBN search
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://www.goodreads.com/book/show/555111-kongens-fald"},
+                )
+            if "Dune" in q:
+                return httpx.Response(
+                    200,
+                    text="""
+                    <html><body><table class="tableList">
+                      <tr>
+                        <td><img class="bookCover" src="https://covers.example/dune_audio.jpg"/></td>
+                        <td>
+                          <a class="bookTitle" href="/book/show/101-dune-audiobook">Dune (Audiobook)</a>
+                          <a class="authorName">Frank Herbert</a>
+                          <span>95,000 ratings · Audible Audio · 0 pages · published 2019</span>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td><img class="bookCover" src="https://covers.example/dune_pb.jpg"/></td>
+                        <td>
+                          <a class="bookTitle" href="/book/show/102-dune">Dune</a>
+                          <a class="authorName">Frank Herbert</a>
+                          <span>1,500,000 ratings · Paperback · 688 pages · published 1990</span>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td><img class="bookCover" src="https://covers.example/dune_guide.jpg"/></td>
+                        <td>
+                          <a class="bookTitle" href="/book/show/103-dune-study-guide">Dune Study Guide</a>
+                          <a class="authorName">Frank Herbert</a>
+                          <span>200 ratings · Paperback · 64 pages · published 2020</span>
+                        </td>
+                      </tr>
+                    </table></body></html>
+                    """,
+                )
+            if "Tvetydig" in q:
+                return httpx.Response(
+                    200,
+                    text="""
+                    <html><body><table class="tableList">
+                      <tr>
+                        <td><img class="bookCover" src="https://covers.example/ed1.jpg"/></td>
+                        <td>
+                          <a class="bookTitle" href="/book/show/301-tvetydig-bog">Tvetydig Bog (1. udg.)</a>
+                          <a class="authorName">Anna Forfatter</a>
+                          <span>120 ratings · Paperback · 210 pages · published 2015</span>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td><img class="bookCover" src="https://covers.example/ed2.jpg"/></td>
+                        <td>
+                          <a class="bookTitle" href="/book/show/302-tvetydig-bog">Tvetydig Bog (Illustreret)</a>
+                          <a class="authorName">Anna Forfatter</a>
+                          <span>115 ratings · Hardcover · 240 pages · published 2021</span>
+                        </td>
+                      </tr>
+                    </table></body></html>
+                    """,
+                )
+            return httpx.Response(200, text="<html><body><table class='tableList'></table></body></html>")
+
+        if path.startswith("/book/show/"):
+            bid = path.split("/book/show/")[1].split("-")[0]
+            pages_map = {"101": 0, "102": 688, "103": 64, "301": 210, "302": 240, "555111": 248, "777111": 742}
+            fmt_map = {"101": "Audiobook", "102": "Paperback", "103": "Paperback", "301": "Paperback", "302": "Hardcover"}
+            title_map = {"301": "Tvetydig Bog (1. udg.)", "302": "Tvetydig Bog (Illustreret)", "102": "Dune"}
+            return httpx.Response(
+                200,
+                text=f"""
+                <html><head>
+                  <meta name="csrf-token" content="csrf_tok_123">
+                  <script type="application/ld+json">
+                    {{"@type": "Book", "name": "{title_map.get(bid, 'Bog')}", "bookFormat": "{fmt_map.get(bid, 'Paperback')}", "numberOfPages": {pages_map.get(bid, 300)}, "author": [{{"name": "Forfatter"}}], "aggregateRating": {{"ratingCount": 500}}}}
+                  </script>
+                </head><body></body></html>
+                """,
+            )
+
+        if path.startswith("/review/edit/"):
+            checked_read = 'checked="checked"' if self.initial_shelf == "read" else ""
+            fin_attr = f'value="{self.initial_finished}"' if self.initial_finished else ""
+            return httpx.Response(
+                200,
+                text=f"""
+                <html><head><meta name="csrf-token" content="csrf_tok_123"></head>
+                <body>
+                  <form action="/review/update/88001">
+                    <input type="radio" name="shelf" value="read" {checked_read}/>
+                    <input type="text" name="finished_at" {fin_attr}/>
+                  </form>
+                </body></html>
+                """,
+            )
+
+        if request.method == "POST":
+            raw_body = request.content.decode("utf-8")
+            parsed = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(raw_body).items()}
+            self.posts.append({"path": path, "data": parsed, "csrf": request.headers.get("x-csrf-token", "")})
+            return httpx.Response(200, json={"ok": True})
+
+        return httpx.Response(404, text="Not found")
+
+
+def test_isbn_normalization_and_epub_extraction():
+    # Valid ISBN-10 -> ISBN-13
+    i13, i10 = normalize_isbn("0-306-40615-2")
+    assert i13 == "9780306406157"
+    assert i10 == "0306406152"
+
+    # Invalid checksum rejected
+    assert normalize_isbn("9780306406150") == ("", "")
+    assert normalize_isbn("urn:uuid:12345") == ("", "")
+
+    # Extract from EPUB OPF
+    epub = _make_sample_epub(isbn="978-87-02-32541-6")
+    # Check digit check: let's test with a valid ISBN-13 (9780306406157)
+    epub_valid = _make_sample_epub(isbn="urn:isbn:0306406152")
+    assert extract_isbn_from_epub(epub_valid) == "9780306406157"
+
+
+def test_want_to_read_match_and_3step_cascade(tmp_path):
+    asyncio.run(_run_want_to_read_match_and_3step_cascade(tmp_path))
+
+
+async def _run_want_to_read_match_and_3step_cascade(tmp_path):
+    db = _isolated_db(tmp_path)
+    db.save_goodreads_config(enabled=True, cookie_header="session-id=abc123; ccsid=xyz")
+
+    mock = MockGoodreadsRouter()
+    svc = GoodreadsSyncService(
+        db=db,
+        transport=httpx.MockTransport(mock.handler),
+        date_provider=lambda: "2026-11-30",
+    )
+
+    ver = await svc.verify_session()
+    assert ver["valid"] is True
+    assert ver["user_id"] == "424242"
+
+    # 1. Step 1: Direct ISBN-13 lookup takes precedence even if title is also in Want-to-Read
+    db_isbn = _isolated_db(tmp_path / "isbn_prio")
+    db_isbn.save_goodreads_config(enabled=True, cookie_header="session-id=abc123; ccsid=xyz")
+    svc_isbn = GoodreadsSyncService(
+        db=db_isbn,
+        transport=httpx.MockTransport(mock.handler),
+        date_provider=lambda: "2026-11-30",
+    )
+    await svc_isbn.verify_session()
+    isbn_over_wtr = await svc_isbn.resolve_book_candidates(
+        partial_md5="md5_lp_isbn",
+        title="Lykke-Per",
+        author="Henrik Pontoppidan",
+        isbn="9780306406157",
+    )
+    assert isbn_over_wtr["status"] == "matched"
+    assert isbn_over_wtr["mapping"]["goodreads_book_id"] == "555111"
+    assert isbn_over_wtr["mapping"]["match_source"] == "isbn"
+
+    # 2. Step 2: When ISBN is not found (or missing), fall back to Want-to-Read shelf (777111)
+    wtr_res = await svc.resolve_book_candidates(
+        partial_md5="md5_lp_wtr",
+        title="Lykke-Per",
+        author="Henrik Pontoppidan",
+        isbn="9780140449136",
+    )
+    assert wtr_res["status"] == "matched"
+    assert wtr_res["mapping"]["goodreads_book_id"] == "777111"
+    assert wtr_res["mapping"]["match_source"] == "want_to_read"
+
+    # 3. Step 3: Title+Author search filters out Audiobook (101) and Study Guide (103), picks Paperback Dune (102)
+    search_res = await svc.resolve_book_candidates(partial_md5="md5_dune", title="Dune", author="Frank Herbert")
+    assert search_res["status"] == "matched"
+    assert search_res["mapping"]["goodreads_book_id"] == "102"
+    assert search_res["mapping"]["matched_pages"] == 688
+
+    # 4. Step 3: Ambiguous edition -> needs_review + candidates cached -> manual bind flushes queue
+    ambig_sync = await svc.sync_reading_event(partial_md5="md5_ambig", title="Tvetydig Bog", author="Anna Forfatter", percentage=12.0)
+    assert ambig_sync["status"] == "needs_review"
+    assert len(ambig_sync["candidates"]) == 2
+
+    bound = await svc.bind_manual_edition(partial_md5="md5_ambig", goodreads_book_id="302")
+    assert bound["status"] == "matched"
+    assert bound["mapping"]["goodreads_book_id"] == "302"
+    assert bound["flushed"]["sent"] == 1
+    assert any(p["path"] == "/user_status" and p["data"]["user_status[percent]"] == "12" for p in mock.posts)
+
+
+def test_dates_debounce_finish_rating_and_reread(tmp_path):
+    asyncio.run(_run_dates_debounce_finish_rating_and_reread(tmp_path))
+
+
+async def _run_dates_debounce_finish_rating_and_reread(tmp_path):
+    db = _isolated_db(tmp_path)
+    db.save_goodreads_config(enabled=True, cookie_header="session-id=ok", user_id="424242")
+
+    # Pre-bind Dune so we focus on lifecycle events
+    db.upsert_goodreads_mapping({
+        "partial_md5": "md5_dune_life",
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "goodreads_book_id": "102",
+        "matched_title": "Dune",
+        "matched_pages": 688,
+        "status": "matched",
+    })
+
+    mock = MockGoodreadsRouter()
+    svc = GoodreadsSyncService(
+        db=db,
+        transport=httpx.MockTransport(mock.handler),
+        date_provider=lambda: "2026-11-30",
+    )
+
+    # <= 2% browsing does not start reading on Goodreads
+    r0 = await svc.sync_reading_event(partial_md5="md5_dune_life", percentage=1.5)
+    assert r0["action"] == "debounced"
+    assert len(mock.posts) == 0
+
+    # > 2% starts reading with started_at + user_status[percent]
+    r1 = await svc.sync_reading_event(partial_md5="md5_dune_life", percentage=5.0)
+    assert "started" in r1["action"]
+    assert r1["started_at"] == "2026-11-30"
+    assert any(p["path"] == "/shelf/add_to_shelf" and p["data"]["name"] == "currently-reading" for p in mock.posts)
+    assert any(p["path"] == "/review/update/88001" and p["data"]["read_status[started_at]"] == "2026-11-30" for p in mock.posts)
+    assert any(p["path"] == "/user_status" and p["data"]["user_status[percent]"] == "5" for p in mock.posts)
+
+    # Small delta (< 5%) is debounced
+    post_count_before = len(mock.posts)
+    r2 = await svc.sync_reading_event(partial_md5="md5_dune_life", percentage=7.0)
+    assert r2["action"] == "debounced"
+    assert len(mock.posts) == post_count_before
+
+    # >= 98% + rating finishes book on 'read' shelf with finished_at and 5 stars
+    r3 = await svc.sync_reading_event(partial_md5="md5_dune_life", percentage=99.0, rating=5)
+    assert "finished" in r3["action"]
+    assert r3["shelf"] == "read"
+    assert r3["finished_at"] == "2026-11-30"
+    assert r3["rating"] == 5
+    assert any(
+        p["path"] == "/review/update/88001"
+        and p["data"].get("read_status[finished_at]") == "2026-11-30"
+        and p["data"].get("review[rating]") == "5"
+        for p in mock.posts
+    )
+
+    # Reread protection: book already on 'read' shelf remotely must post /read_statuses with reread=true
+    db2 = _isolated_db(tmp_path / "reread")
+    db2.save_goodreads_config(enabled=True, cookie_header="session-id=ok", user_id="424242")
+    db2.upsert_goodreads_mapping({
+        "partial_md5": "md5_rr",
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "goodreads_book_id": "102",
+        "status": "matched",
+    })
+    rr_mock = MockGoodreadsRouter(initial_shelf="read", initial_finished="2023-05-10")
+    rr_svc = GoodreadsSyncService(
+        db=db2,
+        transport=httpx.MockTransport(rr_mock.handler),
+        date_provider=lambda: "2026-11-30",
+    )
+    rr_res = await rr_svc.sync_reading_event(partial_md5="md5_rr", percentage=12.0)
+    assert rr_res["is_reread"] is True
+    assert any(p["path"] == "/read_statuses" and p["data"].get("reread") == "true" for p in rr_mock.posts)
+
+
+def test_silent_session_expiry_queues_and_replays_on_reauth(tmp_path):
+    asyncio.run(_run_silent_session_expiry_queues_and_replays_on_reauth(tmp_path))
+
+
+async def _run_silent_session_expiry_queues_and_replays_on_reauth(tmp_path):
+    db = _isolated_db(tmp_path)
+    db.save_goodreads_config(
+        enabled=True,
+        cookie_header="session-id=expired",
+        user_id="424242",
+        session_valid=True,
+        notify_webhook_url="https://webhook.example/gr-expired",
+    )
+    db.upsert_goodreads_mapping({
+        "partial_md5": "md5_exp",
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "goodreads_book_id": "102",
+        "status": "matched",
+    })
+
+    mock = MockGoodreadsRouter(expired=True)
+    svc = GoodreadsSyncService(
+        db=db,
+        transport=httpx.MockTransport(mock.handler),
+        date_provider=lambda: "2026-11-30",
+    )
+
+    # Silent 200 OK login redirect must be caught, webhook fired, and update queued as needs_auth
+    res = await svc.sync_reading_event(partial_md5="md5_exp", percentage=42.0)
+    assert res["status"] == "needs_auth"
+    assert db.get_goodreads_config()["session_valid"] is False
+    assert len(mock.webhooks) == 1
+    q = db.list_goodreads_queue(statuses=["needs_auth"])
+    assert len(q) == 1
+
+    # Renew cookie -> verify -> flush replays queued 42% update
+    mock.expired = False
+    ver = await svc.verify_session(cookie_header="session-id=fresh")
+    assert ver["valid"] is True
+    flushed = await svc.flush_queue()
+    assert flushed["sent"] == 1
+    assert any(p["path"] == "/user_status" and p["data"]["user_status[percent]"] == "42" for p in mock.posts)
+
+
+def test_crosspoint_poller_syncs_active_and_skips_old_baseline(tmp_path):
+    asyncio.run(_run_crosspoint_poller_syncs_active_and_skips_old_baseline(tmp_path))
+
+
+async def _run_crosspoint_poller_syncs_active_and_skips_old_baseline(tmp_path):
+    db = _isolated_db(tmp_path)
+    now_ts = 1764530000
+    old_ts = now_ts - (30 * 86400)  # 30 days ago
+
+    db.save_goodreads_config(
+        enabled=True,
+        cookie_header="session-id=ok",
+        user_id="424242",
+        crosspoint_enabled=True,
+        crosspoint_url="https://sync.crosspointreader.com",
+        crosspoint_username="daniel",
+        crosspoint_auth_key=hash_kosync_password("secret123"),
+    )
+    db.upsert_goodreads_mapping({
+        "partial_md5": "doc_active",
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "goodreads_book_id": "102",
+        "status": "matched",
+    })
+
+    assert normalize_crosspoint_percentage(0.4867) == pytest.approx(48.67)
+    assert extract_title_author_from_item({"filename": "Lykke-Per - Henrik Pontoppidan.epub"}) == ("Lykke-Per", "Henrik Pontoppidan")
+
+    gr_mock = MockGoodreadsRouter()
+    gr_svc = GoodreadsSyncService(
+        db=db,
+        transport=httpx.MockTransport(gr_mock.handler),
+        date_provider=lambda: "2026-11-30",
+    )
+
+    def cp_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("x-auth-user") == "daniel"
+        assert request.headers.get("x-auth-key") == hash_kosync_password("secret123")
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "document": "doc_active",
+                        "title": "Dune",
+                        "authors": "Frank Herbert",
+                        "percentage": 0.4867,
+                        "status": "reading",
+                        "device": "Xteink X4 Pro",
+                        "timestamp": now_ts - 60,
+                    },
+                    {
+                        "document": "doc_old_finished",
+                        "title": "Gammel Roman",
+                        "authors": "En Forfatter",
+                        "percentage": 1.0,
+                        "status": "finished",
+                        "device": "Xteink X4 Pro",
+                        "timestamp": old_ts,
+                    },
+                ],
+                "next": None,
+            },
+        )
+
+    cp_svc = CrossPointSyncService(db=db, transport=httpx.MockTransport(cp_handler))
+    res = await cp_svc.poll_and_sync(gr_svc, now_ts=now_ts)
+
+    assert res["status"] == "ok"
+    assert res["total_items"] == 2
+    assert res["synced_to_goodreads"] == 1
+    assert res["skipped_old_baseline"] == 1
+    # Verify Xteink X4 Pro progress was also mirrored into Ordpresse's local reading_progress
+    local_prog = db.find_reading_progress(partial_md5="doc_active")
+    assert local_prog is not None
+    assert local_prog["percentage"] == pytest.approx(48.67)
+    assert local_prog["device_name"] == "Xteink X4 Pro"
+    assert any(p["path"] == "/user_status" and p["data"]["user_status[percent]"] == "49" for p in gr_mock.posts)
+
+
+def test_goodreads_two_zone_security_and_koreader_api(client, auth_client, monkeypatch):
+    """Verify LAN Goodreads routes are blocked externally (404) while KOReader Goodreads routes require X-API-Key."""
+    db = Database()
+    api_key, _ = db.create_api_key("Kindle GR Tester")
+
+    # External request to LAN Goodreads config must return 404
+    ext_lan = client.get("/api/v1/goodreads/status", headers={"CF-Connecting-IP": "198.51.100.5"})
+    assert ext_lan.status_code == 404
+
+    # External request to KOReader Goodreads endpoint without API key must return 401
+    ext_no_key = client.get("/api/v1/koreader/goodreads/status", headers={"CF-Connecting-IP": "198.51.100.5"})
+    assert ext_no_key.status_code == 401
+
+    # Valid LAN status check works
+    lan_ok = auth_client.get("/api/v1/goodreads/status")
+    assert lan_ok.status_code == 200
+    assert "config" in lan_ok.json()
+
+    # Valid external KOReader status check works
+    ext_ok = client.get(
+        "/api/v1/koreader/goodreads/status?title=Test",
+        headers={"X-API-Key": api_key, "CF-Connecting-IP": "198.51.100.5"},
+    )
+    assert ext_ok.status_code == 200
+
+
+def test_luajit21_kosync_goodreads_edition_picker_and_finish_rating(tmp_path, client, monkeypatch):
+    """Execute ordpresse-kosync.koplugin Goodreads UI flows in real LuaJIT 2.1 VM against FastAPI."""
+    spec = importlib.util.spec_from_file_location("test_lua_vm_v160", Path(__file__).parent / "test_lua_vm_v160.py")
+    assert spec and spec.loader
+    vm_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vm_mod)
+    KOReaderTestEnv = vm_mod.KOReaderTestEnv
+
+    db = Database()
+    api_key, _ = db.create_api_key("Kindle GR LuaJIT")
+    mock = MockGoodreadsRouter()
+    test_gr_svc = GoodreadsSyncService(
+        transport=httpx.MockTransport(mock.handler),
+        date_provider=lambda: "2026-11-30",
+    )
+
+    import ordpresse.web.routers.koreader as koreader_router
+    monkeypatch.setattr(koreader_router, "goodreads_service", test_gr_svc)
+    prev_cfg = db.get_goodreads_config()
+    db.save_goodreads_config(enabled=True, cookie_header="session-id=ok", user_id="424242")
+
+    try:
+        # Seed an ambiguous book awaiting edition choice
+        db.upsert_goodreads_mapping({
+            "partial_md5": "11112222333344445555666677778888",
+            "title": "Tvetydig Bog",
+            "author": "Anna Forfatter",
+            "status": "needs_review",
+            "candidates": [
+                {
+                    "goodreads_book_id": "301",
+                    "title": "Tvetydig Bog (1. udg.)",
+                    "edition_format": "Paperback",
+                    "num_pages": 210,
+                    "pub_year": "2015",
+                    "in_want_to_read": False,
+                },
+                {
+                    "goodreads_book_id": "302",
+                    "title": "Tvetydig Bog (Illustreret)",
+                    "edition_format": "Hardcover",
+                    "num_pages": 240,
+                    "pub_year": "2021",
+                    "in_want_to_read": True,
+                },
+            ],
+        })
+
+        env = KOReaderTestEnv(tmp_path, client=client, api_key=api_key, device_name="Kindle GR LuaJIT")
+        kosync_cls = env.lua.eval('dofile("src/ordpresse/vendor/ordpresse-kosync.koplugin/main.lua")')
+        inst = kosync_cls.new(kosync_cls, env.lua.table_from({
+            "ui": env.lua.table_from({
+                "document": env.lua.table_from({"file": "/books/tvetydig.epub"}),
+                "doc_props": env.lua.table_from({"display_title": "Tvetydig Bog", "authors": "Anna Forfatter"}),
+                "rolling": env.lua.table_from({"getLastPercent": lambda *a: 0.40}),
+            }),
+        }))
+
+        # 1. Choose edition via ButtonDialog
+        inst.chooseGoodreadsEdition(inst)
+        dlg = env.shown_widgets[-1]["widget"]
+        assert "[GR] Vælg Goodreads-udgave:" in str(dlg["title"])
+        # Button 2 is the Want-to-Read edition (302)
+        btn2 = dlg["buttons"][2][1]
+        assert "[WTR]" in str(btn2["text"])
+        btn2["callback"]()
+        assert "[✓] Goodreads-udgave gemt" in str(env.shown_widgets[-1]["widget"]["text"])
+        assert db.get_goodreads_mapping(partial_md5="11112222333344445555666677778888")["goodreads_book_id"] == "302"
+
+        # 2. Mark finished & rate 5/5 via ButtonDialog
+        inst.markGoodreadsFinishedDialog(inst)
+        rate_dlg = env.shown_widgets[-1]["widget"]
+        assert "[GR] Marker som færdig" in str(rate_dlg["title"])
+        rate_dlg["buttons"][1][1]["callback"]()  # [5/5] Mesterværk
+        assert "(5/5)" in str(env.shown_widgets[-1]["widget"]["text"])
+        assert any(
+            p["path"] == "/review/update/88001"
+            and p["data"].get("review[rating]") == "5"
+            and p["data"].get("read_status[finished_at]") == "2026-11-30"
+            for p in mock.posts
+        )
+    finally:
+        db.delete_goodreads_mapping("11112222333344445555666677778888")
+        db.save_goodreads_config(
+            enabled=prev_cfg["enabled"],
+            cookie_header=prev_cfg["cookie_header"],
+            user_id=prev_cfg["user_id"],
+            session_valid=prev_cfg["session_valid"],
+        )

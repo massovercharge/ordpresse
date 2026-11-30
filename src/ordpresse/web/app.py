@@ -1,8 +1,10 @@
 """FastAPI application for Den Danske Ordpresse with modular routers and Two-Zone defense."""
 
+import asyncio
 from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
+import time
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,6 +23,7 @@ from ordpresse.web.auth import (
 from ordpresse.web.routers import (
     books,
     build,
+    goodreads,
     keys,
     koreader,
     opds,
@@ -35,11 +38,33 @@ from ordpresse.web.state import (
     CacheSubmitPayload,
     ChangePasswordPayload,
     ProvisionKeyPayload,
+    crosspoint_service,
+    goodreads_service,
     mirror_prober,
     templates,
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def _crosspoint_poll_loop():
+    """Periodically poll sync.crosspointreader.com when enabled and forward updates to Goodreads."""
+    last_run = 0.0
+    while True:
+        try:
+            await asyncio.sleep(30)
+            cfg = Database().get_goodreads_config()
+            if not cfg.get("crosspoint_enabled"):
+                continue
+            interval = max(30, int(cfg.get("crosspoint_poll_seconds") or 300))
+            now = time.monotonic()
+            if now - last_run >= interval:
+                last_run = now
+                await crosspoint_service.poll_and_sync(goodreads_service)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning(f"CrossPoint baggrundspolling fejl: {exc}")
 
 
 @asynccontextmanager
@@ -51,7 +76,15 @@ async def lifespan(app: FastAPI):
             logger.info(f"Startup: Cleaned {purged} corrupted definition entries from cache.sqlite3")
     except Exception as e:
         logger.warning(f"Startup cache cleanup warning: {e}")
-    yield
+    poll_task = asyncio.create_task(_crosspoint_poll_loop())
+    try:
+        yield
+    finally:
+        poll_task.cancel()
+        try:
+            await poll_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(
@@ -97,6 +130,7 @@ async def enforce_two_zone_boundary_and_auth(request: Request, call_next):
             "/api/v1/opds/articles",
         )
         or path.startswith("/api/v1/koreader/articles/")
+        or path.startswith("/api/v1/koreader/goodreads/")
         or path.startswith("/opds/download/")
         or path.startswith("/opds/articles/download/")
     )
@@ -144,6 +178,7 @@ app.include_router(store.router)
 app.include_router(books.router)
 app.include_router(opds.router)
 app.include_router(koreader.router)
+app.include_router(goodreads.router)
 
 # Re-exports for backward compatibility and test monkeypatching
 __all__ = [

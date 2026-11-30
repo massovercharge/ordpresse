@@ -372,8 +372,124 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_saved_articles_created ON saved_articles(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS goodreads_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                cookie_header TEXT NOT NULL DEFAULT '',
+                user_id TEXT NOT NULL DEFAULT '',
+                user_name TEXT NOT NULL DEFAULT '',
+                session_valid INTEGER NOT NULL DEFAULT 0,
+                last_verified_at TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                notify_webhook_url TEXT NOT NULL DEFAULT '',
+                min_progress_delta REAL NOT NULL DEFAULT 5.0,
+                start_threshold_pct REAL NOT NULL DEFAULT 2.0,
+                finish_threshold_pct REAL NOT NULL DEFAULT 98.0,
+                crosspoint_enabled INTEGER NOT NULL DEFAULT 0,
+                crosspoint_url TEXT NOT NULL DEFAULT 'https://sync.crosspointreader.com',
+                crosspoint_username TEXT NOT NULL DEFAULT '',
+                crosspoint_auth_key TEXT NOT NULL DEFAULT '',
+                crosspoint_poll_seconds INTEGER NOT NULL DEFAULT 300,
+                crosspoint_last_poll_at TEXT NOT NULL DEFAULT '',
+                crosspoint_last_error TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS crosspoint_snapshots (
+                document TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                authors TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL DEFAULT '',
+                percentage REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT '',
+                device TEXT NOT NULL DEFAULT '',
+                remote_timestamp INTEGER NOT NULL DEFAULT 0,
+                synced_to_goodreads INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_cp_snap_ts ON crosspoint_snapshots(remote_timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS goodreads_want_to_read (
+                goodreads_book_id TEXT PRIMARY KEY,
+                work_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                author TEXT NOT NULL DEFAULT '',
+                norm_key TEXT NOT NULL DEFAULT '',
+                isbn13 TEXT NOT NULL DEFAULT '',
+                isbn10 TEXT NOT NULL DEFAULT '',
+                num_pages INTEGER NOT NULL DEFAULT 0,
+                pub_year TEXT NOT NULL DEFAULT '',
+                edition_format TEXT NOT NULL DEFAULT '',
+                cover_url TEXT NOT NULL DEFAULT '',
+                ratings_count INTEGER NOT NULL DEFAULT 0,
+                review_id TEXT NOT NULL DEFAULT '',
+                fetched_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_gr_wtr_norm ON goodreads_want_to_read(norm_key);
+            CREATE INDEX IF NOT EXISTS idx_gr_wtr_isbn13 ON goodreads_want_to_read(isbn13);
+
+            CREATE TABLE IF NOT EXISTS goodreads_book_mappings (
+                book_key TEXT PRIMARY KEY,
+                partial_md5 TEXT NOT NULL DEFAULT '',
+                normalized_key TEXT NOT NULL DEFAULT '',
+                isbn13 TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                author TEXT NOT NULL DEFAULT '',
+                goodreads_book_id TEXT NOT NULL DEFAULT '',
+                goodreads_work_id TEXT NOT NULL DEFAULT '',
+                goodreads_review_id TEXT NOT NULL DEFAULT '',
+                matched_title TEXT NOT NULL DEFAULT '',
+                matched_author TEXT NOT NULL DEFAULT '',
+                matched_edition TEXT NOT NULL DEFAULT '',
+                matched_pages INTEGER NOT NULL DEFAULT 0,
+                matched_year TEXT NOT NULL DEFAULT '',
+                matched_cover_url TEXT NOT NULL DEFAULT '',
+                match_source TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                candidates_json TEXT NOT NULL DEFAULT '[]',
+                last_synced_pct REAL NOT NULL DEFAULT 0.0,
+                last_synced_shelf TEXT NOT NULL DEFAULT '',
+                started_at TEXT NOT NULL DEFAULT '',
+                finished_at TEXT NOT NULL DEFAULT '',
+                rating INTEGER NOT NULL DEFAULT 0,
+                is_reread INTEGER NOT NULL DEFAULT 0,
+                last_sync_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_gr_map_md5 ON goodreads_book_mappings(partial_md5);
+            CREATE INDEX IF NOT EXISTS idx_gr_map_norm ON goodreads_book_mappings(normalized_key);
+            CREATE INDEX IF NOT EXISTS idx_gr_map_status ON goodreads_book_mappings(status);
+
+            CREATE TABLE IF NOT EXISTS goodreads_sync_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                book_key TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                processed_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_gr_queue_status ON goodreads_sync_queue(status, created_at);
             """
         )
+        # Ensure CrossPoint columns exist on pre-existing goodreads_config tables
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(goodreads_config)").fetchall()}
+        migrations = [
+            ("crosspoint_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("crosspoint_url", "TEXT NOT NULL DEFAULT 'https://sync.crosspointreader.com'"),
+            ("crosspoint_username", "TEXT NOT NULL DEFAULT ''"),
+            ("crosspoint_auth_key", "TEXT NOT NULL DEFAULT ''"),
+            ("crosspoint_poll_seconds", "INTEGER NOT NULL DEFAULT 300"),
+            ("crosspoint_last_poll_at", "TEXT NOT NULL DEFAULT ''"),
+            ("crosspoint_last_error", "TEXT NOT NULL DEFAULT ''"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE goodreads_config ADD COLUMN {col_name} {col_def}")
     clean_corrupted_cached_definitions(conn)
 
 
@@ -1517,6 +1633,469 @@ class Database:
             with self.cache_conn as conn:
                 cur = conn.execute("DELETE FROM saved_articles WHERE md5 = ?", (md5.strip().lower(),))
                 return cur.rowcount > 0
+
+    # ---------------------------------------------------------
+    # Goodreads Sync: Config, Want-to-Read, Mappings & Queue
+    # ---------------------------------------------------------
+
+    def get_goodreads_config(self) -> dict:
+        """Return Goodreads sync configuration (initializing default row if absent)."""
+        row = self.cache_conn.execute("SELECT * FROM goodreads_config WHERE id = 1").fetchone()
+        if not row:
+            return {
+                "enabled": False,
+                "cookie_header": "",
+                "user_id": "",
+                "user_name": "",
+                "session_valid": False,
+                "last_verified_at": "",
+                "last_error": "",
+                "notify_webhook_url": "",
+                "min_progress_delta": 5.0,
+                "start_threshold_pct": 2.0,
+                "finish_threshold_pct": 98.0,
+                "crosspoint_enabled": False,
+                "crosspoint_url": "https://sync.crosspointreader.com",
+                "crosspoint_username": "",
+                "crosspoint_auth_key": "",
+                "crosspoint_poll_seconds": 300,
+                "crosspoint_last_poll_at": "",
+                "crosspoint_last_error": "",
+                "updated_at": "",
+            }
+        data = dict(row)
+        data["enabled"] = bool(data.get("enabled", 0))
+        data["session_valid"] = bool(data.get("session_valid", 0))
+        data["crosspoint_enabled"] = bool(data.get("crosspoint_enabled", 0))
+        return data
+
+    def save_goodreads_config(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        cookie_header: Optional[str] = None,
+        user_id: Optional[str] = None,
+        user_name: Optional[str] = None,
+        session_valid: Optional[bool] = None,
+        last_verified_at: Optional[str] = None,
+        last_error: Optional[str] = None,
+        notify_webhook_url: Optional[str] = None,
+        min_progress_delta: Optional[float] = None,
+        start_threshold_pct: Optional[float] = None,
+        finish_threshold_pct: Optional[float] = None,
+        crosspoint_enabled: Optional[bool] = None,
+        crosspoint_url: Optional[str] = None,
+        crosspoint_username: Optional[str] = None,
+        crosspoint_auth_key: Optional[str] = None,
+        crosspoint_poll_seconds: Optional[int] = None,
+        crosspoint_last_poll_at: Optional[str] = None,
+        crosspoint_last_error: Optional[str] = None,
+    ) -> dict:
+        """Update Goodreads & CrossPoint configuration fields while preserving unspecified settings."""
+        cur_cfg = self.get_goodreads_config()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        merged = {
+            "enabled": int(enabled if enabled is not None else cur_cfg["enabled"]),
+            "cookie_header": cookie_header.strip() if cookie_header is not None else cur_cfg["cookie_header"],
+            "user_id": user_id.strip() if user_id is not None else cur_cfg["user_id"],
+            "user_name": user_name.strip() if user_name is not None else cur_cfg["user_name"],
+            "session_valid": int(session_valid if session_valid is not None else cur_cfg["session_valid"]),
+            "last_verified_at": last_verified_at if last_verified_at is not None else cur_cfg["last_verified_at"],
+            "last_error": last_error if last_error is not None else cur_cfg["last_error"],
+            "notify_webhook_url": notify_webhook_url.strip() if notify_webhook_url is not None else cur_cfg["notify_webhook_url"],
+            "min_progress_delta": float(min_progress_delta if min_progress_delta is not None else cur_cfg["min_progress_delta"]),
+            "start_threshold_pct": float(start_threshold_pct if start_threshold_pct is not None else cur_cfg["start_threshold_pct"]),
+            "finish_threshold_pct": float(finish_threshold_pct if finish_threshold_pct is not None else cur_cfg["finish_threshold_pct"]),
+            "crosspoint_enabled": int(crosspoint_enabled if crosspoint_enabled is not None else cur_cfg["crosspoint_enabled"]),
+            "crosspoint_url": (crosspoint_url.strip().rstrip("/") if crosspoint_url is not None else cur_cfg["crosspoint_url"]) or "https://sync.crosspointreader.com",
+            "crosspoint_username": crosspoint_username.strip() if crosspoint_username is not None else cur_cfg["crosspoint_username"],
+            "crosspoint_auth_key": crosspoint_auth_key.strip().lower() if crosspoint_auth_key is not None else cur_cfg["crosspoint_auth_key"],
+            "crosspoint_poll_seconds": max(30, int(crosspoint_poll_seconds if crosspoint_poll_seconds is not None else cur_cfg["crosspoint_poll_seconds"])),
+            "crosspoint_last_poll_at": crosspoint_last_poll_at if crosspoint_last_poll_at is not None else cur_cfg["crosspoint_last_poll_at"],
+            "crosspoint_last_error": crosspoint_last_error if crosspoint_last_error is not None else cur_cfg["crosspoint_last_error"],
+            "updated_at": now_iso,
+        }
+        with self._write_lock:
+            with self.cache_conn as conn:
+                conn.execute(
+                    """
+                    INSERT INTO goodreads_config (
+                        id, enabled, cookie_header, user_id, user_name, session_valid,
+                        last_verified_at, last_error, notify_webhook_url,
+                        min_progress_delta, start_threshold_pct, finish_threshold_pct,
+                        crosspoint_enabled, crosspoint_url, crosspoint_username,
+                        crosspoint_auth_key, crosspoint_poll_seconds,
+                        crosspoint_last_poll_at, crosspoint_last_error, updated_at
+                    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        cookie_header = excluded.cookie_header,
+                        user_id = excluded.user_id,
+                        user_name = excluded.user_name,
+                        session_valid = excluded.session_valid,
+                        last_verified_at = excluded.last_verified_at,
+                        last_error = excluded.last_error,
+                        notify_webhook_url = excluded.notify_webhook_url,
+                        min_progress_delta = excluded.min_progress_delta,
+                        start_threshold_pct = excluded.start_threshold_pct,
+                        finish_threshold_pct = excluded.finish_threshold_pct,
+                        crosspoint_enabled = excluded.crosspoint_enabled,
+                        crosspoint_url = excluded.crosspoint_url,
+                        crosspoint_username = excluded.crosspoint_username,
+                        crosspoint_auth_key = excluded.crosspoint_auth_key,
+                        crosspoint_poll_seconds = excluded.crosspoint_poll_seconds,
+                        crosspoint_last_poll_at = excluded.crosspoint_last_poll_at,
+                        crosspoint_last_error = excluded.crosspoint_last_error,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        merged["enabled"],
+                        merged["cookie_header"],
+                        merged["user_id"],
+                        merged["user_name"],
+                        merged["session_valid"],
+                        merged["last_verified_at"],
+                        merged["last_error"],
+                        merged["notify_webhook_url"],
+                        merged["min_progress_delta"],
+                        merged["start_threshold_pct"],
+                        merged["finish_threshold_pct"],
+                        merged["crosspoint_enabled"],
+                        merged["crosspoint_url"],
+                        merged["crosspoint_username"],
+                        merged["crosspoint_auth_key"],
+                        merged["crosspoint_poll_seconds"],
+                        merged["crosspoint_last_poll_at"],
+                        merged["crosspoint_last_error"],
+                        merged["updated_at"],
+                    ),
+                )
+        return self.get_goodreads_config()
+
+    def get_crosspoint_snapshot(self, document: str) -> Optional[dict]:
+        """Return stored CrossPoint Sync snapshot for a document hash."""
+        row = self.cache_conn.execute(
+            "SELECT * FROM crosspoint_snapshots WHERE document = ?",
+            (document.strip().lower(),),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def upsert_crosspoint_snapshot(self, item: dict) -> dict:
+        """Insert or update a CrossPoint Sync book snapshot."""
+        doc = str(item.get("document") or "").strip().lower()
+        if not doc:
+            raise ValueError("Mangler CrossPoint document hash.")
+        now = int(time.time())
+        with self._write_lock:
+            with self.cache_conn as conn:
+                conn.execute(
+                    """
+                    INSERT INTO crosspoint_snapshots (
+                        document, title, authors, filename, percentage, status,
+                        device, remote_timestamp, synced_to_goodreads, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(document) DO UPDATE SET
+                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE crosspoint_snapshots.title END,
+                        authors = CASE WHEN excluded.authors != '' THEN excluded.authors ELSE crosspoint_snapshots.authors END,
+                        filename = CASE WHEN excluded.filename != '' THEN excluded.filename ELSE crosspoint_snapshots.filename END,
+                        percentage = excluded.percentage,
+                        status = excluded.status,
+                        device = excluded.device,
+                        remote_timestamp = excluded.remote_timestamp,
+                        synced_to_goodreads = MAX(crosspoint_snapshots.synced_to_goodreads, excluded.synced_to_goodreads),
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        doc,
+                        str(item.get("title") or "").strip(),
+                        str(item.get("authors") or "").strip(),
+                        str(item.get("filename") or "").strip(),
+                        float(item.get("percentage") or 0.0),
+                        str(item.get("status") or "").strip(),
+                        str(item.get("device") or "").strip(),
+                        int(item.get("remote_timestamp") or 0),
+                        int(item.get("synced_to_goodreads") or 0),
+                        now,
+                    ),
+                )
+        return self.get_crosspoint_snapshot(doc) or {}
+
+    def list_crosspoint_snapshots(self, limit: int = 100) -> list[dict]:
+        """List known CrossPoint Sync books ordered by newest remote activity."""
+        rows = self.cache_conn.execute(
+            "SELECT * FROM crosspoint_snapshots ORDER BY remote_timestamp DESC, updated_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def replace_goodreads_want_to_read(self, items: list[dict]) -> int:
+        """Replace cached Want-to-Read shelf entries with freshly fetched items."""
+        now = int(time.time())
+        with self._write_lock:
+            with self.cache_conn as conn:
+                conn.execute("DELETE FROM goodreads_want_to_read")
+                for it in items:
+                    bid = str(it.get("goodreads_book_id") or "").strip()
+                    if not bid:
+                        continue
+                    title = str(it.get("title") or "").strip()
+                    author = str(it.get("author") or "").strip()
+                    conn.execute(
+                        """
+                        INSERT INTO goodreads_want_to_read (
+                            goodreads_book_id, work_id, title, author, norm_key,
+                            isbn13, isbn10, num_pages, pub_year, edition_format,
+                            cover_url, ratings_count, review_id, fetched_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            bid,
+                            str(it.get("work_id") or ""),
+                            title,
+                            author,
+                            self.normalize_book_key(title, author),
+                            str(it.get("isbn13") or "").strip(),
+                            str(it.get("isbn10") or "").strip(),
+                            int(it.get("num_pages") or 0),
+                            str(it.get("pub_year") or "").strip(),
+                            str(it.get("edition_format") or "").strip(),
+                            str(it.get("cover_url") or "").strip(),
+                            int(it.get("ratings_count") or 0),
+                            str(it.get("review_id") or "").strip(),
+                            now,
+                        ),
+                    )
+        return len(items)
+
+    def list_goodreads_want_to_read(self, limit: int = 500) -> list[dict]:
+        """Return cached Want-to-Read shelf books."""
+        rows = self.cache_conn.execute(
+            "SELECT * FROM goodreads_want_to_read ORDER BY fetched_at DESC, title ASC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_goodreads_mapping(
+        self,
+        *,
+        book_key: str = "",
+        partial_md5: str = "",
+        title: str = "",
+        author: str = "",
+    ) -> Optional[dict]:
+        """Look up a bound or pending Goodreads mapping by book_key, partial_md5, or normalized title+author."""
+        clean_key = (book_key or "").strip()
+        clean_md5 = (partial_md5 or "").strip().lower()
+        norm_full = self.normalize_book_key(title, author)
+
+        queries: list[tuple[str, tuple]] = []
+        if clean_key:
+            queries.append(("SELECT * FROM goodreads_book_mappings WHERE book_key = ? LIMIT 1", (clean_key,)))
+        if clean_md5:
+            queries.append(("SELECT * FROM goodreads_book_mappings WHERE book_key = ? OR partial_md5 = ? LIMIT 1", (clean_md5, clean_md5)))
+        if norm_full:
+            queries.append(("SELECT * FROM goodreads_book_mappings WHERE normalized_key = ? OR book_key = ? LIMIT 1", (norm_full, norm_full)))
+
+        for sql, params in queries:
+            row = self.cache_conn.execute(sql, params).fetchone()
+            if row:
+                rec = dict(row)
+                try:
+                    rec["candidates"] = json.loads(rec.get("candidates_json") or "[]")
+                except Exception:
+                    rec["candidates"] = []
+                return rec
+        return None
+
+    def upsert_goodreads_mapping(self, data: dict) -> dict:
+        """Create or update a Goodreads book mapping record."""
+        clean_md5 = (data.get("partial_md5") or "").strip().lower()
+        title = (data.get("title") or "").strip()
+        author = (data.get("author") or "").strip()
+        norm_key = (data.get("normalized_key") or self.normalize_book_key(title, author)).strip()
+        book_key = (data.get("book_key") or clean_md5 or norm_key).strip()
+        if not book_key:
+            raise ValueError("Mangler book_key, partial_md5 eller titel til Goodreads-mapping.")
+
+        now = int(time.time())
+        candidates_json = json.dumps(data.get("candidates") or [], ensure_ascii=False)
+        existing = self.get_goodreads_mapping(book_key=book_key, partial_md5=clean_md5, title=title, author=author)
+        if existing:
+            book_key = existing["book_key"]
+
+        with self._write_lock:
+            with self.cache_conn as conn:
+                conn.execute(
+                    """
+                    INSERT INTO goodreads_book_mappings (
+                        book_key, partial_md5, normalized_key, isbn13, title, author,
+                        goodreads_book_id, goodreads_work_id, goodreads_review_id,
+                        matched_title, matched_author, matched_edition, matched_pages,
+                        matched_year, matched_cover_url, match_source, confidence,
+                        status, candidates_json, last_synced_pct, last_synced_shelf,
+                        started_at, finished_at, rating, is_reread, last_sync_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(book_key) DO UPDATE SET
+                        partial_md5 = CASE WHEN excluded.partial_md5 != '' THEN excluded.partial_md5 ELSE goodreads_book_mappings.partial_md5 END,
+                        normalized_key = CASE WHEN excluded.normalized_key != '' THEN excluded.normalized_key ELSE goodreads_book_mappings.normalized_key END,
+                        isbn13 = CASE WHEN excluded.isbn13 != '' THEN excluded.isbn13 ELSE goodreads_book_mappings.isbn13 END,
+                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE goodreads_book_mappings.title END,
+                        author = CASE WHEN excluded.author != '' THEN excluded.author ELSE goodreads_book_mappings.author END,
+                        goodreads_book_id = excluded.goodreads_book_id,
+                        goodreads_work_id = excluded.goodreads_work_id,
+                        goodreads_review_id = excluded.goodreads_review_id,
+                        matched_title = excluded.matched_title,
+                        matched_author = excluded.matched_author,
+                        matched_edition = excluded.matched_edition,
+                        matched_pages = excluded.matched_pages,
+                        matched_year = excluded.matched_year,
+                        matched_cover_url = excluded.matched_cover_url,
+                        match_source = excluded.match_source,
+                        confidence = excluded.confidence,
+                        status = excluded.status,
+                        candidates_json = excluded.candidates_json,
+                        last_synced_pct = excluded.last_synced_pct,
+                        last_synced_shelf = excluded.last_synced_shelf,
+                        started_at = excluded.started_at,
+                        finished_at = excluded.finished_at,
+                        rating = excluded.rating,
+                        is_reread = excluded.is_reread,
+                        last_sync_at = excluded.last_sync_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        book_key,
+                        clean_md5,
+                        norm_key,
+                        (data.get("isbn13") or (existing or {}).get("isbn13") or "").strip(),
+                        title or (existing or {}).get("title") or "",
+                        author or (existing or {}).get("author") or "",
+                        str(data.get("goodreads_book_id") if "goodreads_book_id" in data else (existing or {}).get("goodreads_book_id") or ""),
+                        str(data.get("goodreads_work_id") if "goodreads_work_id" in data else (existing or {}).get("goodreads_work_id") or ""),
+                        str(data.get("goodreads_review_id") if "goodreads_review_id" in data else (existing or {}).get("goodreads_review_id") or ""),
+                        str(data.get("matched_title") if "matched_title" in data else (existing or {}).get("matched_title") or ""),
+                        str(data.get("matched_author") if "matched_author" in data else (existing or {}).get("matched_author") or ""),
+                        str(data.get("matched_edition") if "matched_edition" in data else (existing or {}).get("matched_edition") or ""),
+                        int(data.get("matched_pages") if "matched_pages" in data else (existing or {}).get("matched_pages") or 0),
+                        str(data.get("matched_year") if "matched_year" in data else (existing or {}).get("matched_year") or ""),
+                        str(data.get("matched_cover_url") if "matched_cover_url" in data else (existing or {}).get("matched_cover_url") or ""),
+                        str(data.get("match_source") if "match_source" in data else (existing or {}).get("match_source") or ""),
+                        float(data.get("confidence") if "confidence" in data else (existing or {}).get("confidence") or 0.0),
+                        str(data.get("status") if "status" in data else (existing or {}).get("status") or "pending"),
+                        candidates_json if "candidates" in data else ((existing or {}).get("candidates_json") or "[]"),
+                        float(data.get("last_synced_pct") if "last_synced_pct" in data else (existing or {}).get("last_synced_pct") or 0.0),
+                        str(data.get("last_synced_shelf") if "last_synced_shelf" in data else (existing or {}).get("last_synced_shelf") or ""),
+                        str(data.get("started_at") if "started_at" in data else (existing or {}).get("started_at") or ""),
+                        str(data.get("finished_at") if "finished_at" in data else (existing or {}).get("finished_at") or ""),
+                        int(data.get("rating") if "rating" in data else (existing or {}).get("rating") or 0),
+                        int(data.get("is_reread") if "is_reread" in data else (existing or {}).get("is_reread") or 0),
+                        int(data.get("last_sync_at") if "last_sync_at" in data else (existing or {}).get("last_sync_at") or 0),
+                        now,
+                    ),
+                )
+        return self.get_goodreads_mapping(book_key=book_key) or {}
+
+    def list_goodreads_mappings(self, status: Optional[str] = None, limit: int = 100) -> list[dict]:
+        """List Goodreads book mappings, optionally filtered by status."""
+        if status:
+            rows = self.cache_conn.execute(
+                "SELECT * FROM goodreads_book_mappings WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
+                (status, limit),
+            ).fetchall()
+        else:
+            rows = self.cache_conn.execute(
+                "SELECT * FROM goodreads_book_mappings ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        result = []
+        for r in rows:
+            rec = dict(r)
+            try:
+                rec["candidates"] = json.loads(rec.get("candidates_json") or "[]")
+            except Exception:
+                rec["candidates"] = []
+            result.append(rec)
+        return result
+
+    def delete_goodreads_mapping(self, book_key: str) -> bool:
+        """Delete a Goodreads book mapping by book_key."""
+        with self._write_lock:
+            with self.cache_conn as conn:
+                cur = conn.execute("DELETE FROM goodreads_book_mappings WHERE book_key = ?", (book_key.strip(),))
+                return cur.rowcount > 0
+
+    def enqueue_goodreads_sync(
+        self,
+        book_key: str,
+        event_type: str,
+        payload: dict,
+        status: str = "pending",
+        last_error: str = "",
+    ) -> int:
+        """Enqueue a pending Goodreads sync event (for retry on auth expiry or manual match)."""
+        now = int(time.time())
+        with self._write_lock:
+            with self.cache_conn as conn:
+                # Coalesce identical queued events for same book_key when not sent yet
+                existing = conn.execute(
+                    "SELECT id FROM goodreads_sync_queue WHERE book_key = ? AND event_type = ? AND status IN ('pending', 'needs_auth', 'needs_match') ORDER BY id DESC LIMIT 1",
+                    (book_key, event_type),
+                ).fetchone()
+                payload_str = json.dumps(payload, ensure_ascii=False)
+                if existing:
+                    conn.execute(
+                        "UPDATE goodreads_sync_queue SET payload_json = ?, status = ?, last_error = ?, created_at = ? WHERE id = ?",
+                        (payload_str, status, last_error, now, existing["id"]),
+                    )
+                    return int(existing["id"])
+                cur = conn.execute(
+                    """
+                    INSERT INTO goodreads_sync_queue (book_key, event_type, payload_json, status, attempts, last_error, created_at)
+                    VALUES (?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (book_key, event_type, payload_str, status, last_error, now),
+                )
+                return int(cur.lastrowid)
+
+    def list_goodreads_queue(self, statuses: Optional[list[str]] = None, limit: int = 100) -> list[dict]:
+        """List Goodreads sync queue items."""
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            rows = self.cache_conn.execute(
+                f"SELECT * FROM goodreads_sync_queue WHERE status IN ({placeholders}) ORDER BY created_at ASC, id ASC LIMIT ?",
+                (*statuses, limit),
+            ).fetchall()
+        else:
+            rows = self.cache_conn.execute(
+                "SELECT * FROM goodreads_sync_queue ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            rec = dict(r)
+            try:
+                rec["payload"] = json.loads(rec.get("payload_json") or "{}")
+            except Exception:
+                rec["payload"] = {}
+            out.append(rec)
+        return out
+
+    def update_goodreads_queue_item(self, item_id: int, status: str, last_error: str = "", increment_attempts: bool = False) -> None:
+        """Update queue item status and attempt metadata."""
+        now = int(time.time()) if status == "sent" else 0
+        with self._write_lock:
+            with self.cache_conn as conn:
+                if increment_attempts:
+                    conn.execute(
+                        "UPDATE goodreads_sync_queue SET status = ?, last_error = ?, attempts = attempts + 1, processed_at = ? WHERE id = ?",
+                        (status, last_error, now, item_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE goodreads_sync_queue SET status = ?, last_error = ?, processed_at = ? WHERE id = ?",
+                        (status, last_error, now, item_id),
+                    )
+
 
 
 

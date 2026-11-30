@@ -4,6 +4,7 @@
     Nul konfiguration: bruger automatisk ordpresse.koplugin/config.lua.
 --]]
 
+local ButtonDialog = require("ui/widget/buttondialog")
 local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
 local InfoMessage = require("ui/widget/infomessage")
@@ -25,6 +26,7 @@ local OrdpresseKosync = WidgetContainer:extend{
 }
 
 function OrdpresseKosync:init()
+    self.session_start_ts = os.time()
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
     end
@@ -99,7 +101,31 @@ function OrdpresseKosync:httpRequest(req_url, method, api_key, body_str)
     return true, code, table.concat(resp_chunks)
 end
 
-function OrdpresseKosync:getBookProgressState()
+function OrdpresseKosync:extractIsbn()
+    local props = (self.ui and self.ui.doc_props) or {}
+    local raw_id = props.identifiers
+    local text = ""
+    if type(raw_id) == "string" then
+        text = raw_id
+    elseif type(raw_id) == "table" then
+        local parts = {}
+        for _, v in pairs(raw_id) do
+            table.insert(parts, tostring(v))
+        end
+        text = table.concat(parts, " ")
+    end
+    local isbn13 = text:match("97[89][0-9%-]+")
+    if isbn13 then
+        return isbn13:gsub("%-", "")
+    end
+    local isbn10 = text:match("[0-9][0-9%-]+[0-9Xx]")
+    if isbn10 and #isbn10:gsub("%-", "") == 10 then
+        return isbn10:gsub("%-", "")
+    end
+    return ""
+end
+
+function OrdpresseKosync:getBookProgressState(is_close)
     if not self.ui or not self.ui.document then return nil end
     local doc_path = self.ui.document.file
     local props = self.ui.doc_props or {}
@@ -125,16 +151,24 @@ function OrdpresseKosync:getBookProgressState()
         end
     end
 
+    local session_seconds = 0
+    if self.session_start_ts then
+        session_seconds = math.max(0, os.time() - self.session_start_ts)
+    end
+
     return {
         partial_md5 = partial_md5,
         title = title,
         author = author,
+        isbn = self:extractIsbn(),
         percentage = percentage,
         xpointer = xpointer,
+        session_seconds = session_seconds,
+        is_close = is_close and true or false,
     }
 end
 
-function OrdpresseKosync:pushProgress(interactive)
+function OrdpresseKosync:pushProgress(interactive, is_close)
     local cfg = self:loadConfig()
     if not cfg then
         if interactive then
@@ -142,18 +176,26 @@ function OrdpresseKosync:pushProgress(interactive)
         end
         return
     end
-    local state = self:getBookProgressState()
+    local state = self:getBookProgressState(is_close)
     if not state then return end
 
     local body = json.encode(state)
     local req_url = cfg.server_url .. "/api/v1/koreader/sync/progress"
-    local ok, code = self:httpRequest(req_url, "PUT", cfg.api_key, body)
+    local ok, code, raw = self:httpRequest(req_url, "PUT", cfg.api_key, body)
 
     if interactive then
         if ok and code == 200 then
-            UIManager:show(InfoMessage:new{
-                text = string.format(_("[✓] Læseposition gemt (%.1f %%)."), state.percentage),
-            })
+            local msg = string.format(_("[✓] Læseposition gemt (%.1f %%)."), state.percentage)
+            local dec_ok, data = pcall(json.decode, raw or "")
+            if dec_ok and type(data) == "table" and type(data.goodreads) == "table" then
+                local gr_st = data.goodreads.status
+                if gr_st == "needs_review" then
+                    msg = msg .. "\n" .. _("[GR] Flere udgaver fundet – vælg udgave i menuen.")
+                elseif gr_st == "needs_auth" then
+                    msg = msg .. "\n" .. _("[!] Goodreads-cookie er udløbet (sat i kø).")
+                end
+            end
+            UIManager:show(InfoMessage:new{ text = msg })
         else
             UIManager:show(InfoMessage:new{
                 text = _("Kunne ikke gemme læseposition (HTTP ") .. tostring(code or "fejl") .. ").",
@@ -235,19 +277,213 @@ function OrdpresseKosync:pullProgress(interactive)
     })
 end
 
+function OrdpresseKosync:chooseGoodreadsEdition()
+    local cfg = self:loadConfig()
+    if not cfg then
+        UIManager:show(InfoMessage:new{ text = _("Ordpresse-konfiguration mangler.") })
+        return
+    end
+    local state = self:getBookProgressState(false)
+    if not state then return end
+
+    local req_url = string.format(
+        "%s/api/v1/koreader/goodreads/status?md5=%s&title=%s&author=%s&isbn=%s",
+        cfg.server_url,
+        url.escape(state.partial_md5 or ""),
+        url.escape(state.title or ""),
+        url.escape(state.author or ""),
+        url.escape(state.isbn or "")
+    )
+    local ok, code, raw = self:httpRequest(req_url, "GET", cfg.api_key, nil)
+    if not ok or code ~= 200 then
+        UIManager:show(InfoMessage:new{
+            text = _("[!] Kunne ikke hente Goodreads-udgaver (HTTP ") .. tostring(code or "fejl") .. ").",
+        })
+        return
+    end
+    local dec_ok, data = pcall(json.decode, raw or "")
+    if not dec_ok or type(data) ~= "table" then
+        UIManager:show(InfoMessage:new{ text = _("[!] Ugyldigt svar fra Ordpresse-server.") })
+        return
+    end
+    if data.status == "disabled" then
+        UIManager:show(InfoMessage:new{ text = _("[i] Goodreads-synk er ikke aktiveret i Ordpresse Web UI.") })
+        return
+    end
+    if data.status == "needs_auth" then
+        UIManager:show(InfoMessage:new{ text = _("[!] Goodreads-cookie mangler eller er udløbet i Web UI.") })
+        return
+    end
+    if data.status == "matched" and type(data.mapping) == "table" and (not data.candidates or #data.candidates <= 1) then
+        local m = data.mapping
+        UIManager:show(InfoMessage:new{
+            text = string.format(
+                _("[✓] Bundet til Goodreads:\n%s\n%s · %s s. · %s"),
+                tostring(m.matched_title or state.title),
+                tostring(m.matched_edition or "Udgave"),
+                tostring(m.matched_pages or "?"),
+                tostring(m.matched_year or "")
+            ),
+        })
+        return
+    end
+
+    local candidates = data.candidates or {}
+    if #candidates == 0 then
+        UIManager:show(InfoMessage:new{
+            text = _("[!] Ingen Goodreads-udgaver fundet. Vælg udgave via Ordpresse Web UI."),
+        })
+        return
+    end
+
+    local buttons = {}
+    local dlg
+    for _idx, cand in ipairs(candidates) do
+        local prefix = cand.in_want_to_read and "[WTR] " or ""
+        local pages = (cand.num_pages and cand.num_pages > 0) and (tostring(cand.num_pages) .. " s.") or "? s."
+        local fmt = (cand.edition_format and cand.edition_format ~= "") and cand.edition_format or "Udgave"
+        local yr = (cand.pub_year and cand.pub_year ~= "") and cand.pub_year or ""
+        local label = string.format("%s%s (%s · %s%s)", prefix, tostring(cand.title or ""), fmt, pages, yr ~= "" and (" · " .. yr) or "")
+        local bid = tostring(cand.goodreads_book_id or "")
+        table.insert(buttons, {
+            {
+                text = label,
+                callback = function()
+                    if dlg then UIManager:close(dlg) end
+                    local body = json.encode({
+                        partial_md5 = state.partial_md5,
+                        title = state.title,
+                        author = state.author,
+                        goodreads_book_id = bid,
+                    })
+                    local r_ok, r_code = self:httpRequest(cfg.server_url .. "/api/v1/koreader/goodreads/resolve", "POST", cfg.api_key, body)
+                    if r_ok and r_code == 200 then
+                        UIManager:show(InfoMessage:new{ text = _("[✓] Goodreads-udgave gemt og synkroniseret.") })
+                    else
+                        UIManager:show(InfoMessage:new{ text = _("[!] Kunne ikke binde udgave (HTTP ") .. tostring(r_code or "fejl") .. ")." })
+                    end
+                end,
+            },
+        })
+    end
+    table.insert(buttons, {
+        {
+            text = _("Annuller"),
+            callback = function()
+                if dlg then UIManager:close(dlg) end
+            end,
+        },
+    })
+    dlg = ButtonDialog:new{
+        title = _("[GR] Vælg Goodreads-udgave:"),
+        buttons = buttons,
+    }
+    UIManager:show(dlg)
+end
+
+function OrdpresseKosync:markGoodreadsFinishedDialog()
+    local cfg = self:loadConfig()
+    if not cfg then
+        UIManager:show(InfoMessage:new{ text = _("Ordpresse-konfiguration mangler.") })
+        return
+    end
+    local state = self:getBookProgressState(true)
+    if not state then return end
+
+    local dlg
+    local function send_finish(rating)
+        if dlg then UIManager:close(dlg) end
+        local body = json.encode({
+            partial_md5 = state.partial_md5,
+            title = state.title,
+            author = state.author,
+            isbn = state.isbn,
+            percentage = 100.0,
+            rating = rating,
+        })
+        local ok, code, raw = self:httpRequest(cfg.server_url .. "/api/v1/koreader/goodreads/finish", "POST", cfg.api_key, body)
+        if ok and code == 200 then
+            local dec_ok, data = pcall(json.decode, raw or "")
+            local st = (dec_ok and type(data) == "table") and data.status or ""
+            if st == "needs_review" then
+                UIManager:show(InfoMessage:new{ text = _("[GR] Færdigmarkering sat i kø – vælg udgave først.") })
+            elseif st == "needs_auth" then
+                UIManager:show(InfoMessage:new{ text = _("[!] Goodreads-cookie udløbet – færdigmarkering sat i kø.") })
+            else
+                local r_txt = rating and (" (" .. tostring(rating) .. "/5)") or ""
+                UIManager:show(InfoMessage:new{ text = _("[✓] Bog markeret som læst på Goodreads") .. r_txt .. "." })
+            end
+        else
+            UIManager:show(InfoMessage:new{ text = _("[!] Goodreads-fejl (HTTP ") .. tostring(code or "fejl") .. ")." })
+        end
+    end
+
+    dlg = ButtonDialog:new{
+        title = _("[GR] Marker som færdig & giv stjerner:"),
+        buttons = {
+            {{ text = _("[5/5] Mesterværk"), callback = function() send_finish(5) end }},
+            {{ text = _("[4/5] Rigtig god"), callback = function() send_finish(4) end }},
+            {{ text = _("[3/5] God"), callback = function() send_finish(3) end }},
+            {{ text = _("[2/5] Okay"), callback = function() send_finish(2) end }},
+            {{ text = _("[1/5] Dårlig"), callback = function() send_finish(1) end }},
+            {{ text = _("[✓] Færdig uden bedømmelse"), callback = function() send_finish(nil) end }},
+            {{ text = _("Annuller"), callback = function() if dlg then UIManager:close(dlg) end end }},
+        },
+    }
+    UIManager:show(dlg)
+end
+
+function OrdpresseKosync:syncGoodreadsNow()
+    local cfg = self:loadConfig()
+    if not cfg then
+        UIManager:show(InfoMessage:new{ text = _("Ordpresse-konfiguration mangler.") })
+        return
+    end
+    local state = self:getBookProgressState(false)
+    if not state then return end
+
+    local body = json.encode({
+        partial_md5 = state.partial_md5,
+        title = state.title,
+        author = state.author,
+        isbn = state.isbn,
+        percentage = state.percentage,
+        force = true,
+    })
+    local ok, code, raw = self:httpRequest(cfg.server_url .. "/api/v1/koreader/goodreads/sync", "POST", cfg.api_key, body)
+    if not ok or code ~= 200 then
+        UIManager:show(InfoMessage:new{ text = _("[!] Kunne ikke synkronisere til Goodreads (HTTP ") .. tostring(code or "fejl") .. ")." })
+        return
+    end
+    local dec_ok, data = pcall(json.decode, raw or "")
+    local st = (dec_ok and type(data) == "table") and data.status or "ukendt"
+    if st == "synced" then
+        UIManager:show(InfoMessage:new{ text = string.format(_("[✓] Goodreads opdateret (%.0f %%)."), state.percentage) })
+    elseif st == "needs_review" then
+        self:chooseGoodreadsEdition()
+    elseif st == "needs_auth" then
+        UIManager:show(InfoMessage:new{ text = _("[!] Goodreads-session udløbet – opdater cookie i Web UI.") })
+    elseif st == "disabled" then
+        UIManager:show(InfoMessage:new{ text = _("[i] Goodreads-synk er slået fra i Web UI.") })
+    else
+        UIManager:show(InfoMessage:new{ text = _("[↻] Goodreads-status: ") .. tostring(st) })
+    end
+end
+
 function OrdpresseKosync:onCloseDocument()
     if NetworkMgr and NetworkMgr:isConnected() then
-        pcall(function() self:pushProgress(false) end)
+        pcall(function() self:pushProgress(false, true) end)
     end
 end
 
 function OrdpresseKosync:onSuspend()
     if NetworkMgr and NetworkMgr:isConnected() then
-        pcall(function() self:pushProgress(false) end)
+        pcall(function() self:pushProgress(false, false) end)
     end
 end
 
 function OrdpresseKosync:onReaderReady()
+    self.session_start_ts = os.time()
     if NetworkMgr and NetworkMgr:isConnected() then
         UIManager:scheduleIn(0.8, function()
             pcall(function() self:pullProgress(false) end)
@@ -256,6 +492,7 @@ function OrdpresseKosync:onReaderReady()
 end
 
 function OrdpresseKosync:onResume()
+    self.session_start_ts = os.time()
     if NetworkMgr and NetworkMgr:isConnected() then
         UIManager:scheduleIn(1.0, function()
             pcall(function() self:pullProgress(false) end)
@@ -280,7 +517,31 @@ function OrdpresseKosync:addToMainMenu(menu_items)
                 text = _("[>] Send nuværende læseposition"),
                 callback = function()
                     NetworkMgr:runWhenConnected(function()
-                        self:pushProgress(true)
+                        self:pushProgress(true, false)
+                    end)
+                end,
+            },
+            {
+                text = _("[GR] Synkroniser til Goodreads nu"),
+                callback = function()
+                    NetworkMgr:runWhenConnected(function()
+                        self:syncGoodreadsNow()
+                    end)
+                end,
+            },
+            {
+                text = _("[GR] Vælg Goodreads-udgave"),
+                callback = function()
+                    NetworkMgr:runWhenConnected(function()
+                        self:chooseGoodreadsEdition()
+                    end)
+                end,
+            },
+            {
+                text = _("[GR] Marker som færdig & bedøm"),
+                callback = function()
+                    NetworkMgr:runWhenConnected(function()
+                        self:markGoodreadsFinishedDialog()
                     end)
                 end,
             },

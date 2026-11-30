@@ -20,6 +20,7 @@ def auto_auth_for_legacy_tests(request, monkeypatch):
         or "test_plugin_store_v2" in request.node.nodeid
         or "test_store_v160" in request.node.nodeid
         or "test_lua_vm_v160" in request.node.nodeid
+        or "test_goodreads_and_crosspoint_sync" in request.node.nodeid
     ):
         return
 

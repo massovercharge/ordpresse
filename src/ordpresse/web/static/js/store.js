@@ -337,12 +337,14 @@ function initStore() {
 
     initEpubUpload();
     initV16Panels();
+    initGoodreadsPanel();
 
     // Initial load
     loadStoreMirrors();
     loadBooksArchive();
     loadSavedArticles();
     loadUdklipData();
+    loadGoodreadsStatus();
 }
 
 async function loadSavedArticles() {
@@ -570,6 +572,355 @@ function initEpubUpload() {
                 </div>
             `;
         }
+    }
+}
+
+async function loadGoodreadsStatus() {
+    const statusBadge = document.getElementById('gr-status-badge');
+    const wtrBadge = document.getElementById('gr-wtr-badge');
+    const warningEl = document.getElementById('gr-auth-warning');
+    const warningText = document.getElementById('gr-auth-warning-text');
+    if (!statusBadge) return;
+
+    try {
+        const res = await fetch('/api/v1/goodreads/status');
+        if (!res.ok) return;
+        const data = await res.json();
+        const cfg = data.config || {};
+
+        if (cfg.session_valid) {
+            statusBadge.textContent = `✓ ${cfg.user_name || 'Forbundet'}`;
+            statusBadge.className = 'text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2.5 py-0.5 rounded-full font-mono';
+        } else if (cfg.enabled) {
+            statusBadge.textContent = '⚠️ Session udløbet';
+            statusBadge.className = 'text-[10px] bg-red-500/15 text-red-300 border border-red-500/30 px-2.5 py-0.5 rounded-full font-mono';
+        } else {
+            statusBadge.textContent = 'Deaktiveret';
+            statusBadge.className = 'text-[10px] bg-slate-800 text-slate-400 border border-slate-700 px-2.5 py-0.5 rounded-full font-mono';
+        }
+
+        if (wtrBadge) {
+            wtrBadge.textContent = `${data.want_to_read_count || 0} Want-to-Read`;
+        }
+
+        if (warningEl && warningText) {
+            if (cfg.enabled && !cfg.session_valid) {
+                warningEl.classList.remove('hidden');
+                warningText.textContent = cfg.last_error || 'Indsæt ny Goodreads-cookie for at genoptage og afvikle ventende synkroniseringer.';
+            } else {
+                warningEl.classList.add('hidden');
+            }
+        }
+
+        const enEl = document.getElementById('gr-enabled-checkbox');
+        if (enEl) enEl.checked = !!cfg.enabled;
+        const previewEl = document.getElementById('gr-cookie-preview');
+        if (previewEl) previewEl.textContent = cfg.has_cookie ? `Gemt cookie: ${cfg.cookie_preview}` : 'Ingen cookie gemt endnu.';
+        const startEl = document.getElementById('gr-start-pct');
+        if (startEl && cfg.start_threshold_pct !== undefined) startEl.value = cfg.start_threshold_pct;
+        const finEl = document.getElementById('gr-finish-pct');
+        if (finEl && cfg.finish_threshold_pct !== undefined) finEl.value = cfg.finish_threshold_pct;
+        const deltaEl = document.getElementById('gr-delta-pct');
+        if (deltaEl && cfg.min_progress_delta !== undefined) deltaEl.value = cfg.min_progress_delta;
+        const whEl = document.getElementById('gr-webhook-input');
+        if (whEl) whEl.value = cfg.notify_webhook_url || '';
+
+        const cpEnEl = document.getElementById('cp-enabled-checkbox');
+        if (cpEnEl) cpEnEl.checked = !!cfg.crosspoint_enabled;
+        const cpUrlEl = document.getElementById('cp-url-input');
+        if (cpUrlEl && cfg.crosspoint_url) cpUrlEl.value = cfg.crosspoint_url;
+        const cpUserEl = document.getElementById('cp-username-input');
+        if (cpUserEl) cpUserEl.value = cfg.crosspoint_username || '';
+        const cpPollEl = document.getElementById('cp-poll-sec-input');
+        if (cpPollEl && cfg.crosspoint_poll_seconds) cpPollEl.value = cfg.crosspoint_poll_seconds;
+        const cpInfoEl = document.getElementById('cp-last-poll-info');
+        if (cpInfoEl) {
+            cpInfoEl.textContent = cfg.crosspoint_last_error
+                ? `Fejl: ${cfg.crosspoint_last_error}`
+                : (cfg.crosspoint_last_poll_at ? `Sidst hentet: ${cfg.crosspoint_last_poll_at.slice(0, 19).replace('T', ' ')}` : (cfg.crosspoint_has_key ? 'Adgangsnøgle gemt' : 'Ikke forbundet'));
+        }
+
+        const mappings = data.mappings || [];
+        renderGoodreadsPendingReviews(mappings.filter(m => m.status === 'needs_review'));
+        renderGoodreadsMappings(mappings.filter(m => m.status !== 'needs_review'));
+        renderCrossPointBooks(data.crosspoint_books || []);
+    } catch (e) { }
+}
+
+function renderGoodreadsPendingReviews(pending) {
+    const box = document.getElementById('gr-pending-reviews-box');
+    const list = document.getElementById('gr-pending-reviews-list');
+    const badge = document.getElementById('gr-pending-count-badge');
+    if (!box || !list) return;
+
+    if (badge) badge.textContent = String(pending.length);
+    if (pending.length === 0) {
+        box.classList.add('hidden');
+        list.innerHTML = '';
+        return;
+    }
+
+    box.classList.remove('hidden');
+    list.innerHTML = pending.map(m => {
+        const cands = m.candidates || [];
+        const candHtml = cands.map(c => `
+            <div class="p-3 rounded-lg bg-slate-900/90 border border-slate-800 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3 min-w-0">
+                    ${c.cover_url ? `<img src="${escapeHtml(c.cover_url)}" alt="" class="w-9 h-12 object-cover rounded border border-slate-700 shrink-0">` : ''}
+                    <div class="min-w-0">
+                        <div class="font-semibold text-white truncate">
+                            ${escapeHtml(c.title || m.title)}
+                            ${c.in_want_to_read ? '<span class="ml-1 text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-1.5 py-0.5 rounded">Want to Read</span>' : ''}
+                        </div>
+                        <div class="text-[11px] text-slate-400">
+                            ${escapeHtml(c.author || m.author)} · ${escapeHtml(c.edition_format || 'Udgave')} · ${c.num_pages || '?'} s.${c.pub_year ? ' · ' + escapeHtml(c.pub_year) : ''}${c.ratings_count ? ' · ' + Number(c.ratings_count).toLocaleString('da-DK') + ' ratings' : ''}
+                        </div>
+                    </div>
+                </div>
+                <button type="button" onclick="resolveGoodreadsCandidate('${escapeHtml(m.book_key)}', '${escapeHtml(String(c.goodreads_book_id || ''))}')"
+                    class="px-3 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer">
+                    Vælg udgave
+                </button>
+            </div>
+        `).join('');
+
+        return `
+            <div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
+                <div class="flex items-center justify-between gap-2">
+                    <div>
+                        <div class="text-sm font-bold text-white">${escapeHtml(m.title || m.book_key)}</div>
+                        <div class="text-[11px] text-slate-400">${escapeHtml(m.author || 'Ukendt forfatter')}</div>
+                    </div>
+                    <button type="button" onclick="ignoreGoodreadsMapping('${escapeHtml(m.book_key)}')"
+                        class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-400 rounded text-[11px] cursor-pointer">
+                        Ignorer
+                    </button>
+                </div>
+                <div class="space-y-2">${candHtml || '<div class="text-xs text-slate-500 italic">Ingen automatiske kandidater fundet.</div>'}</div>
+                <div class="flex items-center gap-2 pt-1">
+                    <input type="text" id="gr-manual-id-${escapeHtml(m.book_key)}" placeholder="Eller indsæt Goodreads URL / book ID..."
+                        class="flex-1 px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200">
+                    <button type="button" onclick="resolveGoodreadsManualInput('${escapeHtml(m.book_key)}')"
+                        class="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-lg text-xs font-semibold cursor-pointer">
+                        Bind ID
+                    </button>
+                </div>
+            </div>
+        `;
+    }).join('');
+}
+
+function renderGoodreadsMappings(mappings) {
+    const list = document.getElementById('gr-mappings-list');
+    if (!list) return;
+    if (mappings.length === 0) {
+        list.innerHTML = '<div class="py-4 text-slate-500 italic">Ingen bøger matchet endnu.</div>';
+        return;
+    }
+    list.innerHTML = mappings.map(m => `
+        <div class="py-3 flex items-center justify-between gap-3">
+            <div class="min-w-0 space-y-0.5">
+                <div class="font-semibold text-white truncate">
+                    ${escapeHtml(m.matched_title || m.title)}
+                    ${m.status === 'ignored' ? '<span class="ml-1 text-[10px] bg-slate-800 text-slate-400 px-1.5 py-0.5 rounded">Ignoreret</span>' : ''}
+                    ${m.last_synced_shelf ? `<span class="ml-1 text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-1.5 py-0.5 rounded">${escapeHtml(m.last_synced_shelf)}</span>` : ''}
+                    ${m.is_reread ? '<span class="ml-1 text-[10px] bg-purple-500/15 text-purple-300 px-1.5 py-0.5 rounded">Genlæsning</span>' : ''}
+                </div>
+                <div class="text-[11px] text-slate-400">
+                    ${escapeHtml(m.matched_author || m.author)} · ${Math.round(m.last_synced_pct || 0)}%
+                    ${m.matched_pages ? ` · ${m.matched_pages} s.` : ''}
+                    ${m.started_at ? ` · Start: ${escapeHtml(m.started_at)}` : ''}
+                    ${m.finished_at ? ` · Slut: ${escapeHtml(m.finished_at)}` : ''}
+                    ${m.rating ? ` · ${m.rating}/5 ★` : ''}
+                </div>
+            </div>
+            <button type="button" onclick="deleteGoodreadsMapping('${escapeHtml(m.book_key)}')"
+                class="px-2 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 rounded text-[11px] shrink-0 cursor-pointer" title="Nulstil binding">
+                ×
+            </button>
+        </div>
+    `).join('');
+}
+
+function renderCrossPointBooks(books) {
+    const list = document.getElementById('cp-books-list');
+    if (!list) return;
+    if (books.length === 0) {
+        list.innerHTML = '<div class="py-4 text-slate-500 italic">Ingen CrossPoint-bøger hentet endnu.</div>';
+        return;
+    }
+    list.innerHTML = books.map(b => `
+        <div class="py-3 flex items-center justify-between gap-3">
+            <div class="min-w-0 space-y-0.5">
+                <div class="font-semibold text-white truncate">${escapeHtml(b.title || b.filename || b.document)}</div>
+                <div class="text-[11px] text-slate-400">
+                    ${escapeHtml(b.authors || 'Ukendt')} · ${Math.round(b.percentage || 0)}% · ${escapeHtml(b.status || 'reading')} (${escapeHtml(b.device || 'CrossPoint')})
+                </div>
+            </div>
+            <button type="button" onclick="syncCrossPointBook('${escapeHtml(b.document)}')"
+                class="px-2.5 py-1 bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border border-blue-500/30 rounded text-[11px] shrink-0 cursor-pointer">
+                Synk
+            </button>
+        </div>
+    `).join('');
+}
+
+window.resolveGoodreadsCandidate = async function (bookKey, bookId) {
+    if (!bookId) return;
+    await fetch('/api/v1/goodreads/mappings/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ book_key: bookKey, goodreads_book_id: bookId }),
+    });
+    loadGoodreadsStatus();
+};
+
+window.resolveGoodreadsManualInput = async function (bookKey) {
+    const input = document.getElementById(`gr-manual-id-${bookKey}`);
+    const val = (input?.value || '').trim();
+    if (!val) return;
+    await fetch('/api/v1/goodreads/mappings/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ book_key: bookKey, goodreads_book_id: val }),
+    });
+    loadGoodreadsStatus();
+};
+
+window.ignoreGoodreadsMapping = async function (bookKey) {
+    await fetch(`/api/v1/goodreads/mappings/${encodeURIComponent(bookKey)}/ignore`, { method: 'POST' });
+    loadGoodreadsStatus();
+};
+
+window.deleteGoodreadsMapping = async function (bookKey) {
+    await fetch(`/api/v1/goodreads/mappings/${encodeURIComponent(bookKey)}`, { method: 'DELETE' });
+    loadGoodreadsStatus();
+};
+
+window.syncCrossPointBook = async function (docHash) {
+    await fetch(`/api/v1/goodreads/crosspoint/books/${encodeURIComponent(docHash)}/sync`, { method: 'POST' });
+    loadGoodreadsStatus();
+};
+
+function initGoodreadsPanel() {
+    const refreshBtn = document.getElementById('gr-refresh-btn');
+    const saveBtn = document.getElementById('gr-save-btn');
+    const wtrBtn = document.getElementById('gr-wtr-refresh-btn');
+    const flushBtn = document.getElementById('gr-flush-queue-btn');
+    const cpSaveBtn = document.getElementById('cp-save-btn');
+    const cpSyncBtn = document.getElementById('cp-sync-now-btn');
+
+    if (refreshBtn) refreshBtn.addEventListener('click', loadGoodreadsStatus);
+
+    if (saveBtn) {
+        saveBtn.addEventListener('click', async () => {
+            const stEl = document.getElementById('gr-config-status');
+            if (stEl) stEl.textContent = 'Gemmer og verificerer...';
+            saveBtn.disabled = true;
+            try {
+                const payload = {
+                    enabled: !!document.getElementById('gr-enabled-checkbox')?.checked,
+                    cookie_header: (document.getElementById('gr-cookie-input')?.value || '').trim() || null,
+                    notify_webhook_url: (document.getElementById('gr-webhook-input')?.value || '').trim(),
+                    start_threshold_pct: parseFloat(document.getElementById('gr-start-pct')?.value || '2'),
+                    finish_threshold_pct: parseFloat(document.getElementById('gr-finish-pct')?.value || '98'),
+                    min_progress_delta: parseFloat(document.getElementById('gr-delta-pct')?.value || '5'),
+                    verify: true,
+                };
+                const res = await fetch('/api/v1/goodreads/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (data.verification?.valid) {
+                    if (stEl) stEl.textContent = `✓ Verificeret (${data.verification.user_name})`;
+                    const cookieInput = document.getElementById('gr-cookie-input');
+                    if (cookieInput) cookieInput.value = '';
+                } else if (data.verification) {
+                    if (stEl) stEl.textContent = `Fejl: ${data.verification.error}`;
+                } else {
+                    if (stEl) stEl.textContent = 'Indstillinger gemt.';
+                }
+                loadGoodreadsStatus();
+            } finally {
+                saveBtn.disabled = false;
+            }
+        });
+    }
+
+    if (wtrBtn) {
+        wtrBtn.addEventListener('click', async () => {
+            const stEl = document.getElementById('gr-config-status');
+            if (stEl) stEl.textContent = 'Henter Want-to-Read...';
+            const res = await fetch('/api/v1/goodreads/want-to-read/refresh', { method: 'POST' });
+            const data = await res.json().catch(() => ({}));
+            if (stEl) stEl.textContent = res.ok ? `✓ Hentede ${data.count || 0} bøger` : `Fejl: ${data.detail || res.status}`;
+            loadGoodreadsStatus();
+        });
+    }
+
+    if (flushBtn) {
+        flushBtn.addEventListener('click', async () => {
+            await fetch('/api/v1/goodreads/queue/flush', { method: 'POST' });
+            loadGoodreadsStatus();
+        });
+    }
+
+    if (cpSaveBtn) {
+        cpSaveBtn.addEventListener('click', async () => {
+            const stEl = document.getElementById('cp-config-status');
+            if (stEl) stEl.textContent = 'Forbinder til CrossPoint Sync...';
+            cpSaveBtn.disabled = true;
+            try {
+                const payload = {
+                    crosspoint_enabled: !!document.getElementById('cp-enabled-checkbox')?.checked,
+                    crosspoint_url: (document.getElementById('cp-url-input')?.value || '').trim(),
+                    crosspoint_username: (document.getElementById('cp-username-input')?.value || '').trim(),
+                    crosspoint_password: (document.getElementById('cp-password-input')?.value || '').trim() || null,
+                    crosspoint_poll_seconds: parseInt(document.getElementById('cp-poll-sec-input')?.value || '300', 10),
+                    verify: true,
+                    sync_now: true,
+                };
+                const res = await fetch('/api/v1/goodreads/crosspoint/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (data.verification?.valid) {
+                    if (stEl) stEl.textContent = `✓ Forbundet (${data.verification.sample_count || 0} seneste bøger)`;
+                    const pwEl = document.getElementById('cp-password-input');
+                    if (pwEl) pwEl.value = '';
+                } else if (data.verification) {
+                    if (stEl) stEl.textContent = `Fejl: ${data.verification.error}`;
+                } else {
+                    if (stEl) stEl.textContent = 'Gemt.';
+                }
+                loadGoodreadsStatus();
+            } finally {
+                cpSaveBtn.disabled = false;
+            }
+        });
+    }
+
+    if (cpSyncBtn) {
+        cpSyncBtn.addEventListener('click', async () => {
+            const stEl = document.getElementById('cp-config-status');
+            if (stEl) stEl.textContent = 'Synkroniserer fra CrossPoint...';
+            const res = await fetch('/api/v1/goodreads/crosspoint/sync', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ include_old_finished: false, force_all: false }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (stEl) {
+                stEl.textContent = data.status === 'ok'
+                    ? `✓ Hentet ${data.total_items || 0} · Synket ${data.synced_to_goodreads || 0} til Goodreads`
+                    : `Status: ${data.detail || data.status || 'fejl'}`;
+            }
+            loadGoodreadsStatus();
+        });
     }
 }
 
