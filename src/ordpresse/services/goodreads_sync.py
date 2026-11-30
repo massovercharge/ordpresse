@@ -272,37 +272,50 @@ def extract_csrf_token(html: str) -> str:
     return ""
 
 
-def extract_user_identity(html: str) -> tuple[str, str]:
-    """Extract (user_id, user_name) from a logged-in Goodreads HTML page."""
-    if not html:
-        return "", ""
-
-    soup = BeautifulSoup(html, "html.parser")
+def extract_user_identity(html: str, final_url: str = "") -> tuple[str, str]:
+    """Extract (user_id, user_name) from a logged-in Goodreads HTML page or redirect URL."""
     user_id = ""
     user_name = ""
 
-    # 1. Profile link /user/show/<id>-<slug> in header or profile page
-    for a in soup.find_all("a", href=re.compile(r"/user/show/(\d+)")):
+    if final_url:
+        m_url = re.search(r"/(?:review/list|user/show)/(\d+)(?:-([^/?#]+))?", final_url)
+        if m_url:
+            user_id = m_url.group(1)
+            if m_url.group(2):
+                user_name = m_url.group(2).replace("-", " ").title()
+
+    if not html:
+        return user_id, user_name
+
+    soup = BeautifulSoup(html, "html.parser")
+
+    # 1. Profile link /user/show/<id>-<slug> or /review/list/<id> in header or page
+    for a in soup.find_all("a", href=re.compile(r"/(?:user/show|review/list)/(\d+)")):
         href = a.get("href", "")
-        m = re.search(r"/user/show/(\d+)(?:-([^/?#]+))?", href)
+        m = re.search(r"/(?:user/show|review/list)/(\d+)(?:-([^/?#]+))?", href)
         if m:
-            user_id = m.group(1)
+            if not user_id:
+                user_id = m.group(1)
             txt = a.get_text(" ", strip=True)
-            if txt and txt.lower() not in ("profile", "view profile"):
+            if not user_name and txt and txt.lower() not in ("profile", "view profile", "my books"):
                 user_name = txt
-            elif m.group(2):
+            elif not user_name and m.group(2):
                 user_name = m.group(2).replace("-", " ").title()
-            break
+            if user_id and user_name:
+                break
 
     # 2. Fallback JSON/data attributes in Goodreads header script
     if not user_id:
-        m = re.search(r'"userId"\s*:\s*"?(\d+)"?', html)
-        if m:
-            user_id = m.group(1)
-    if not user_id:
-        m = re.search(r'data-user-id=["\'](\d+)["\']', html)
-        if m:
-            user_id = m.group(1)
+        for pat in (r'"userId"\s*:\s*"?(\d+)"?', r'"currentUser"\s*:\s*\{[^}]*"id"\s*:\s*"?(\d+)"?', r'data-user-id=["\'](\d+)["\']'):
+            m = re.search(pat, html)
+            if m:
+                user_id = m.group(1)
+                break
+
+    if not user_name:
+        m_name = re.search(r'"currentUser"\s*:\s*\{[^}]*"name"\s*:\s*"([^"]+)"', html)
+        if m_name:
+            user_name = m_name.group(1).strip()
 
     if not user_name:
         h1 = soup.find("h1", class_=re.compile(r"userProfileName", re.I))
@@ -775,6 +788,25 @@ class GoodreadsSyncService:
             raise GoodreadsSyncError(f"Goodreads POST {path} fejlede med HTTP {resp.status_code}.")
         return resp
 
+    async def _fetch_authenticated_identity(self, client: httpx.AsyncClient) -> tuple[str, str, str]:
+        """Probe authenticated Goodreads routes (/review/list, /user/edit, /) to extract user_id, user_name, csrf."""
+        last_exc: Optional[Exception] = None
+        for probe_path in ("/review/list", "/user/edit", "/"):
+            try:
+                resp = await self._gr_get(client, probe_path)
+            except GoodreadsAuthError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                continue
+            uid, uname = extract_user_identity(resp.text, final_url=str(resp.url))
+            csrf = extract_csrf_token(resp.text)
+            if uid:
+                return uid, uname, csrf
+        if last_exc is not None:
+            raise last_exc
+        return "", "", ""
+
     async def verify_session(self, cookie_header: Optional[str] = None) -> dict:
         """Validate Goodreads cookie, extract user_id/user_name/CSRF, and update config."""
         cfg = self.db.get_goodreads_config()
@@ -785,7 +817,7 @@ class GoodreadsSyncService:
 
         async with self._build_client(cookie) as client:
             try:
-                resp = await self._gr_get(client, "/user/show")
+                user_id, user_name, csrf = await self._fetch_authenticated_identity(client)
             except GoodreadsAuthError as exc:
                 await self._mark_session_expired(str(exc))
                 return {"valid": False, "error": str(exc)}
@@ -793,8 +825,6 @@ class GoodreadsSyncService:
                 self.db.save_goodreads_config(session_valid=False, last_error=str(exc))
                 return {"valid": False, "error": f"Forbindelsesfejl: {exc}"}
 
-        user_id, user_name = extract_user_identity(resp.text)
-        csrf = extract_csrf_token(resp.text)
         if not user_id:
             err = "Kunne ikke finde dit Goodreads user_id i svaret (ugyldig eller udløbet cookie)."
             await self._mark_session_expired(err)
@@ -833,8 +863,7 @@ class GoodreadsSyncService:
 
         async with self._build_client(cookie) as client:
             if not user_id:
-                home_resp = await self._gr_get(client, "/user/show")
-                user_id, user_name = extract_user_identity(home_resp.text)
+                user_id, user_name, _ = await self._fetch_authenticated_identity(client)
                 if user_id:
                     self.db.save_goodreads_config(
                         user_id=user_id,

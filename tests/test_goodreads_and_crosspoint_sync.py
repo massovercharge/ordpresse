@@ -87,6 +87,9 @@ class MockGoodreadsRouter:
             )
 
         if path == "/user/show":
+            return httpx.Response(404, text="Not Found")
+
+        if path == "/review/list":
             return httpx.Response(
                 200,
                 text=(
