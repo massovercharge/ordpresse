@@ -12,7 +12,7 @@ import math
 from pathlib import Path
 import re
 from typing import Any, Callable, Optional
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urljoin, urlparse
 import zipfile
 
 from bs4 import BeautifulSoup
@@ -292,6 +292,30 @@ def extract_csrf_token(html: str) -> str:
     if m3:
         return m3.group(1).strip()
     return ""
+
+
+def parse_cookie_header_to_dict(cookie_header: str) -> dict[str, str]:
+    """Parse an HTTP Cookie header string into a {name: value} mapping."""
+    cookies: dict[str, str] = {}
+    for part in (cookie_header or "").split(";"):
+        piece = part.strip()
+        if not piece or "=" not in piece:
+            continue
+        name, value = piece.split("=", 1)
+        name = name.strip()
+        if not name:
+            continue
+        cookies[name] = value.strip()
+    return cookies
+
+
+def merge_cookies_into_header(existing_header: str, client_cookies: httpx.Cookies) -> str:
+    """Merge updated cookies from an httpx.Cookies jar back into a Cookie header string."""
+    merged = parse_cookie_header_to_dict(existing_header)
+    for cookie_obj in client_cookies.jar:
+        if cookie_obj.name and cookie_obj.value is not None:
+            merged[cookie_obj.name] = cookie_obj.value
+    return "; ".join(f"{k}={v}" for k, v in merged.items())
 
 
 def extract_user_identity(html: str, final_url: str = "") -> tuple[str, str]:
@@ -796,18 +820,30 @@ class GoodreadsSyncService:
             "Accept-Language": "en-US,en;q=0.9,da;q=0.8",
             "Referer": f"{self.base_url}/",
         }
-        if cookie_header.strip():
-            headers["Cookie"] = cookie_header.strip()
+
+        jar = httpx.Cookies()
+        host = urlparse(self.base_url).hostname or "www.goodreads.com"
+        cookie_domain = ".goodreads.com" if host.endswith("goodreads.com") else host
+        for name, value in parse_cookie_header_to_dict(cookie_header).items():
+            jar.set(name, value, domain=cookie_domain, path="/")
 
         kwargs: dict[str, Any] = {
             "base_url": self.base_url,
             "headers": headers,
+            "cookies": jar,
             "follow_redirects": True,
             "timeout": httpx.Timeout(20.0, connect=10.0),
         }
         if self.transport is not None:
             kwargs["transport"] = self.transport
         return httpx.AsyncClient(**kwargs)
+
+    def _persist_client_cookies(self, client: httpx.AsyncClient, original_cookie: str) -> str:
+        """Persist any Set-Cookie rotations from Goodreads back into SQLite."""
+        updated = merge_cookies_into_header(original_cookie, client.cookies)
+        if updated and updated != (original_cookie or "").strip():
+            self.db.save_goodreads_config(cookie_header=updated)
+        return updated or (original_cookie or "").strip()
 
     async def _notify_auth_expired(self, webhook_url: str, message: str) -> None:
         if not webhook_url:
@@ -853,7 +889,10 @@ class GoodreadsSyncService:
         data: dict[str, Any],
         csrf_token: str = "",
     ) -> httpx.Response:
-        headers: dict[str, str] = {"X-Requested-With": "XMLHttpRequest"}
+        headers: dict[str, str] = {
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": self.base_url,
+        }
         if csrf_token:
             headers["X-CSRF-Token"] = csrf_token
             data = {**data, "authenticity_token": csrf_token}
@@ -905,6 +944,7 @@ class GoodreadsSyncService:
             except Exception as exc:
                 self.db.save_goodreads_config(session_valid=False, last_error=str(exc))
                 return {"valid": False, "error": f"Forbindelsesfejl: {exc}"}
+            cookie = self._persist_client_cookies(client, cookie)
 
         if not user_id:
             err = "Kunne ikke finde dit Goodreads user_id i svaret (ugyldig eller udløbet cookie)."
@@ -927,6 +967,22 @@ class GoodreadsSyncService:
             "has_csrf": bool(csrf),
             "last_verified_at": now_iso,
         }
+
+    async def _confirm_session_expired(self, cookie: str) -> bool:
+        """Confirm whether the stored cookie is genuinely expired on /user/edit or /."""
+        if not (cookie or "").strip():
+            return True
+        try:
+            async with self._build_client(cookie) as client:
+                uid, _, _ = await self._fetch_authenticated_identity(client)
+                if uid:
+                    self._persist_client_cookies(client, cookie)
+                    return False
+                return True
+        except GoodreadsAuthError:
+            return True
+        except Exception:
+            return False
 
     async def refresh_want_to_read(self, force: bool = False) -> list[dict]:
         """Fetch and cache the user's Goodreads Want-to-Read ('to-read') shelf."""
@@ -969,6 +1025,7 @@ class GoodreadsSyncService:
                     break
 
             self.db.replace_goodreads_want_to_read(all_items)
+            self._persist_client_cookies(client, cookie)
             return self.db.list_goodreads_want_to_read()
 
     def _match_in_want_to_read(
@@ -1334,17 +1391,38 @@ class GoodreadsSyncService:
         user_id: str,
     ) -> tuple[str, dict]:
         """Fetch CSRF token and existing Goodreads shelf/review state for a book."""
-        edit_resp = await self._gr_get(client, f"/review/edit/{book_id}")
-        csrf = extract_csrf_token(edit_resp.text)
-        review_state = parse_review_state_html(edit_resp.text)
+        book_resp = await self._gr_get(client, f"/book/show/{book_id}")
+        csrf = extract_csrf_token(book_resp.text)
+        b_state = parse_book_page_html(book_resp.text, fallback_book_id=book_id)
+        review_state: dict[str, Any] = {
+            "review_id": b_state.get("review_id", ""),
+            "shelf": b_state.get("shelf", ""),
+            "started_at": "",
+            "finished_at": b_state.get("finished_at", ""),
+            "read_count": 1 if (b_state.get("shelf") == "read" or b_state.get("finished_at")) else 0,
+        }
+
+        # Non-fatal probe of /review/edit/{book_id}: live Goodreads often redirects this route
+        # to /user/sign_in even with a valid session, so do not fail auth if it redirects.
+        try:
+            edit_resp = await client.get(f"/review/edit/{book_id}")
+            if edit_resp.status_code == 200 and not is_login_response(edit_resp.text, str(edit_resp.url)):
+                edit_state = parse_review_state_html(edit_resp.text)
+                for k in ("review_id", "shelf", "started_at", "finished_at", "read_count"):
+                    if edit_state.get(k):
+                        review_state[k] = edit_state[k]
+                if not csrf:
+                    csrf = extract_csrf_token(edit_resp.text)
+        except Exception:
+            pass
+
         if not csrf:
-            book_resp = await self._gr_get(client, f"/book/show/{book_id}")
-            csrf = extract_csrf_token(book_resp.text)
-            if not review_state.get("review_id"):
-                b_state = parse_book_page_html(book_resp.text, fallback_book_id=book_id)
-                for k in ("review_id", "shelf", "finished_at"):
-                    if b_state.get(k):
-                        review_state[k] = b_state[k]
+            for probe_path in ("/user/edit", "/"):
+                probe_resp = await self._gr_get(client, probe_path)
+                csrf = extract_csrf_token(probe_resp.text)
+                if csrf:
+                    break
+
         return csrf, review_state
 
     async def _push_to_goodreads(
@@ -1532,6 +1610,8 @@ class GoodreadsSyncService:
                 current_shelf = "read"
                 last_pct = 100.0 if pct >= finish_thresh or finished else pct
 
+            self._persist_client_cookies(client, cookie)
+
         updated_mapping = self.db.upsert_goodreads_mapping({
             "book_key": mapping["book_key"],
             "goodreads_review_id": review_id,
@@ -1663,15 +1743,26 @@ class GoodreadsSyncService:
             self.db.save_goodreads_config(session_valid=True, last_error="")
             return {"status": "synced", **push_res}
         except GoodreadsAuthError as exc:
-            await self._mark_session_expired(str(exc))
+            if await self._confirm_session_expired(cfg.get("cookie_header", "")):
+                await self._mark_session_expired(str(exc))
+                self.db.enqueue_goodreads_sync(
+                    mapping["book_key"],
+                    "finish" if finished else "sync_progress",
+                    event_payload,
+                    status="needs_auth",
+                    last_error=str(exc),
+                )
+                return {"status": "needs_auth", "detail": str(exc), "mapping": mapping}
+            logger.warning(f"Goodreads endpoint afviste opdatering trods gyldig session: {exc}")
+            msg = f"Goodreads endpoint afviste opdatering (session er stadig gyldig): {exc}"
             self.db.enqueue_goodreads_sync(
                 mapping["book_key"],
                 "finish" if finished else "sync_progress",
                 event_payload,
-                status="needs_auth",
-                last_error=str(exc),
+                status="pending",
+                last_error=msg,
             )
-            return {"status": "needs_auth", "detail": str(exc), "mapping": mapping}
+            return {"status": "queued", "detail": str(exc), "mapping": mapping}
         except Exception as exc:
             logger.warning(f"Goodreads sync fejl, lægger i kø: {exc}")
             self.db.enqueue_goodreads_sync(

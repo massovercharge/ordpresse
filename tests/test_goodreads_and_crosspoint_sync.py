@@ -848,3 +848,99 @@ def test_luajit21_kosync_goodreads_edition_picker_and_finish_rating(tmp_path, cl
             user_id=prev_cfg["user_id"],
             session_valid=prev_cfg["session_valid"],
         )
+
+
+def test_goodreads_review_edit_redirect_cookie_rotation_and_post_403(tmp_path):
+    asyncio.run(_run_goodreads_review_edit_redirect_cookie_rotation_and_post_403(tmp_path))
+
+
+async def _run_goodreads_review_edit_redirect_cookie_rotation_and_post_403(tmp_path):
+    db = _isolated_db(tmp_path)
+    db.save_goodreads_config(
+        enabled=True,
+        cookie_header="ccsid=initial; _session_id2=orig_123",
+        user_id="424242",
+        user_name="Daniel W",
+        session_valid=True,
+    )
+    db.upsert_goodreads_mapping({
+        "partial_md5": "md5_rot",
+        "title": "The Old Man and the Sea",
+        "author": "Ernest Hemingway",
+        "goodreads_book_id": "2165",
+        "status": "matched",
+    })
+
+    seen_cookies: list[str] = []
+    seen_posts: list[dict] = []
+    post_returns_403 = {"flag": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        cookie_hdr = request.headers.get("cookie", "")
+        seen_cookies.append(cookie_hdr)
+
+        if path.startswith("/book/show/2165"):
+            # Modern Next.js book page: NO csrf-token meta, AND rotates _session_id2
+            return httpx.Response(
+                200,
+                headers={"Set-Cookie": "_session_id2=rotated_456; Path=/; Domain=.goodreads.com"},
+                text='<html><body><script type="application/ld+json">{"@type":"Book","name":"The Old Man and the Sea"}</script></body></html>',
+            )
+
+        if path.startswith("/review/edit/"):
+            # Simulate live Goodreads redirecting /review/edit/<id> to /user/sign_in
+            return httpx.Response(
+                200,
+                text='<html><head><title>Sign in</title></head><body><form name="ap_signin_form" action="/user/sign_in">Sign in to Goodreads</form></body></html>',
+                request=httpx.Request("GET", f"https://www.goodreads.com/user/sign_in?returnurl={path}"),
+            )
+
+        if path in ("/user/edit", "/"):
+            return httpx.Response(
+                200,
+                text=(
+                    '<html><head><meta name="csrf-token" content="csrf_from_user_edit_88"></head>'
+                    '<body><a href="/user/show/424242-daniel-w">Daniel W</a></body></html>'
+                ),
+            )
+
+        if request.method == "POST":
+            if post_returns_403["flag"]:
+                return httpx.Response(403, text="Forbidden")
+            seen_posts.append({
+                "path": path,
+                "csrf": request.headers.get("x-csrf-token", ""),
+                "origin": request.headers.get("origin", ""),
+                "cookie": cookie_hdr,
+            })
+            return httpx.Response(200, json={"ok": True})
+
+        return httpx.Response(404, text="Not Found")
+
+    svc = GoodreadsSyncService(
+        db=db,
+        transport=httpx.MockTransport(handler),
+        date_provider=lambda: "2026-12-02",
+    )
+
+    # 1 & 2: /review/edit redirect + no CSRF on /book/show + Set-Cookie rotation
+    res = await svc.sync_reading_event(partial_md5="md5_rot", percentage=12.0)
+    assert res["status"] == "synced"
+    assert db.get_goodreads_config()["session_valid"] is True
+    assert len(seen_posts) >= 2
+    for post in seen_posts:
+        assert post["csrf"] == "csrf_from_user_edit_88"
+        assert post["origin"] == "https://www.goodreads.com"
+        assert "_session_id2=rotated_456" in post["cookie"]
+    assert "_session_id2=rotated_456" in db.get_goodreads_config()["cookie_header"]
+    assert "ccsid=initial" in db.get_goodreads_config()["cookie_header"]
+
+    # 3: Single POST returning 403 while /user/edit is still valid keeps session_valid=True and queues pending
+    post_returns_403["flag"] = True
+    res2 = await svc.sync_reading_event(partial_md5="md5_rot", percentage=35.0, force=True)
+    assert res2["status"] == "queued"
+    assert db.get_goodreads_config()["session_valid"] is True
+    pending = db.list_goodreads_queue(statuses=["pending"])
+    assert len(pending) == 1
+    assert len(db.list_goodreads_queue(statuses=["needs_auth"])) == 0
