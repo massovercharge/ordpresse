@@ -212,6 +212,7 @@ async function loadBooksArchive() {
                     <td class="py-3 px-4 text-slate-400 text-[11px]">${dateStr}</td>
                     <td class="py-3 px-4 text-right">
                         <div class="flex items-center justify-end gap-2">
+                            ${fmt === 'EPUB' ? `<button type="button" onclick="showLibrarianMetadata('${escapeHtml(b.md5)}')" class="px-2.5 py-1 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95 cursor-pointer" title="Udtræk EPUB-metadata til Goodreads Librarian"><span>📚</span><span>Librarian</span></button>` : ''}
                             <a href="/opds/download/${escapeHtml(b.md5)}" class="px-2.5 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95" title="Hent fil">
                                 <span>⬇</span> <span>Hent</span>
                             </a>
@@ -839,10 +840,16 @@ function renderGoodreadsMappings(mappings) {
                     ${m.rating ? ` · ${m.rating}/5 ★` : ''}
                 </div>
             </div>
-            <button type="button" onclick="deleteGoodreadsMapping('${escapeHtml(m.book_key)}')"
-                class="px-2 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 rounded text-[11px] shrink-0 cursor-pointer" title="Nulstil binding">
-                ×
-            </button>
+            <div class="flex items-center gap-1.5 shrink-0">
+                <button type="button" onclick="reopenGoodreadsEditionPicker('${escapeHtml(m.book_key)}')"
+                    class="px-2 py-1 bg-slate-800 hover:bg-amber-500/20 text-slate-300 hover:text-amber-300 border border-slate-700 rounded text-[11px] cursor-pointer" title="Skift Goodreads-udgave">
+                    Skift udgave
+                </button>
+                <button type="button" onclick="deleteGoodreadsMapping('${escapeHtml(m.book_key)}')"
+                    class="px-2 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 rounded text-[11px] cursor-pointer" title="Nulstil binding">
+                    ×
+                </button>
+            </div>
         </div>
     `).join('');
 }
@@ -905,6 +912,86 @@ window.deleteGoodreadsMapping = async function (bookKey) {
 window.syncCrossPointBook = async function (docHash) {
     await fetch(`/api/v1/goodreads/crosspoint/books/${encodeURIComponent(docHash)}/sync`, { method: 'POST' });
     loadGoodreadsStatus();
+};
+
+window.reopenGoodreadsEditionPicker = async function (bookKey) {
+    const res = await fetch(`/api/v1/goodreads/mappings/${encodeURIComponent(bookKey)}/search`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: '' }),
+    });
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || `Kunne ikke hente udgaver (HTTP ${res.status})`);
+        return;
+    }
+    await loadGoodreadsStatus();
+    const box = document.getElementById('gr-pending-reviews-box');
+    if (box) box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+};
+
+window.closeLibrarianModal = function () {
+    const modal = document.getElementById('librarian-meta-modal');
+    if (modal) modal.classList.add('hidden');
+};
+
+window.copyLibrarianText = async function (text, label) {
+    const statusEl = document.getElementById('librarian-copy-status');
+    try {
+        await navigator.clipboard.writeText(text || '');
+        if (statusEl) statusEl.textContent = `✓ Kopierede ${label || 'tekst'}`;
+    } catch (e) {
+        if (statusEl) statusEl.textContent = '⚠️ Kunne ikke kopiere automatisk';
+    }
+};
+
+window.showLibrarianMetadata = async function (md5) {
+    const modal = document.getElementById('librarian-meta-modal');
+    const body = document.getElementById('librarian-meta-body');
+    const statusEl = document.getElementById('librarian-copy-status');
+    const copyAllBtn = document.getElementById('librarian-copy-all-btn');
+    if (!modal || !body) return;
+    if (statusEl) statusEl.textContent = '';
+    body.innerHTML = '<div class="py-4 text-slate-400">Henter EPUB-metadata...</div>';
+    modal.classList.remove('hidden');
+
+    try {
+        const res = await fetch(`/api/books/${encodeURIComponent(md5)}/librarian-metadata`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const m = await res.json();
+        const rows = [
+            ['Titel', m.title],
+            ['Forfatter', m.author],
+            ['ISBN-13', m.isbn13],
+            ['ISBN-10', m.isbn10],
+            ['Forlag', m.publisher],
+            ['Udgivet', m.pub_date],
+            ['Sprog', m.language],
+            ['Format', m.format],
+            ['Forside i EPUB', m.has_cover ? 'Ja' : 'Nej'],
+            ['Beskrivelse', m.description],
+        ];
+        body.innerHTML = rows.map(([label, val], idx) => `
+            <div class="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 flex items-start justify-between gap-3">
+                <div class="min-w-0">
+                    <div class="text-[10px] uppercase tracking-wider text-slate-500">${escapeHtml(label)}</div>
+                    <div class="text-slate-200 mt-0.5 break-words">${val ? escapeHtml(String(val)) : '<span class="text-slate-600 italic">-</span>'}</div>
+                </div>
+                ${val ? `<button type="button" data-copy-idx="${idx}" class="librarian-row-copy px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[10px] shrink-0 cursor-pointer">Kopiér</button>` : ''}
+            </div>
+        `).join('');
+        body.querySelectorAll('.librarian-row-copy').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const i = parseInt(btn.getAttribute('data-copy-idx'), 10);
+                copyLibrarianText(String(rows[i][1] || ''), rows[i][0]);
+            });
+        });
+        if (copyAllBtn) {
+            copyAllBtn.onclick = () => copyLibrarianText(m.formatted_text || '', 'alle Librarian-felter');
+        }
+    } catch (err) {
+        body.innerHTML = `<div class="py-4 text-red-400">Fejl: ${escapeHtml(err.message)}</div>`;
+    }
 };
 
 function initGoodreadsPanel() {
@@ -1095,6 +1182,30 @@ function initGoodreadsPanel() {
 
     if (cpSyncBtn) cpSyncBtn.addEventListener('click', () => runCpSyncNow(document.getElementById('cp-config-status')));
     if (archiveCpSyncBtn) archiveCpSyncBtn.addEventListener('click', () => runCpSyncNow(document.getElementById('archive-cp-action-status')));
+
+    const webhookTestBtn = document.getElementById('gr-webhook-test-btn');
+    if (webhookTestBtn) {
+        webhookTestBtn.addEventListener('click', async () => {
+            const stEl = document.getElementById('gr-config-status');
+            const url = (document.getElementById('gr-webhook-input')?.value || '').trim();
+            if (stEl) {
+                stEl.className = 'text-[11px] text-slate-400';
+                stEl.textContent = 'Sender test-webhook...';
+            }
+            const res = await fetch('/api/v1/goodreads/webhook/test', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ notify_webhook_url: url || null }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (stEl) {
+                stEl.className = res.ok ? 'text-[11px] text-emerald-400' : 'text-[11px] text-red-400';
+                stEl.textContent = res.ok
+                    ? `✓ Test-webhook sendt (HTTP ${data.http_status})`
+                    : `⚠️ ${data.detail || 'Webhook fejlede'}`;
+            }
+        });
+    }
 }
 
 document.addEventListener('DOMContentLoaded', initStore);

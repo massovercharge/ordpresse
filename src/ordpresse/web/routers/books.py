@@ -11,6 +11,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 
 from ordpresse.db import Database
 from ordpresse.services.epub_laundry import LaundryOptions
+from ordpresse.services.goodreads_sync import normalize_isbn
 from ordpresse.services.opds_service import canonical_filename, get_books_dir
 from ordpresse.web.auth import extract_request_api_key, verify_api_key, verify_session_token
 from ordpresse.web.state import laundry_service
@@ -57,6 +58,124 @@ def extract_epub_metadata(epub_bytes: bytes, fallback_filename: str = "") -> tup
         author = "Ukendt forfatter"
 
     return title, author
+
+
+def extract_full_epub_librarian_metadata(epub_bytes: bytes, fallback_filename: str = "") -> dict:
+    """Extract structured Goodreads Librarian metadata fields from an EPUB's OPF manifest."""
+    meta = {
+        "title": "",
+        "author": "",
+        "isbn13": "",
+        "isbn10": "",
+        "publisher": "",
+        "pub_date": "",
+        "language": "",
+        "description": "",
+        "format": "ebook",
+        "has_cover": False,
+        "formatted_text": "",
+    }
+    try:
+        with zipfile.ZipFile(io.BytesIO(epub_bytes), "r") as zf:
+            names = zf.namelist()
+            opf_path = None
+            if "META-INF/container.xml" in names:
+                container = zf.read("META-INF/container.xml").decode("utf-8", errors="ignore")
+                m = re.search(r'full-path=["\']([^"\']+\.opf)["\']', container, re.I)
+                if m:
+                    opf_path = m.group(1).strip()
+            if not opf_path:
+                for name in names:
+                    if name.lower().endswith(".opf"):
+                        opf_path = name
+                        break
+            if opf_path and opf_path in names:
+                opf_data = zf.read(opf_path).decode("utf-8", errors="ignore")
+                try:
+                    soup = BeautifulSoup(opf_data, "xml")
+                except Exception:
+                    soup = BeautifulSoup(opf_data, "html.parser")
+
+                def _txt(*tags: str) -> str:
+                    for tag in tags:
+                        el = soup.find(tag)
+                        if el and el.get_text(" ", strip=True):
+                            return el.get_text(" ", strip=True)
+                    return ""
+
+                meta["title"] = _txt("dc:title", "title")
+                meta["author"] = _txt("dc:creator", "creator", "author")
+                meta["publisher"] = _txt("dc:publisher", "publisher")
+                meta["pub_date"] = _txt("dc:date", "date")[:10]
+                meta["language"] = _txt("dc:language", "language")
+
+                raw_desc = _txt("dc:description", "description")
+                if raw_desc:
+                    desc_soup = BeautifulSoup(raw_desc, "html.parser")
+                    meta["description"] = re.sub(r"\s+", " ", desc_soup.get_text(" ", strip=True)).strip()
+
+                for ident in soup.find_all(["dc:identifier", "identifier"]):
+                    i13, i10 = normalize_isbn(ident.get_text(" ", strip=True))
+                    if i13 and not meta["isbn13"]:
+                        meta["isbn13"] = i13
+                    if i10 and not meta["isbn10"]:
+                        meta["isbn10"] = i10
+
+                meta_cover = soup.find("meta", attrs={"name": "cover"})
+                if meta_cover and meta_cover.get("content"):
+                    meta["has_cover"] = True
+                elif soup.find("item", attrs={"properties": re.compile(r"\bcover-image\b", re.I)}):
+                    meta["has_cover"] = True
+                elif any("cover" in n.lower() and n.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) for n in names):
+                    meta["has_cover"] = True
+    except Exception:
+        pass
+
+    if not meta["title"]:
+        stem = Path(fallback_filename).stem if fallback_filename else "Ukendt titel"
+        meta["title"] = stem.replace("_", " ").strip() or "Ukendt titel"
+    if not meta["author"]:
+        meta["author"] = "Ukendt forfatter"
+
+    lines = [
+        f"Title: {meta['title']}",
+        f"Author: {meta['author']}",
+        f"ISBN-13: {meta['isbn13'] or '-'}",
+        f"ISBN-10: {meta['isbn10'] or '-'}",
+        f"Publisher: {meta['publisher'] or '-'}",
+        f"Published: {meta['pub_date'] or '-'}",
+        f"Language: {meta['language'] or '-'}",
+        f"Format: {meta['format']}",
+    ]
+    if meta["description"]:
+        lines.append(f"Description: {meta['description']}")
+    meta["formatted_text"] = "\n".join(lines)
+    return meta
+
+
+@router.get("/api/books/{md5}/librarian-metadata")
+def api_get_book_librarian_metadata(md5: str, request: Request):
+    """Return structured Goodreads Librarian metadata extracted from an archived EPUB."""
+    db = Database()
+    token = request.cookies.get("ordpresse_session")
+    is_valid_session = token and verify_session_token(token)
+    if not is_valid_session:
+        raw_key = extract_request_api_key(request)
+        if raw_key:
+            verify_api_key(raw_key, db)
+        else:
+            raise HTTPException(status_code=401, detail="Log venligst ind for at se bogmetadata.")
+
+    books = db.list_downloaded_books()
+    match = next((b for b in books if str(b.get("md5") or "").lower() == md5.strip().lower()), None)
+    if not match:
+        raise HTTPException(status_code=404, detail="Bog ikke fundet i arkivet.")
+
+    book_path = get_books_dir() / match["filename"]
+    if not book_path.exists():
+        raise HTTPException(status_code=404, detail="EPUB-filen blev ikke fundet på disken.")
+
+    return extract_full_epub_librarian_metadata(book_path.read_bytes(), fallback_filename=match["filename"])
 
 
 @router.get("/api/books")

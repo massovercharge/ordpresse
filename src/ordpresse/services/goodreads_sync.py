@@ -581,10 +581,10 @@ def parse_book_page_html(html: str, fallback_book_id: str = "") -> dict:
     return info
 
 
-def extract_review_id_for_book_from_shelf_html(html: str, book_id: str) -> str:
-    """Extract the user's real Goodreads review_id for a given book_id from a /review/list HTML table."""
+def extract_review_and_session_from_shelf_html(html: str, book_id: str) -> tuple[str, str]:
+    """Extract (review_id, reading_session_id) for book_id from a /review/list HTML table."""
     if not html or not book_id:
-        return ""
+        return "", ""
     soup = BeautifulSoup(html, "html.parser")
     pat = re.compile(rf"/book/show/{re.escape(str(book_id))}(?:\D|$)")
     for tr in soup.select("table#books tbody tr"):
@@ -593,8 +593,20 @@ def extract_review_id_for_book_from_shelf_html(html: str, book_id: str) -> str:
         if not m_rid:
             continue
         if any(pat.search(str(a.get("href") or "")) for a in tr.select("a[href]")):
-            return m_rid.group(1)
-    return ""
+            review_id = m_rid.group(1)
+            m_sess = re.search(
+                r'reading_session_id\s*:\s*(?:&quot;|")([^"&]+)(?:&quot;|")',
+                str(tr),
+            )
+            session_id = m_sess.group(1).strip() if m_sess else ""
+            return review_id, session_id
+    return "", ""
+
+
+def extract_review_id_for_book_from_shelf_html(html: str, book_id: str) -> str:
+    """Extract the user's real Goodreads review_id for a given book_id from a /review/list HTML table."""
+    review_id, _ = extract_review_and_session_from_shelf_html(html, book_id)
+    return review_id
 
 
 def parse_search_results_html(html: str) -> list[dict]:
@@ -1192,102 +1204,55 @@ class GoodreadsSyncService:
                 })
                 return {"status": "matched", "mapping": mapping, "candidates": [wtr_match]}
 
+            # 2b. Check user's currently-reading & read shelves before searching Goodreads (avoids duplicate editions)
+            user_id = cfg.get("user_id", "").strip()
+            if user_id:
+                for shelf_name in ("currently-reading", "read"):
+                    try:
+                        shelf_items = await self._fetch_shelf_books(client, user_id, shelf_name, max_pages=1)
+                    except Exception:
+                        shelf_items = []
+                    shelf_match = self._match_in_want_to_read(
+                        shelf_items, isbn13=isbn13, title=clean_title, author=clean_author
+                    )
+                    if shelf_match and (
+                        not _is_unwanted_format(shelf_match.get("edition_format", ""), shelf_match.get("title", ""))
+                        or shelf_match.get("isbn13") == isbn13
+                    ):
+                        mapping = self.db.upsert_goodreads_mapping({
+                            "partial_md5": clean_md5,
+                            "isbn13": isbn13 or shelf_match.get("isbn13", ""),
+                            "title": clean_title,
+                            "author": clean_author,
+                            "goodreads_book_id": shelf_match["goodreads_book_id"],
+                            "goodreads_work_id": shelf_match.get("work_id", ""),
+                            "goodreads_review_id": shelf_match.get("review_id", ""),
+                            "matched_title": shelf_match.get("title", clean_title),
+                            "matched_author": shelf_match.get("author", clean_author),
+                            "matched_edition": shelf_match.get("edition_format", ""),
+                            "matched_pages": int(shelf_match.get("num_pages") or 0),
+                            "matched_year": shelf_match.get("pub_year", ""),
+                            "matched_cover_url": shelf_match.get("cover_url", ""),
+                            "match_source": f"{shelf_name}_shelf",
+                            "confidence": shelf_match["confidence"],
+                            "status": "matched",
+                            "candidates": [shelf_match],
+                        })
+                        return {"status": "matched", "mapping": mapping, "candidates": [shelf_match]}
+
             # 3. Title + Author search & edition enrichment
             query = " ".join(p for p in (clean_title, clean_author) if p).strip()
-            if query:
-                search_resp = await self._gr_get(client, f"/search?q={quote_plus(query)}")
-                if "/book/show/" in str(search_resp.url):
-                    m_url_id = re.search(r"/book/show/(\d+)", str(search_resp.url))
-                    direct = parse_book_page_html(search_resp.text, fallback_book_id=m_url_id.group(1) if m_url_id else "")
-                    bid = direct.get("goodreads_book_id", "")
-                    if bid and bid not in seen_cands:
-                        direct["in_want_to_read"] = bid in wtr_ids
-                        seen_cands.add(bid)
-                        candidates.append(direct)
-                else:
-                    for c in parse_search_results_html(search_resp.text)[:20]:
-                        bid = c["goodreads_book_id"]
-                        if bid not in seen_cands:
-                            c["in_want_to_read"] = bid in wtr_ids
-                            seen_cands.add(bid)
-                            candidates.append(c)
-
-            # Pre-filter unwanted formats (summaries/audiobooks/study guides) before enriching top 5
-            pre_non_unwanted = [
-                c for c in candidates if not _is_unwanted_format(c.get("edition_format", ""), c.get("title", ""))
-            ]
-            pre_pool = pre_non_unwanted if pre_non_unwanted else candidates
-            pre_pool.sort(
-                key=lambda x: (
-                    1 if x.get("in_want_to_read") else 0,
-                    _author_similarity(clean_author, x.get("author", "")) if clean_author else 0.5,
-                    int(x.get("ratings_count") or 0),
-                ),
-                reverse=True,
-            )
-
-            # Enrich top 5 candidates lacking pages/format via their book page
-            enriched: list[dict] = []
-            enriched_ids: set[str] = set()
-            for idx, cand in enumerate(pre_pool):
-                if idx < 5 and (int(cand.get("num_pages") or 0) == 0 or not cand.get("edition_format")):
-                    try:
-                        b_resp = await self._gr_get(client, f"/book/show/{cand['goodreads_book_id']}")
-                        b_info = parse_book_page_html(b_resp.text, fallback_book_id=cand["goodreads_book_id"])
-                        cand = {
-                            **cand,
-                            "goodreads_book_id": b_info.get("goodreads_book_id") or cand["goodreads_book_id"],
-                            "title": b_info.get("title") or cand.get("title", ""),
-                            "author": b_info.get("author") or cand.get("author", ""),
-                            "work_id": b_info.get("work_id") or cand.get("work_id", ""),
-                            "num_pages": int(b_info.get("num_pages") or cand.get("num_pages") or 0),
-                            "edition_format": b_info.get("edition_format") or cand.get("edition_format", ""),
-                            "pub_year": b_info.get("pub_year") or cand.get("pub_year", ""),
-                            "cover_url": b_info.get("cover_url") or cand.get("cover_url", ""),
-                            "ratings_count": int(b_info.get("ratings_count") or cand.get("ratings_count") or 0),
-                            "isbn13": b_info.get("isbn13") or cand.get("isbn13", ""),
-                        }
-                        cand["in_want_to_read"] = cand["goodreads_book_id"] in wtr_ids
-                    except GoodreadsAuthError:
-                        raise
-                    except Exception:
-                        pass
-                if cand["goodreads_book_id"] not in enriched_ids:
-                    enriched_ids.add(cand["goodreads_book_id"])
-                    enriched.append(cand)
-
-        # Include Want-to-Read partial matches if any weren't already in search results
-        for wtr in wtr_items:
-            if wtr["goodreads_book_id"] not in seen_cands:
-                if _text_similarity(clean_title, wtr.get("title", "")) >= 0.65:
-                    enriched.append({**wtr, "in_want_to_read": True})
-                    seen_cands.add(wtr["goodreads_book_id"])
-
-        # Filter out audiobooks/box sets/study guides if standard editions exist
-        non_unwanted = [
-            c for c in enriched if not _is_unwanted_format(c.get("edition_format", ""), c.get("title", ""))
-        ]
-        pool = non_unwanted if non_unwanted else enriched
-
-        for c in pool:
-            c["confidence"] = score_edition_candidate(
-                c,
+            top_candidates = await self._search_and_score_editions(
+                client,
+                query=query,
                 target_title=clean_title,
                 target_author=clean_author,
-                target_isbn13=isbn13,
+                isbn13=isbn13,
+                wtr_items=wtr_items,
                 wtr_ids=wtr_ids,
+                seed_candidates=candidates,
+                seen_ids=seen_cands,
             )
-            c["goodreads_url"] = f"{self.base_url}/book/show/{c['goodreads_book_id']}"
-
-        pool.sort(
-            key=lambda x: (
-                x.get("confidence", 0.0),
-                1 if int(x.get("num_pages") or 0) > 0 else 0,
-                int(x.get("ratings_count") or 0),
-            ),
-            reverse=True,
-        )
-        top_candidates = pool[:5]
 
         # Decide auto-match vs human-in-the-loop
         auto_matched = False
@@ -1337,6 +1302,191 @@ class GoodreadsSyncService:
             "candidates": top_candidates,
         })
         return {"status": "needs_review", "mapping": mapping, "candidates": top_candidates}
+
+    async def _fetch_shelf_books(
+        self,
+        client: httpx.AsyncClient,
+        user_id: str,
+        shelf: str,
+        max_pages: int = 1,
+    ) -> list[dict]:
+        """Fetch books on a specific Goodreads user shelf (non-fatal on non-200)."""
+        if not user_id or not shelf:
+            return []
+        items: list[dict] = []
+        for page in range(1, max(1, max_pages) + 1):
+            resp = await client.get(
+                f"/review/list/{user_id}?shelf={shelf}&per_page=100&page={page}&sort=date_updated&order=d"
+            )
+            if resp.status_code != 200 or is_login_response(resp.text, str(resp.url)):
+                break
+            page_items = parse_want_to_read_html(resp.text)
+            if not page_items:
+                break
+            items.extend(page_items)
+            if len(page_items) < 100:
+                break
+        return items
+
+    async def _search_and_score_editions(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        query: str,
+        target_title: str,
+        target_author: str,
+        isbn13: str = "",
+        wtr_items: Optional[list[dict]] = None,
+        wtr_ids: Optional[set[str]] = None,
+        seed_candidates: Optional[list[dict]] = None,
+        seen_ids: Optional[set[str]] = None,
+    ) -> list[dict]:
+        """Search Goodreads editions, enrich top 5 candidates via /book/show, and return scored top 5."""
+        candidates = list(seed_candidates or [])
+        seen_cands = set(seen_ids or set())
+        wtr_id_set = set(wtr_ids or set())
+
+        if query:
+            search_resp = await self._gr_get(client, f"/search?q={quote_plus(query)}")
+            if "/book/show/" in str(search_resp.url):
+                m_url_id = re.search(r"/book/show/(\d+)", str(search_resp.url))
+                direct = parse_book_page_html(
+                    search_resp.text, fallback_book_id=m_url_id.group(1) if m_url_id else ""
+                )
+                bid = direct.get("goodreads_book_id", "")
+                if bid and bid not in seen_cands:
+                    direct["in_want_to_read"] = bid in wtr_id_set
+                    seen_cands.add(bid)
+                    candidates.append(direct)
+            else:
+                for c in parse_search_results_html(search_resp.text)[:20]:
+                    bid = c["goodreads_book_id"]
+                    if bid not in seen_cands:
+                        c["in_want_to_read"] = bid in wtr_id_set
+                        seen_cands.add(bid)
+                        candidates.append(c)
+
+        pre_non_unwanted = [
+            c for c in candidates if not _is_unwanted_format(c.get("edition_format", ""), c.get("title", ""))
+        ]
+        pre_pool = pre_non_unwanted if pre_non_unwanted else candidates
+        pre_pool.sort(
+            key=lambda x: (
+                1 if x.get("in_want_to_read") else 0,
+                _author_similarity(target_author, x.get("author", "")) if target_author else 0.5,
+                int(x.get("ratings_count") or 0),
+            ),
+            reverse=True,
+        )
+
+        enriched: list[dict] = []
+        enriched_ids: set[str] = set()
+        for idx, cand in enumerate(pre_pool):
+            if idx < 5 and (int(cand.get("num_pages") or 0) == 0 or not cand.get("edition_format")):
+                try:
+                    b_resp = await self._gr_get(client, f"/book/show/{cand['goodreads_book_id']}")
+                    b_info = parse_book_page_html(b_resp.text, fallback_book_id=cand["goodreads_book_id"])
+                    cand = {
+                        **cand,
+                        "goodreads_book_id": b_info.get("goodreads_book_id") or cand["goodreads_book_id"],
+                        "title": b_info.get("title") or cand.get("title", ""),
+                        "author": b_info.get("author") or cand.get("author", ""),
+                        "work_id": b_info.get("work_id") or cand.get("work_id", ""),
+                        "num_pages": int(b_info.get("num_pages") or cand.get("num_pages") or 0),
+                        "edition_format": b_info.get("edition_format") or cand.get("edition_format", ""),
+                        "pub_year": b_info.get("pub_year") or cand.get("pub_year", ""),
+                        "cover_url": b_info.get("cover_url") or cand.get("cover_url", ""),
+                        "ratings_count": int(b_info.get("ratings_count") or cand.get("ratings_count") or 0),
+                        "isbn13": b_info.get("isbn13") or cand.get("isbn13", ""),
+                    }
+                    cand["in_want_to_read"] = cand["goodreads_book_id"] in wtr_id_set
+                except GoodreadsAuthError:
+                    raise
+                except Exception:
+                    pass
+            if cand["goodreads_book_id"] not in enriched_ids:
+                enriched_ids.add(cand["goodreads_book_id"])
+                enriched.append(cand)
+
+        for wtr in (wtr_items or []):
+            if wtr["goodreads_book_id"] not in seen_cands:
+                if _text_similarity(target_title or query, wtr.get("title", "")) >= 0.65:
+                    enriched.append({**wtr, "in_want_to_read": True})
+                    seen_cands.add(wtr["goodreads_book_id"])
+
+        non_unwanted = [
+            c for c in enriched if not _is_unwanted_format(c.get("edition_format", ""), c.get("title", ""))
+        ]
+        pool = non_unwanted if non_unwanted else enriched
+
+        for c in pool:
+            c["confidence"] = score_edition_candidate(
+                c,
+                target_title=target_title or query,
+                target_author=target_author,
+                target_isbn13=isbn13,
+                wtr_ids=wtr_id_set,
+            )
+            c["goodreads_url"] = f"{self.base_url}/book/show/{c['goodreads_book_id']}"
+
+        pool.sort(
+            key=lambda x: (
+                x.get("confidence", 0.0),
+                1 if int(x.get("num_pages") or 0) > 0 else 0,
+                int(x.get("ratings_count") or 0),
+            ),
+            reverse=True,
+        )
+        return pool[:5]
+
+    async def search_edition_candidates(self, *, book_key: str, query: str = "") -> dict:
+        """Search alternative Goodreads editions for an existing mapping and reopen edition picker."""
+        existing = self.db.get_goodreads_mapping(book_key=book_key)
+        if not existing:
+            raise ValueError("Bog-mapping ikke fundet.")
+
+        cfg = self.db.get_goodreads_config()
+        cookie = cfg.get("cookie_header", "").strip()
+        user_id = cfg.get("user_id", "").strip()
+        target_title = (existing.get("title") or existing.get("matched_title") or "").strip()
+        target_author = (existing.get("author") or existing.get("matched_author") or "").strip()
+        search_q = (query or "").strip() or " ".join(p for p in (target_title, target_author) if p).strip()
+        wtr_items = self.db.list_goodreads_want_to_read()
+        wtr_ids = {str(x["goodreads_book_id"]) for x in wtr_items}
+
+        seed_cands: list[dict] = []
+        seen_ids: set[str] = set()
+        async with self._build_client(cookie) as client:
+            if user_id:
+                try:
+                    cr_items = await self._fetch_shelf_books(client, user_id, "currently-reading", max_pages=1)
+                    for item in cr_items:
+                        if _text_similarity(target_title or search_q, item.get("title", "")) >= 0.55:
+                            bid = str(item.get("goodreads_book_id") or "")
+                            if bid and bid not in seen_ids:
+                                seen_ids.add(bid)
+                                seed_cands.append({**item, "in_want_to_read": bid in wtr_ids})
+                except Exception:
+                    pass
+            scored_cands = await self._search_and_score_editions(
+                client,
+                query=search_q,
+                target_title=target_title,
+                target_author=target_author,
+                isbn13=existing.get("isbn13", ""),
+                wtr_items=wtr_items,
+                wtr_ids=wtr_ids,
+                seed_candidates=seed_cands,
+                seen_ids=seen_ids,
+            )
+            self._persist_client_cookies(client, cookie)
+
+        updated = self.db.upsert_goodreads_mapping({
+            "book_key": existing["book_key"],
+            "status": "needs_review",
+            "candidates": scored_cands,
+        })
+        return {"status": "needs_review", "mapping": updated, "candidates": scored_cands}
 
     async def bind_manual_edition(
         self,
@@ -1454,6 +1604,53 @@ class GoodreadsSyncService:
 
         return csrf, review_state
 
+    @staticmethod
+    def _split_ymd(date_str: str) -> Optional[tuple[str, str, str]]:
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", (date_str or "").strip())
+        if not m:
+            return None
+        return m.group(1), str(int(m.group(2))), str(int(m.group(3)))
+
+    async def _post_reading_session_date(
+        self,
+        client: httpx.AsyncClient,
+        user_id: str,
+        book_id: str,
+        reading_session_id: str,
+        *,
+        started_at: str = "",
+        finished_at: str = "",
+        csrf_token: str = "",
+    ) -> bool:
+        """Persist started_at / finished_at on Goodreads via POST /review/list/{user_id} (Reading Challenge)."""
+        if not user_id or (not finished_at and not started_at):
+            return False
+        payload: dict[str, str] = {
+            "utf8": "✓",
+            "book_id": str(book_id),
+        }
+        if reading_session_id:
+            payload["reading_session_id"] = reading_session_id
+        fin_ymd = self._split_ymd(finished_at)
+        if fin_ymd:
+            payload["review[read_at(1i)]"] = fin_ymd[0]
+            payload["review[read_at(2i)]"] = fin_ymd[1]
+            payload["review[read_at(3i)]"] = fin_ymd[2]
+        start_ymd = self._split_ymd(started_at)
+        if start_ymd:
+            payload["review[started_at(1i)]"] = start_ymd[0]
+            payload["review[started_at(2i)]"] = start_ymd[1]
+            payload["review[started_at(3i)]"] = start_ymd[2]
+
+        try:
+            await self._gr_post(client, f"/review/list/{user_id}", payload, csrf_token=csrf_token)
+            return True
+        except GoodreadsAuthError:
+            raise
+        except Exception as exc:
+            logger.warning(f"Goodreads /review/list/{user_id} dato-opdatering fejlede for bog {book_id}: {exc}")
+            return False
+
     async def _post_optional_review_update(
         self,
         client: httpx.AsyncClient,
@@ -1463,8 +1660,13 @@ class GoodreadsSyncService:
         *,
         fallback_rate_book_id: str = "",
         fallback_rating: int = 0,
+        user_id: str = "",
+        book_id: str = "",
+        reading_session_id: str = "",
+        started_at: str = "",
+        finished_at: str = "",
     ) -> bool:
-        """Post /review/update/{id}, tolerating Goodreads HTTP 404 when shelf state already succeeded."""
+        """Post /review/update/{id}, falling back to /review/list date form & /review/rate on HTTP 404."""
         try:
             await self._gr_post(client, path, data, csrf_token=csrf_token)
             return True
@@ -1473,6 +1675,25 @@ class GoodreadsSyncService:
                 logger.info(
                     f"Goodreads {path} returnerede 404 (hylde er allerede opdateret via /shelf/add_to_shelf)."
                 )
+                target_bid = book_id or fallback_rate_book_id
+                if user_id and target_bid and (finished_at or started_at):
+                    sess_id = reading_session_id
+                    if not sess_id:
+                        _, sess_id = await self._lookup_review_and_session_on_shelf(
+                            client,
+                            user_id,
+                            target_bid,
+                            "read" if finished_at else "currently-reading",
+                        )
+                    await self._post_reading_session_date(
+                        client,
+                        user_id,
+                        target_bid,
+                        sess_id,
+                        started_at=started_at,
+                        finished_at=finished_at,
+                        csrf_token=csrf_token,
+                    )
                 if fallback_rate_book_id and fallback_rating in (1, 2, 3, 4, 5):
                     try:
                         await self._gr_post(
@@ -1490,6 +1711,26 @@ class GoodreadsSyncService:
                 return False
             raise
 
+    async def _lookup_review_and_session_on_shelf(
+        self,
+        client: httpx.AsyncClient,
+        user_id: str,
+        book_id: str,
+        shelf: str,
+    ) -> tuple[str, str]:
+        """Look up (review_id, reading_session_id) for book_id from their Goodreads shelf page."""
+        if not user_id or not book_id:
+            return "", ""
+        try:
+            resp = await client.get(
+                f"/review/list/{user_id}?shelf={shelf}&per_page=20&sort=date_updated&order=d"
+            )
+            if resp.status_code == 200 and not is_login_response(resp.text, str(resp.url)):
+                return extract_review_and_session_from_shelf_html(resp.text, book_id)
+        except Exception:
+            pass
+        return "", ""
+
     async def _lookup_review_id_on_shelf(
         self,
         client: httpx.AsyncClient,
@@ -1498,17 +1739,8 @@ class GoodreadsSyncService:
         shelf: str,
     ) -> str:
         """Look up the user's real review_id for book_id from their Goodreads shelf page."""
-        if not user_id or not book_id:
-            return ""
-        try:
-            resp = await client.get(
-                f"/review/list/{user_id}?shelf={shelf}&per_page=20&sort=date_updated&order=d"
-            )
-            if resp.status_code == 200 and not is_login_response(resp.text, str(resp.url)):
-                return extract_review_id_for_book_from_shelf_html(resp.text, book_id)
-        except Exception:
-            pass
-        return ""
+        review_id, _ = await self._lookup_review_and_session_on_shelf(client, user_id, book_id, shelf)
+        return review_id
 
     async def _resolve_review_id_after_shelf_post(
         self,
@@ -1720,6 +1952,10 @@ class GoodreadsSyncService:
                         csrf,
                         fallback_rate_book_id=book_id,
                         fallback_rating=saved_rating,
+                        user_id=user_id,
+                        book_id=book_id,
+                        started_at=started_at,
+                        finished_at=finished_at,
                     )
                     actions_taken.append("finished")
                 else:

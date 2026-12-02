@@ -9,6 +9,7 @@ from typing import Optional
 import zipfile
 
 from fastapi import APIRouter, HTTPException, Request, Response
+import httpx
 from pydantic import BaseModel, Field
 
 from ordpresse.db import Database
@@ -36,6 +37,14 @@ class GoodreadsResolvePayload(BaseModel):
     title: str = ""
     author: str = ""
     goodreads_book_id: str = Field(..., min_length=1)
+
+
+class GoodreadsSearchPayload(BaseModel):
+    query: str = ""
+
+
+class GoodreadsWebhookTestPayload(BaseModel):
+    notify_webhook_url: Optional[str] = None
 
 
 class CrossPointConfigPayload(BaseModel):
@@ -320,6 +329,43 @@ async def resolve_goodreads_mapping_admin(payload: GoodreadsResolvePayload):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return result
+
+
+@router.post("/api/v1/goodreads/mappings/{book_key}/search")
+async def search_goodreads_mapping_editions_admin(book_key: str, payload: Optional[GoodreadsSearchPayload] = None):
+    """Search alternative Goodreads editions for an existing mapping and reopen edition selection."""
+    opts = payload or GoodreadsSearchPayload()
+    try:
+        return await goodreads_service.search_edition_candidates(book_key=book_key, query=opts.query)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/api/v1/goodreads/webhook/test")
+async def test_goodreads_webhook_admin(payload: Optional[GoodreadsWebhookTestPayload] = None):
+    """Send a test notification to the configured (or unsaved input) Goodreads webhook URL."""
+    opts = payload or GoodreadsWebhookTestPayload()
+    cfg = Database().get_goodreads_config()
+    url = (opts.notify_webhook_url or cfg.get("notify_webhook_url") or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="Indtast en webhook-URL først.")
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post(
+                url,
+                json={
+                    "event": "goodreads_webhook_test",
+                    "source": "ordpresse",
+                    "message": "Test-notifikation fra Den Danske Ordpresse",
+                    "timestamp": datetime.now().isoformat(),
+                },
+            )
+            resp.raise_for_status()
+            return {"status": "ok", "http_status": resp.status_code}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Webhook-test fejlede: {exc}") from exc
 
 
 @router.post("/api/v1/goodreads/mappings/{book_key}/ignore")

@@ -48,16 +48,29 @@ logger = logging.getLogger(__name__)
 
 
 async def _crosspoint_poll_loop():
-    """Periodically poll sync.crosspointreader.com when enabled and forward updates to Goodreads."""
+    """Periodically poll sync.crosspointreader.com when enabled and keep Goodreads cookies fresh."""
     last_run = 0.0
+    last_gr_heartbeat = time.monotonic()
     while True:
         try:
             await asyncio.sleep(30)
             cfg = Database().get_goodreads_config()
+            now = time.monotonic()
+            if (
+                cfg.get("enabled")
+                and cfg.get("cookie_header")
+                and cfg.get("session_valid")
+                and (now - last_gr_heartbeat >= 86400)
+            ):
+                last_gr_heartbeat = now
+                try:
+                    await goodreads_service.verify_session()
+                except Exception as hb_exc:
+                    logger.warning(f"Goodreads daglig keep-alive heartbeat fejlede: {hb_exc}")
+
             if not cfg.get("crosspoint_enabled"):
                 continue
             interval = max(30, int(cfg.get("crosspoint_poll_seconds") or 300))
-            now = time.monotonic()
             if now - last_run >= interval:
                 last_run = now
                 await crosspoint_service.poll_and_sync(goodreads_service)

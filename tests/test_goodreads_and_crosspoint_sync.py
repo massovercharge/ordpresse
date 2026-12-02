@@ -25,6 +25,7 @@ from ordpresse.services.crosspoint_sync import (
 from ordpresse.services.goodreads_sync import (
     GoodreadsSyncService,
     extract_isbn_from_epub,
+    extract_review_and_session_from_shelf_html,
     extract_review_id_for_book_from_shelf_html,
     normalize_isbn,
     parse_book_page_html,
@@ -999,3 +1000,182 @@ async def _run_goodreads_review_edit_redirect_cookie_rotation_and_post_403(tmp_p
     pending = db.list_goodreads_queue(statuses=["pending"])
     assert len(pending) == 1
     assert len(db.list_goodreads_queue(statuses=["needs_auth"])) == 0
+
+
+def test_goodreads_shelf_match_date_read_edition_switcher_and_librarian_metadata(tmp_path, auth_client, monkeypatch):
+    asyncio.run(_run_goodreads_shelf_match_date_read_edition_switcher_and_librarian_metadata(tmp_path, auth_client, monkeypatch))
+
+
+async def _run_goodreads_shelf_match_date_read_edition_switcher_and_librarian_metadata(tmp_path, auth_client, monkeypatch):
+    # 1. Verify currently-reading shelf matching BEFORE /search prevents duplicate edition matching
+    db = _isolated_db(tmp_path)
+    db.save_goodreads_config(
+        enabled=True,
+        cookie_header="session-id=ok",
+        user_id="182948353",
+        user_name="Daniel W",
+        session_valid=True,
+    )
+    # Seed want-to-read cache with an unrelated dummy item so it stays non-empty and doesn't trigger a to-read fetch
+    db.replace_goodreads_want_to_read([{"goodreads_book_id": "111", "title": "Anden bog", "author": "X"}])
+
+    search_called = {"flag": False}
+    date_posts: list[dict] = []
+
+    shelf_html = """
+    <html><head><meta name="csrf-token" content="csrf_tok_abc"></head>
+    <body>
+      <table id="books"><tbody id="booksBody">
+        <tr id="review_9143105387" class="bookalike review">
+          <td class="field title"><div class="value"><a href="/book/show/91316240-nybyggere" title="Nybyggere">Nybyggere</a></div></td>
+          <td class="field author"><a href="/author/show/1">Moberg, Vilhelm</a></td>
+          <td class="field date_read"><div class="value">
+            <a href="#" onclick="reviewEditor.summon(this, 91316240, 'read_at', {value: {}, reading_session_id: &quot;amzn1.gr.reading_session.v1.test-session-123&quot;}); return false;">[edit]</a>
+          </div></td>
+        </tr>
+      </tbody></table>
+    </body></html>
+    """
+
+    rid_ext, sess_ext = extract_review_and_session_from_shelf_html(shelf_html, "91316240")
+    assert rid_ext == "9143105387"
+    assert sess_ext == "amzn1.gr.reading_session.v1.test-session-123"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/search":
+            search_called["flag"] = True
+            return httpx.Response(200, text="<html></html>")
+        if path.startswith("/review/list/182948353"):
+            if request.method == "POST":
+                parsed = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(request.content.decode("utf-8")).items()}
+                date_posts.append(parsed)
+                return httpx.Response(200, text="ok")
+            if "shelf=currently-reading" in str(request.url) or "shelf=read" in str(request.url):
+                return httpx.Response(200, text=shelf_html)
+            return httpx.Response(200, text="<html><body><table id='books'><tbody></tbody></table></body></html>")
+        if path.startswith("/book/show/91316240"):
+            return httpx.Response(
+                200,
+                text='<html><head><meta name="csrf-token" content="csrf_tok_abc"></head><body><script type="application/ld+json">{"@type":"Book","name":"Nybyggere","numberOfPages":310,"author":[{"name":"Vilhelm Moberg"}]}</script></body></html>',
+            )
+        if path.startswith("/review/edit/"):
+            return httpx.Response(
+                200,
+                text='<html><head><title>Sign in</title></head><body><form name="ap_signin_form" action="/user/sign_in">Sign in</form></body></html>',
+                request=httpx.Request("GET", "https://www.goodreads.com/user/sign_in"),
+            )
+        if request.method == "POST" and path.startswith("/review/update/"):
+            return httpx.Response(404, text="Not Found")
+        if request.method == "POST":
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404, text="Not Found")
+
+    svc = GoodreadsSyncService(
+        db=db,
+        transport=httpx.MockTransport(handler),
+        date_provider=lambda: "2026-12-02",
+    )
+
+    # 2. Finishing Nybyggere matches currently-reading shelf without /search and sets date_read via /review/list/{user_id}
+    res = await svc.sync_reading_event(
+        partial_md5="md5_nybyggere",
+        title="Nybyggere",
+        author="Vilhelm Moberg",
+        percentage=100.0,
+        finished=True,
+        event_date="2026-11-28",
+    )
+    assert res["status"] == "synced"
+    assert search_called["flag"] is False
+    assert res["mapping"]["goodreads_book_id"] == "91316240"
+    assert res["mapping"]["match_source"] == "currently-reading_shelf"
+    assert len(date_posts) == 1
+    assert date_posts[0]["book_id"] == "91316240"
+    assert date_posts[0]["reading_session_id"] == "amzn1.gr.reading_session.v1.test-session-123"
+    assert date_posts[0]["review[read_at(1i)]"] == "2026"
+    assert date_posts[0]["review[read_at(2i)]"] == "11"
+    assert date_posts[0]["review[read_at(3i)]"] == "28"
+
+    # 3. Edition switcher endpoint reopens a matched mapping into needs_review with candidates
+    import ordpresse.web.routers.goodreads as gr_router
+    app_db = Database()
+    prev_cfg = app_db.get_goodreads_config()
+    app_mock = MockGoodreadsRouter()
+    app_svc = GoodreadsSyncService(transport=httpx.MockTransport(app_mock.handler))
+    monkeypatch.setattr(gr_router, "goodreads_service", app_svc)
+    app_db.save_goodreads_config(enabled=True, cookie_header="session-id=ok", user_id="424242")
+    app_db.upsert_goodreads_mapping({
+        "partial_md5": "md5_switch_test",
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "goodreads_book_id": "101",
+        "status": "matched",
+    })
+    try:
+        switch_resp = auth_client.post("/api/v1/goodreads/mappings/md5_switch_test/search", json={"query": ""})
+        assert switch_resp.status_code == 200
+        sw_data = switch_resp.json()
+        assert sw_data["status"] == "needs_review"
+        assert len(sw_data["candidates"]) >= 1
+        assert app_db.get_goodreads_mapping(book_key="md5_switch_test")["status"] == "needs_review"
+    finally:
+        app_db.delete_goodreads_mapping("md5_switch_test")
+        app_db.save_goodreads_config(
+            enabled=prev_cfg["enabled"],
+            cookie_header=prev_cfg["cookie_header"],
+            user_id=prev_cfg["user_id"],
+            session_valid=prev_cfg["session_valid"],
+        )
+
+    # 4. Librarian EPUB metadata extraction endpoint returns clean OPF fields
+    from ordpresse.services.opds_service import get_books_dir
+    epub_buf = io.BytesIO()
+    with zipfile.ZipFile(epub_buf, "w") as zf:
+        zf.writestr("META-INF/container.xml", '<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>')
+        zf.writestr("OEBPS/cover.jpg", b"\xff\xd8\xff\xe0cover")
+        zf.writestr(
+            "OEBPS/content.opf",
+            """<?xml version="1.0" encoding="utf-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/">
+              <metadata>
+                <dc:title>Udvandrerne</dc:title>
+                <dc:creator>Vilhelm Moberg</dc:creator>
+                <dc:identifier>urn:isbn:9788702325416</dc:identifier>
+                <dc:publisher>Gyldendal</dc:publisher>
+                <dc:date>2020-05-14T00:00:00Z</dc:date>
+                <dc:language>da</dc:language>
+                <dc:description>&lt;p&gt;Klassisk &lt;strong&gt;svensk&lt;/strong&gt; roman.&lt;/p&gt;</dc:description>
+                <meta name="cover" content="cover-img" />
+              </metadata>
+            </package>""",
+        )
+    test_md5 = "aabbccddeeff00112233445566778899"
+    books_dir = get_books_dir()
+    books_dir.mkdir(parents=True, exist_ok=True)
+    test_fn = "Udvandrerne - Vilhelm Moberg (test_librarian).epub"
+    (books_dir / test_fn).write_bytes(epub_buf.getvalue())
+    app_db.save_downloaded_book(
+        md5=test_md5,
+        title="Udvandrerne",
+        author="Vilhelm Moberg",
+        filename=test_fn,
+        size_bytes=len(epub_buf.getvalue()),
+        download_source="test",
+    )
+    try:
+        lib_resp = auth_client.get(f"/api/books/{test_md5}/librarian-metadata")
+        assert lib_resp.status_code == 200
+        meta = lib_resp.json()
+        assert meta["title"] == "Udvandrerne"
+        assert meta["author"] == "Vilhelm Moberg"
+        assert meta["isbn13"] == "9788702325416"
+        assert meta["publisher"] == "Gyldendal"
+        assert meta["pub_date"] == "2020-05-14"
+        assert meta["language"] == "da"
+        assert meta["description"] == "Klassisk svensk roman."
+        assert meta["has_cover"] is True
+        assert "ISBN-13: 9788702325416" in meta["formatted_text"]
+    finally:
+        app_db.delete_downloaded_book(test_md5)
+        (books_dir / test_fn).unlink(missing_ok=True)

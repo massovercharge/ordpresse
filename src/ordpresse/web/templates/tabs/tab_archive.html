@@ -472,5 +472,34 @@
         </div>
     </div>
 
+    <!-- Librarian EPUB Metadata Modal -->
+    <div id="librarian-meta-modal" class="hidden fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="bg-slate-900 border border-slate-700 rounded-2xl max-w-xl w-full p-6 space-y-4 shadow-2xl">
+            <div class="flex items-center justify-between gap-3">
+                <div>
+                    <h4 class="text-sm font-bold text-white flex items-center gap-2">
+                        <span>📚</span> <span>Goodreads Librarian EPUB-metadata</span>
+                    </h4>
+                    <p class="text-[11px] text-slate-400 mt-0.5">Kopiér felter direkte til ny udgave på Goodreads.</p>
+                </div>
+                <button type="button" onclick="closeLibrarianModal()"
+                    class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs cursor-pointer">✕</button>
+            </div>
+            <div id="librarian-meta-body" class="space-y-2 max-h-[60vh] overflow-y-auto text-xs"></div>
+            <div class="flex items-center justify-between pt-2 border-t border-slate-800">
+                <span id="librarian-copy-status" class="text-[11px] text-emerald-400"></span>
+                <div class="flex gap-2">
+                    <button type="button" id="librarian-copy-all-btn"
+                        class="px-3.5 py-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 rounded-lg text-xs font-semibold cursor-pointer">
+                        📋 Kopiér alt
+                    </button>
+                    <button type="button" onclick="closeLibrarianModal()"
+                        class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-semibold cursor-pointer">
+                        Luk
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
 
 </div>
