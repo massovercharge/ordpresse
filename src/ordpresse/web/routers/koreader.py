@@ -682,3 +682,56 @@ async def koreader_goodreads_finish_endpoint(payload: GoodreadsKoreaderFinishPay
     )
 
 
+def _find_latest_dictionary_zip() -> Optional[Path]:
+    from ordpresse.config import OUTPUT_DIR
+
+    candidates = sorted(
+        list(OUTPUT_DIR.glob("build_*/ordpresse.zip")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return candidates[0] if candidates else None
+
+
+@router.get("/api/v1/koreader/dictionary/info")
+def koreader_dictionary_info(request: Request):
+    """Return metadata for the latest compiled StarDict dictionary ZIP (API key protected)."""
+    from datetime import datetime
+
+    db = Database()
+    api_key = extract_request_api_key(request)
+    verify_api_key(api_key, db)
+
+    zip_path = _find_latest_dictionary_zip()
+    if not zip_path:
+        return {"available": False, "build_id": "", "size_bytes": 0, "updated_at": "", "download_url": ""}
+
+    stat = zip_path.stat()
+    build_id = zip_path.parent.name.replace("build_", "", 1)
+    return {
+        "available": True,
+        "build_id": build_id,
+        "size_bytes": stat.st_size,
+        "updated_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+        "download_url": "/api/v1/koreader/dictionary/latest.zip",
+    }
+
+
+@router.get("/api/v1/koreader/dictionary/latest.zip")
+def koreader_dictionary_download(request: Request):
+    """Download the latest compiled StarDict dictionary ZIP directly from KOReader over Wi-Fi."""
+    db = Database()
+    api_key = extract_request_api_key(request)
+    verify_api_key(api_key, db)
+
+    zip_path = _find_latest_dictionary_zip()
+    if not zip_path:
+        raise HTTPException(status_code=404, detail="Ingen færdigbygget ordbog fundet endnu.")
+
+    return FileResponse(
+        path=str(zip_path),
+        filename="ordpresse.zip",
+        media_type="application/zip",
+    )
+
+

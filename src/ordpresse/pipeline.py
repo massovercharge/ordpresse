@@ -28,6 +28,7 @@ from ordpresse.epub_scanner import scan_epub_token_counts, scan_epub_tokens
 from ordpresse.orthography import (
     classify_external_lookup_priority,
     generate_orthographic_synonyms,
+    historical_aa_to_modern,
     sanitize_headword,
     synthesize_compound_entry,
 )
@@ -63,6 +64,24 @@ class BuildResult:
     output_dir: Path
     zip_path: Path
     files: dict[str, Path]
+    coverage_report: Optional[dict] = None
+
+
+def _prune_old_build_dirs(output_dir: Path, keep: int, preserve_dir: Path) -> None:
+    """Keep at most `keep` most recent build_* directories in output_dir."""
+    if keep <= 0 or not output_dir.exists():
+        return
+    dirs = [d for d in output_dir.glob("build_*") if d.is_dir()]
+    dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+    preserved = preserve_dir.resolve()
+    kept_others = 0
+    for d in dirs:
+        if d.resolve() == preserved:
+            continue
+        if kept_others < max(0, keep - 1):
+            kept_others += 1
+        else:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 
@@ -133,6 +152,9 @@ class Pipeline:
         build_id: Optional[str] = None,
         loop: Optional[asyncio.AbstractEventLoop] = None,
         scrape_mode: str = "bookmarklet",
+        compact_mode: bool = False,
+        plain_eink: bool = False,
+        keep_recent_builds: int = 5,
     ) -> BuildResult:
         """Execute the dictionary building process."""
         actual_build_id = build_id or uuid.uuid4().hex[:8]
@@ -323,6 +345,7 @@ class Pipeline:
         all_tokens: set[str] = set()
         token_counts: Counter = Counter()
         custom_tokens_set: set[str] = set()
+        compounds_synthesized: int = 0
         if custom_words:
             for cw in custom_words:
                 w = cw.strip().lower()
@@ -372,8 +395,11 @@ class Pipeline:
                 hist_match = (
                     get_nordic_1800s_entry(t)
                     or get_molbech_1859_entry(t)
-                    or synthesize_compound_entry(t, db)
                 )
+                if not hist_match:
+                    hist_match = synthesize_compound_entry(t, db)
+                    if hist_match:
+                        compounds_synthesized += 1
                 if hist_match:
                     hw = hist_match.headword.lower()
                     if hw in resolved_entries:
@@ -986,6 +1012,25 @@ class Pipeline:
                 continue
             valid_entries.append(e)
 
+        # Compact Book Mode: keep only entries whose headword or any synonym occurs in scanned books / custom words
+        if compact_mode and all_tokens:
+            token_match_set: set[str] = set()
+            for tok in all_tokens:
+                tl = tok.lower()
+                token_match_set.add(tl)
+                if tl.endswith("s") and len(tl) > 3:
+                    token_match_set.add(tl[:-1])
+                if "aa" in tl:
+                    token_match_set.add(historical_aa_to_modern(tl).lower())
+                elif "å" in tl:
+                    token_match_set.add(tl.replace("å", "aa"))
+            valid_entries = [
+                e
+                for e in valid_entries
+                if e.headword.lower() in token_match_set
+                or any(s.lower() in token_match_set for s in e.synonyms)
+            ]
+
         emit("🛠️ Kompilerer binære StarDict v2.4.2 filer (GLib-sorteret)...", 85)
 
         # 3. Compile StarDict binaries
@@ -1000,6 +1045,7 @@ class Pipeline:
             output_dir=target_dir,
             base_filename=base_name,
             compress_dict=True,
+            plain_eink=plain_eink,
         )
 
         emit("Genererer KOReader installations-ZIP...", 95)
@@ -1010,27 +1056,75 @@ class Pipeline:
                 if f_path.exists():
                     zf.write(f_path, arcname=f"{base_name}/{f_path.name}")
 
-        # Count total synonyms
-        total_synonyms = sum(len(e.synonyms) for e in resolved_entries.values())
+        if keep_recent_builds > 0:
+            _prune_old_build_dirs(self.output_dir, keep_recent_builds, target_dir)
+
+        actual_entry_count = writer.last_wordcount or len(valid_entries)
+        actual_syn_count = writer.last_synwordcount
+
+        coverage_report: Optional[dict] = None
+        if all_tokens:
+            covered_surface: set[str] = set()
+            for e in valid_entries:
+                forms = [e.headword] + list(e.synonyms)
+                for f in forms:
+                    fl = f.lower()
+                    if not fl:
+                        continue
+                    covered_surface.add(fl)
+                    if "aa" in fl:
+                        covered_surface.add(historical_aa_to_modern(fl).lower())
+                    elif "å" in fl:
+                        covered_surface.add(fl.replace("å", "aa"))
+
+            covered_tokens = 0
+            uncovered_tokens: list[str] = []
+            for tok in all_tokens:
+                tl = tok.lower()
+                is_cov = (
+                    tl in covered_surface
+                    or (tl.endswith("s") and len(tl) > 3 and tl[:-1] in covered_surface)
+                )
+                if is_cov:
+                    covered_tokens += 1
+                else:
+                    uncovered_tokens.append(tl)
+
+            uncovered_tokens.sort(key=lambda w: (-int(token_counts.get(w, 1)), w))
+            coverage_report = {
+                "total_unique_tokens": len(all_tokens),
+                "covered_tokens": covered_tokens,
+                "coverage_pct": round(100.0 * covered_tokens / max(1, len(all_tokens)), 1),
+                "compounds_synthesized": compounds_synthesized,
+                "top_unresolved": [
+                    {"word": w, "count": int(token_counts.get(w, 1))}
+                    for w in uncovered_tokens[:20]
+                ],
+            }
+
         emit(
-            f"🎉 Ordbog færdigbygget! Indeholder {fmt_da(len(valid_entries))} opslagsord (.idx) og {fmt_da(total_synonyms)} bøjningsformer (.syn) inkl. pre-1948 aa-retskrivning.",
+            f"🎉 Ordbog færdigbygget! Indeholder {fmt_da(actual_entry_count)} opslagsord (.idx) og {fmt_da(actual_syn_count)} bøjningsformer (.syn) inkl. pre-1948 aa-retskrivning.",
             100,
             telemetry={
                 "books_count": len(epub_files) if epub_files else 0,
                 "scanned_words": len(all_tokens),
-                "local_recognized": cor_attached_count + len(cached_words) if unresolved_tokens else len(resolved_entries),
+                "local_recognized": cor_attached_count + len(cached_words) if unresolved_tokens else actual_entry_count,
                 "archaic_to_enrich": len(uncached_words) if unresolved_tokens else 0,
-                "package_entries": len(valid_entries),
-                "package_synonyms": total_synonyms,
+                "package_entries": actual_entry_count,
+                "package_synonyms": actual_syn_count,
+                "idx_entries": actual_entry_count,
+                "syn_entries": actual_syn_count,
+                "coverage_report": coverage_report,
             },
         )
 
         return BuildResult(
             build_id=actual_build_id,
             bookname=self.bookname,
-            entry_count=len(resolved_entries),
-            synonym_count=total_synonyms,
+            entry_count=actual_entry_count,
+            synonym_count=actual_syn_count,
             output_dir=target_dir,
             zip_path=zip_path,
             files=compiled_files,
+            coverage_report=coverage_report,
         )

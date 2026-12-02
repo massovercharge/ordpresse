@@ -729,6 +729,10 @@ async def perform_koreader_lookup(query: str, db: Database) -> dict:
     for cand in lookup_candidates:
         cached = db.get_online_cache(cand)
         if cached and cached["status"] == "NOT_FOUND":
+            try:
+                db.record_lookup_miss(q_lower)
+            except Exception:
+                pass
             return {
                 "query": cleaned,
                 "resolved_lemma": None,
@@ -742,6 +746,11 @@ async def perform_koreader_lookup(query: str, db: Database) -> dict:
     if not rate_limited:
         for cand in lookup_candidates:
             db.set_online_cache(cand, "NOT_FOUND", ttl_seconds=ttl)
+        if not net_error:
+            try:
+                db.record_lookup_miss(q_lower)
+            except Exception:
+                pass
 
     return {
         "query": cleaned,

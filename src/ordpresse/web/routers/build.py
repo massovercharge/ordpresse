@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from ordpresse.config import DEFAULT_BOOKNAME, OUTPUT_DIR
 from ordpresse.db import Database
 from ordpresse.pipeline import Pipeline
+from ordpresse.services.opds_service import get_books_dir
 from ordpresse.sources.ods_scraper import parse_ods_html
 from ordpresse.sources.rate_limiter import coordinator
 from ordpresse.web.state import ACTIVE_BUILDS, BuildJob, CacheSubmitPayload
@@ -35,6 +36,8 @@ def _run_background_build(
     temp_dir: Path,
     main_loop: asyncio.AbstractEventLoop,
     scrape_mode: str = "bookmarklet",
+    compact_mode: bool = False,
+    plain_eink: bool = False,
 ):
     """Worker function executed asynchronously to prevent Cloudflare 524 timeouts."""
 
@@ -64,6 +67,8 @@ def _run_background_build(
             build_id=job.build_id,
             loop=main_loop,
             scrape_mode=scrape_mode,
+            compact_mode=compact_mode,
+            plain_eink=plain_eink,
         )
         job.status = "done"
         job.result = result
@@ -74,6 +79,7 @@ def _run_background_build(
                 "message": "Færdig!",
                 "entry_count": result.entry_count,
                 "synonym_count": result.synonym_count,
+                "coverage_report": result.coverage_report,
                 "download_url": f"/api/download/{job.build_id}",
             }
         )
@@ -111,6 +117,9 @@ async def start_build(
     full_dictionary: bool = Form(False),
     allow_network: bool = Form(True),
     scrape_mode: str = Form("bookmarklet"),
+    archive_book_md5s: str = Form(""),
+    compact_mode: bool = Form(False),
+    plain_eink: bool = Form(False),
 ):
     """Trigger an async build job."""
     build_id = uuid.uuid4().hex[:8]
@@ -120,6 +129,7 @@ async def start_build(
     # Save uploaded files into a temp directory
     temp_upload_dir = Path(tempfile.mkdtemp(prefix=f"ordpresse_upload_{build_id}_"))
     saved_paths: List[Path] = []
+    seen_paths: set[str] = set()
 
     for upload in epub_files:
         if upload.filename and upload.filename.lower().endswith(".epub"):
@@ -127,10 +137,28 @@ async def start_build(
             content = await upload.read()
             dest.write_bytes(content)
             saved_paths.append(dest)
+            seen_paths.add(str(dest.resolve()))
+
+    # Include selected books from the local archive without copying/deleting originals
+    md5_list = [m.strip().lower() for m in archive_book_md5s.replace("\n", ",").split(",") if m.strip()]
+    if md5_list:
+        db = _get_database()
+        archived = {str(b.get("md5") or "").lower(): b for b in db.list_downloaded_books()}
+        books_dir = get_books_dir()
+        for md5 in md5_list:
+            book_rec = archived.get(md5)
+            if not book_rec:
+                continue
+            arch_path = books_dir / str(book_rec.get("filename") or "")
+            if arch_path.is_file() and str(arch_path.resolve()) not in seen_paths:
+                saved_paths.append(arch_path)
+                seen_paths.add(str(arch_path.resolve()))
 
     parsed_words = [w.strip() for w in custom_words.replace("\n", ",").split(",") if w.strip()]
     is_full = str(full_dictionary).strip().lower() in ("true", "1", "yes", "on")
     is_network = str(allow_network).strip().lower() in ("true", "1", "yes", "on")
+    is_compact = str(compact_mode).strip().lower() in ("true", "1", "yes", "on")
+    is_plain_eink = str(plain_eink).strip().lower() in ("true", "1", "yes", "on")
 
     # Run build in a background thread/task to avoid blocking FastAPI event loop
     loop = asyncio.get_running_loop()
@@ -146,6 +174,8 @@ async def start_build(
         temp_upload_dir,
         loop,
         scrape_mode,
+        is_compact,
+        is_plain_eink,
     )
 
     return {"build_id": build_id, "status": "started"}
@@ -171,6 +201,7 @@ async def build_events(build_id: str):
             if job.result:
                 initial_payload["entry_count"] = job.result.entry_count
                 initial_payload["synonym_count"] = job.result.synonym_count
+                initial_payload["coverage_report"] = job.result.coverage_report
         elif job.status == "error":
             initial_payload["error"] = job.error or "Byggefejl"
 
@@ -256,6 +287,21 @@ async def download_dict(build_id: str):
         filename="ordpresse.zip",
         media_type="application/zip",
     )
+
+
+@router.get("/api/build/lookup-misses")
+def get_lookup_misses(limit: int = 50):
+    """Return unresolved KOReader live lookup queries for prioritized inclusion in next build."""
+    db = _get_database()
+    return {"items": db.list_lookup_misses(limit=limit)}
+
+
+@router.delete("/api/build/lookup-misses/{word}")
+def delete_lookup_miss(word: str):
+    """Dismiss a word from lookup_misses."""
+    db = _get_database()
+    deleted = db.clear_lookup_miss(word)
+    return {"status": "ok", "deleted": deleted}
 
 
 @router.get("/api/build/{build_id}/missing-words")

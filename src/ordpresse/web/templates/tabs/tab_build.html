@@ -87,6 +87,21 @@
                     </div>
                 </div>
                 <div id="selected-files-list" class="mt-2 space-y-1"></div>
+
+                <!-- Direct selection from central Book Archive -->
+                <div id="archive-books-picker" class="mt-3 bg-slate-950/60 border border-slate-800 rounded-xl p-3.5 space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="text-xs font-semibold text-slate-300">📚 Eller vælg bøger direkte fra dit Bogarkiv</span>
+                        <div class="flex items-center gap-2 text-[11px]">
+                            <button type="button" id="archive-select-all-btn" class="text-amber-400 hover:text-amber-300 underline cursor-pointer">Vælg alle</button>
+                            <span class="text-slate-600">·</span>
+                            <button type="button" id="archive-clear-all-btn" class="text-slate-400 hover:text-slate-200 underline cursor-pointer">Ryd</button>
+                        </div>
+                    </div>
+                    <div id="archive-books-checkboxes" class="max-h-36 overflow-y-auto space-y-1 text-xs text-slate-300">
+                        <div class="text-slate-500 italic text-[11px]">Henter bøger fra arkiv...</div>
+                    </div>
+                </div>
             </div>
 
             <!-- Custom Words / Benchmark input (Step 2) -->
@@ -100,6 +115,16 @@
                         Indsæt Moberg-benchmark (5 ord)
                     </button>
                 </div>
+                <div id="lookup-misses-box" class="hidden bg-indigo-500/10 border border-indigo-500/30 rounded-xl p-3 space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="text-xs font-semibold text-indigo-300">🔎 Manglede opslag fra e-bogslæser</span>
+                        <button type="button" id="lookup-misses-add-all-btn"
+                            class="px-2.5 py-1 bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 border border-indigo-400/30 rounded-lg text-[11px] font-semibold cursor-pointer">
+                            + Tilføj alle til byg
+                        </button>
+                    </div>
+                    <div id="lookup-misses-chips" class="flex flex-wrap gap-1.5"></div>
+                </div>
                 <textarea id="custom_words" name="custom_words" rows="3" spellcheck="false" autocomplete="off"
                     autocorrect="off" autocapitalize="off"
                     class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-3 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-amber-500 font-mono"
@@ -108,14 +133,32 @@
                         class="text-slate-400">aa &lt;-&gt; å</code> og bøjningsendelser.</p>
             </div>
 
-            <!-- Configuration field: Title -->
-            <div>
-                <label for="bookname"
-                    class="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-1">
-                    Ordbogens titel i KOReader
-                </label>
-                <input type="text" id="bookname" name="bookname" value="{{ default_bookname }}"
-                    class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-amber-500">
+            <!-- Configuration field: Title & Output Profiles -->
+            <div class="space-y-3">
+                <div>
+                    <label for="bookname"
+                        class="block text-xs font-semibold uppercase tracking-wider text-slate-400 mb-1">
+                        Ordbogens titel i KOReader
+                    </label>
+                    <input type="text" id="bookname" name="bookname" value="{{ default_bookname }}"
+                        class="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-amber-500">
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-800 bg-slate-950/60 hover:border-slate-700 cursor-pointer">
+                        <input type="checkbox" id="compact_mode" name="compact_mode" class="mt-0.5 rounded bg-slate-950 border-slate-700 text-amber-500 focus:ring-amber-500">
+                        <div>
+                            <span class="font-semibold text-slate-200 block">Kompakt bog-ordbog</span>
+                            <span class="text-slate-400 text-[11px]">Pak kun opslagsord, der faktisk optræder i de valgte EPUB'er (lille fil til stramme læsere).</span>
+                        </div>
+                    </label>
+                    <label class="flex items-start gap-2.5 p-3 rounded-xl border border-slate-800 bg-slate-950/60 hover:border-slate-700 cursor-pointer">
+                        <input type="checkbox" id="plain_eink" name="plain_eink" class="mt-0.5 rounded bg-slate-950 border-slate-700 text-amber-500 focus:ring-amber-500">
+                        <div>
+                            <span class="font-semibold text-slate-200 block">Slank E-Ink-profil</span>
+                            <span class="text-slate-400 text-[11px]">Fjerner inline-CSS for maksimal kompatibilitet med CrossPoint / enkle StarDict-renderere.</span>
+                        </div>
+                    </label>
+                </div>
             </div>
 
             <!-- Scrape Mode Choice (Bookmarklet vs Server Queue) with contextual Lyn-Henter & live-lookup checkbox -->
@@ -384,6 +427,18 @@
                     class="px-6 py-2.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs rounded-xl shadow-lg shadow-emerald-500/20 transition-all flex items-center gap-2">
                     <span>⬇ Hent ordpresse.zip</span>
                 </a>
+            </div>
+
+            <!-- Coverage Report Panel -->
+            <div id="coverage-report-panel" class="hidden bg-slate-950/70 rounded-xl p-4 border border-slate-800 text-xs space-y-2.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="font-semibold text-slate-200">📊 Dækningsrapport for valgte bøger</span>
+                    <span id="coverage-summary-badge" class="font-mono text-emerald-300 font-bold"></span>
+                </div>
+                <div id="coverage-unresolved-wrap" class="hidden space-y-1.5">
+                    <div class="text-[11px] text-slate-400">Hyppigste uafklarede ord (klik for at tilføje til næste byg):</div>
+                    <div id="coverage-unresolved-chips" class="flex flex-wrap gap-1.5"></div>
+                </div>
             </div>
 
             <!-- KOReader Installation Guide -->

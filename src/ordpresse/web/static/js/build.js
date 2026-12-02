@@ -149,27 +149,33 @@ function updateTelemetry(tel) {
     if (!tel) return;
     const fmt = (n) => (typeof n === 'number') ? n.toLocaleString('da-DK') : n;
 
-    if (tel.books_count !== undefined && tel.unique_words !== undefined) {
+    if (tel.books_count !== undefined && (tel.unique_words !== undefined || tel.scanned_words !== undefined)) {
+        const uniq = tel.unique_words !== undefined ? tel.unique_words : tel.scanned_words;
         const bVal = document.getElementById('stat-val-books');
         const bSub = document.getElementById('stat-sub-books');
         if (bVal) bVal.textContent = `${tel.books_count} ${tel.books_count === 1 ? 'bog' : 'bøger'}`;
-        if (bSub) bSub.textContent = `${fmt(tel.unique_words)} unikke ord`;
-    } else if (tel.unique_words !== undefined) {
+        if (bSub) bSub.textContent = `${fmt(uniq)} unikke ord`;
+    } else if (tel.unique_words !== undefined || tel.scanned_words !== undefined) {
+        const uniq = tel.unique_words !== undefined ? tel.unique_words : tel.scanned_words;
         const bVal = document.getElementById('stat-val-books');
-        if (bVal) bVal.textContent = `${fmt(tel.unique_words)} ord`;
+        if (bVal) bVal.textContent = `${fmt(uniq)} ord`;
     }
 
-    if (tel.local_covered !== undefined) {
+    const localCov = tel.local_covered !== undefined ? tel.local_covered : tel.local_recognized;
+    if (localCov !== undefined) {
         const lVal = document.getElementById('stat-val-local');
         const lSub = document.getElementById('stat-sub-local');
-        if (lVal) lVal.textContent = `${fmt(tel.local_covered)} ord`;
-        if (lSub) lSub.textContent = `${fmt(tel.cor_matches || 0)} COR · ${fmt(tel.ods_cache_matches || 0)} ODS`;
+        if (lVal) lVal.textContent = `${fmt(localCov)} ord`;
+        if (lSub) lSub.textContent = (tel.cor_matches !== undefined || tel.ods_cache_matches !== undefined)
+            ? `${fmt(tel.cor_matches || 0)} COR · ${fmt(tel.ods_cache_matches || 0)} ODS`
+            : 'COR & ODS cache';
     }
 
-    if (tel.priority_uncached !== undefined) {
+    const prioUncached = tel.priority_uncached !== undefined ? tel.priority_uncached : tel.archaic_to_enrich;
+    if (prioUncached !== undefined) {
         const aVal = document.getElementById('stat-val-archaic');
         const aSub = document.getElementById('stat-sub-archaic');
-        if (aVal) aVal.textContent = `${fmt(tel.priority_uncached)} ord`;
+        if (aVal) aVal.textContent = `${fmt(prioUncached)} ord`;
         if (aSub) aSub.textContent = tel.new_historical ? `af ${fmt(tel.new_historical)} fundne` : 'kan beriges';
     } else if (tel.resolved !== undefined && tel.remaining !== undefined) {
         const aVal = document.getElementById('stat-val-archaic');
@@ -255,6 +261,112 @@ function toggleDictionaryScope() {
     }
 }
 
+function appendCustomWordToTextarea(word) {
+    const ta = document.getElementById('custom_words');
+    if (!ta || !word) return;
+    const existing = ta.value.split(/[\n,]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+    if (!existing.includes(word.trim().toLowerCase())) {
+        ta.value = ta.value.trim() ? `${ta.value.trim()}, ${word.trim()}` : word.trim();
+    }
+}
+
+async function loadArchivePickerBooks() {
+    const wrap = document.getElementById('archive-books-checkboxes');
+    if (!wrap) return;
+    try {
+        const res = await fetch('/api/books');
+        if (!res.ok) {
+            wrap.innerHTML = '<div class="text-slate-500 italic text-[11px]">Log ind eller upload en bog for at vælge fra arkivet.</div>';
+            return;
+        }
+        const books = await res.json();
+        if (!Array.isArray(books) || books.length === 0) {
+            wrap.innerHTML = '<div class="text-slate-500 italic text-[11px]">Ingen EPUB-bøger i Bogarkivet endnu.</div>';
+            return;
+        }
+        wrap.innerHTML = books
+            .filter(b => (b.format || 'epub').toLowerCase() === 'epub')
+            .map(b => `
+                <label class="flex items-center gap-2 px-2 py-1 rounded hover:bg-slate-900/70 cursor-pointer">
+                    <input type="checkbox" class="archive-book-checkbox rounded bg-slate-950 border-slate-700 text-amber-500 focus:ring-amber-500" value="${escapeHtml(b.md5)}">
+                    <span class="truncate text-slate-200 font-medium">${escapeHtml(b.title)}</span>
+                    <span class="text-slate-500 text-[11px] truncate">— ${escapeHtml(b.author)}</span>
+                </label>
+            `).join('') || '<div class="text-slate-500 italic text-[11px]">Ingen EPUB-bøger fundet.</div>';
+    } catch (e) {
+        wrap.innerHTML = '<div class="text-slate-500 italic text-[11px]">Kunne ikke hente bogarkivet.</div>';
+    }
+}
+window.loadArchivePickerBooks = loadArchivePickerBooks;
+
+async function loadLookupMisses() {
+    const box = document.getElementById('lookup-misses-box');
+    const chips = document.getElementById('lookup-misses-chips');
+    const addAllBtn = document.getElementById('lookup-misses-add-all-btn');
+    if (!box || !chips) return;
+    try {
+        const res = await fetch('/api/build/lookup-misses');
+        if (!res.ok) return;
+        const data = await res.json();
+        const items = data.items || [];
+        if (items.length === 0) {
+            box.classList.add('hidden');
+            chips.innerHTML = '';
+            return;
+        }
+        box.classList.remove('hidden');
+        chips.innerHTML = items.map(it => `
+            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-900 border border-indigo-500/30 text-[11px] text-indigo-200">
+                <button type="button" class="miss-add-word hover:text-white cursor-pointer" data-word="${escapeHtml(it.word)}" title="Tilføj ord">+ ${escapeHtml(it.word)}${it.miss_count > 1 ? ` (${it.miss_count}×)` : ''}</button>
+                <button type="button" class="miss-del-word text-slate-500 hover:text-rose-400 cursor-pointer ml-0.5" data-word="${escapeHtml(it.word)}" title="Fjern">×</button>
+            </span>
+        `).join('');
+        chips.querySelectorAll('.miss-add-word').forEach(btn => {
+            btn.addEventListener('click', () => appendCustomWordToTextarea(btn.dataset.word));
+        });
+        chips.querySelectorAll('.miss-del-word').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                await fetch(`/api/build/lookup-misses/${encodeURIComponent(btn.dataset.word)}`, { method: 'DELETE' });
+                loadLookupMisses();
+            });
+        });
+        if (addAllBtn) {
+            addAllBtn.onclick = () => items.forEach(it => appendCustomWordToTextarea(it.word));
+        }
+    } catch (e) { }
+}
+
+function renderCoverageReport(report) {
+    const panel = document.getElementById('coverage-report-panel');
+    const badge = document.getElementById('coverage-summary-badge');
+    const wrap = document.getElementById('coverage-unresolved-wrap');
+    const chips = document.getElementById('coverage-unresolved-chips');
+    if (!panel || !badge) return;
+    if (!report || !report.total_unique_tokens) {
+        panel.classList.add('hidden');
+        return;
+    }
+    panel.classList.remove('hidden');
+    const fmt = (n) => (typeof n === 'number') ? n.toLocaleString('da-DK') : n;
+    const compText = report.compounds_synthesized ? ` · ${fmt(report.compounds_synthesized)} sammensætninger` : '';
+    badge.textContent = `${report.coverage_pct}% dækning (${fmt(report.covered_tokens)} / ${fmt(report.total_unique_tokens)} ord${compText})`;
+
+    const unresolved = report.top_unresolved || [];
+    if (unresolved.length > 0 && wrap && chips) {
+        wrap.classList.remove('hidden');
+        chips.innerHTML = unresolved.map(u => `
+            <button type="button" class="cov-add-word px-2 py-0.5 rounded bg-slate-900 hover:bg-amber-500/20 text-slate-300 hover:text-amber-300 border border-slate-700 text-[11px] font-mono cursor-pointer" data-word="${escapeHtml(u.word)}">
+                + ${escapeHtml(u.word)} (${u.count})
+            </button>
+        `).join('');
+        chips.querySelectorAll('.cov-add-word').forEach(btn => {
+            btn.addEventListener('click', () => appendCustomWordToTextarea(btn.dataset.word));
+        });
+    } else if (wrap) {
+        wrap.classList.add('hidden');
+    }
+}
+
 function initBuild() {
     const dropzone = document.getElementById('dropzone');
     const epubInput = document.getElementById('epub-input');
@@ -282,6 +394,22 @@ function initBuild() {
     // Scope toggle
     fullDictRadios.forEach(r => r.addEventListener('change', toggleDictionaryScope));
     toggleDictionaryScope();
+
+    // Load archive books picker & KOReader lookup misses
+    loadArchivePickerBooks();
+    loadLookupMisses();
+    const selAllBtn = document.getElementById('archive-select-all-btn');
+    const clrAllBtn = document.getElementById('archive-clear-all-btn');
+    if (selAllBtn) {
+        selAllBtn.addEventListener('click', () => {
+            document.querySelectorAll('.archive-book-checkbox').forEach(cb => { cb.checked = true; });
+        });
+    }
+    if (clrAllBtn) {
+        clrAllBtn.addEventListener('click', () => {
+            document.querySelectorAll('.archive-book-checkbox').forEach(cb => { cb.checked = false; });
+        });
+    }
 
     // Dropzone
     if (dropzone && epubInput) {
@@ -421,6 +549,12 @@ function initBuild() {
             if (logBox) logBox.innerHTML = '<div class="text-slate-400">[Start] Initialiserer opgave...</div>';
 
             const formData = new FormData(buildForm);
+            const selectedArchiveMd5s = Array.from(document.querySelectorAll('.archive-book-checkbox:checked')).map(cb => cb.value);
+            formData.set('archive_book_md5s', selectedArchiveMd5s.join(','));
+            formData.set('compact_mode', document.getElementById('compact_mode')?.checked ? 'true' : 'false');
+            formData.set('plain_eink', document.getElementById('plain_eink')?.checked ? 'true' : 'false');
+            const covPanel = document.getElementById('coverage-report-panel');
+            if (covPanel) covPanel.classList.add('hidden');
 
             try {
                 const res = await fetch('/api/build', {
@@ -492,6 +626,7 @@ function initBuild() {
                             if (pSub && syns) pSub.textContent = `${fmt(syns)} bøjninger`;
 
                             if (downloadBtn) downloadBtn.href = evData.download_url || `/api/download/${buildId}`;
+                            renderCoverageReport(evData.coverage_report || null);
                             if (peerHelperPanel) peerHelperPanel.classList.add('hidden');
                             if (completionBanner) completionBanner.classList.remove('hidden');
                             evtSource.close();

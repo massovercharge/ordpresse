@@ -481,6 +481,13 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 processed_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_gr_queue_status ON goodreads_sync_queue(status, created_at);
+
+            CREATE TABLE IF NOT EXISTS lookup_misses (
+                word TEXT PRIMARY KEY,
+                miss_count INTEGER NOT NULL DEFAULT 1,
+                last_queried_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_lookup_misses_count ON lookup_misses(miss_count DESC, last_queried_at DESC);
             """
         )
         # Ensure CrossPoint columns exist on pre-existing goodreads_config tables
@@ -677,6 +684,49 @@ class Database:
                         json.dumps(synonyms, ensure_ascii=False),
                     ),
                 )
+                self.cache_conn.execute(
+                    "DELETE FROM lookup_misses WHERE word = ?",
+                    (word.strip().lower(),),
+                )
+
+    def record_lookup_miss(self, word: str) -> None:
+        """Record an unresolved live lookup query for prioritization in future dictionary builds."""
+        w = (word or "").strip().lower()
+        if not w or len(w) > 80:
+            return
+        with self._write_lock:
+            with self.cache_conn:
+                self.cache_conn.execute(
+                    """
+                    INSERT INTO lookup_misses (word, miss_count, last_queried_at)
+                    VALUES (?, 1, CURRENT_TIMESTAMP)
+                    ON CONFLICT(word) DO UPDATE SET
+                        miss_count = miss_count + 1,
+                        last_queried_at = CURRENT_TIMESTAMP
+                    """,
+                    (w,),
+                )
+
+    def list_lookup_misses(self, limit: int = 50) -> list[dict]:
+        """List unresolved live lookup misses ordered by query frequency and recency."""
+        if not self.cache_path.exists():
+            return []
+        cur = self.cache_conn.cursor()
+        cur.execute(
+            "SELECT word, miss_count, last_queried_at FROM lookup_misses ORDER BY miss_count DESC, last_queried_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+        return [dict(r) for r in cur.fetchall()]
+
+    def clear_lookup_miss(self, word: str) -> bool:
+        """Delete a word from lookup_misses."""
+        w = (word or "").strip().lower()
+        if not w or not self.cache_path.exists():
+            return False
+        with self._write_lock:
+            with self.cache_conn:
+                cur = self.cache_conn.execute("DELETE FROM lookup_misses WHERE word = ?", (w,))
+                return cur.rowcount > 0
 
     def save_cached_definition(
         self,

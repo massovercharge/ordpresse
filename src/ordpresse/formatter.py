@@ -201,3 +201,15 @@ def render_canonical_html(entry: CanonicalEntry) -> str:
         parts.append(f'<div><small style="color:#666;">Kilde: {unique_srcs}</small></div>')
 
     return "".join(parts)
+
+
+def strip_inline_css_for_plain_eink(html: str) -> str:
+    """Strip inline style attributes and decorative <hr> tags for minimal StarDict E-Ink readers."""
+    if not html:
+        return ""
+    cleaned = re.sub(r'\s+style="[^"]*"', "", html)
+    cleaned = re.sub(r"\s+style='[^']*'", "", cleaned)
+    cleaned = re.sub(r"<hr\s*/?>", "<br/>", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r">\s+<", "><", cleaned)
+    return cleaned.strip()

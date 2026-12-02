@@ -585,6 +585,154 @@ def resolve_danish_stem_candidates(word: str) -> List[str]:
     return result
 
 
+def _trim_component_def(text: str, max_len: int = 85) -> str:
+    """Trim a component definition cleanly at a clause/word boundary without trailing ellipsis."""
+    cleaned = re.sub(r"\s+", " ", (text or "").replace("…", "").replace("...", "")).strip(" .;,-")
+    if ";" in cleaned and len(cleaned.split(";")[0].strip()) >= 12:
+        cleaned = cleaned.split(";")[0].strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    cut = cleaned[:max_len].rsplit(" ", 1)[0].strip(" ,;:-")
+    return cut or cleaned[:max_len].strip()
+
+
+def _split_danish_compound(word: str, db) -> "Optional[CanonicalEntry]":
+    """Deterministically decompose compound Danish words against COR-SEM definitions (Rule C)."""
+    if not db or not word or len(word) < 6 or not word.isalpha():
+        return None
+    if not hasattr(db, "lookup_cor_lemma_definitions"):
+        return None
+
+    from ordpresse.formatter import normalize_pos
+    from ordpresse.models import CanonicalEntry, SenseItem
+
+    w = word.lower().strip()
+    def_cache: dict[str, list[dict]] = {}
+
+    def get_defs(term: str) -> list[dict]:
+        t_low = term.lower().strip()
+        if t_low in def_cache:
+            return def_cache[t_low]
+        rows = db.lookup_cor_lemma_definitions(t_low) or []
+        if not rows and "aa" in t_low:
+            mod = historical_aa_to_modern(t_low).lower()
+            if mod != t_low:
+                rows = db.lookup_cor_lemma_definitions(mod) or []
+        def_cache[t_low] = rows
+        return rows
+
+    def resolve_left(seg: str) -> Optional[tuple[str, str, str]]:
+        rows = get_defs(seg)
+        if not rows:
+            return None
+        # Prefer exact lemma match over accidental inflection homograph
+        best_row = None
+        mod_seg = historical_aa_to_modern(seg).lower() if "aa" in seg else seg
+        for r in rows:
+            r_lem = str(r.get("lemma") or seg).lower().strip()
+            if r_lem in (seg, mod_seg):
+                best_row = r
+                break
+        if best_row is None:
+            best_row = rows[0]
+        r_pos = normalize_pos(best_row.get("pos", ""))
+        if r_pos in ("art.", "konj.", "pron.", "interj.", "infmærke.", "fork."):
+            return None
+        if r_pos in ("præp.",) and len(seg) < 4:
+            return None
+        r_lem = str(best_row.get("lemma") or seg).lower().strip()
+        r_def = _trim_component_def(str(best_row.get("definition") or ""))
+        if not r_def:
+            return None
+        return r_lem, r_pos, r_def
+
+    def resolve_right(seg: str) -> Optional[tuple[str, str, str]]:
+        rows = get_defs(seg)
+        cand_lemma = seg
+        if not rows and hasattr(db, "lookup_cor_forms_batch"):
+            forms = db.lookup_cor_forms_batch([seg]) or {}
+            matches = forms.get(seg, [])
+            for m in matches:
+                m_lem = str(m.get("lemma") or "").lower().strip()
+                if m_lem and len(m_lem) >= 3:
+                    cand_rows = get_defs(m_lem)
+                    if cand_rows:
+                        rows = cand_rows
+                        cand_lemma = m_lem
+                        break
+        if not rows:
+            return None
+        mod_seg = historical_aa_to_modern(seg).lower() if "aa" in seg else seg
+        best_row = None
+        for r in rows:
+            r_lem = str(r.get("lemma") or cand_lemma).lower().strip()
+            if r_lem in (seg, mod_seg, cand_lemma):
+                best_row = r
+                break
+        if best_row is None:
+            best_row = rows[0]
+        r_pos = normalize_pos(best_row.get("pos", ""))
+        if not r_pos.startswith(("sb", "adj", "vb")):
+            return None
+        r_lem = str(best_row.get("lemma") or cand_lemma).lower().strip()
+        r_def = _trim_component_def(str(best_row.get("definition") or ""))
+        if not r_def:
+            return None
+        return r_lem, r_pos, r_def
+
+    best_score: Optional[tuple[int, int, int]] = None
+    best_match: Optional[tuple[str, str, str, str, str, str]] = None
+
+    for i in range(3, len(w) - 2):
+        # 1. Direct split: left + right
+        splits = [(w[:i], w[i:], "")]
+        # 2. Fuge-s / fuge-e splits: left + s/e + right
+        if w[i] in ("s", "e") and (len(w) - (i + 1)) >= 3:
+            splits.append((w[:i], w[i + 1 :], w[i]))
+
+        for left_raw, right_raw, fuge in splits:
+            if len(left_raw) < 3 or len(right_raw) < 3:
+                continue
+            left_info = resolve_left(left_raw)
+            if not left_info:
+                continue
+            right_info = resolve_right(right_raw)
+            if not right_info:
+                continue
+            left_lem, _, left_def = left_info
+            right_lem, right_pos, right_def = right_info
+            score = (
+                1 if right_pos.startswith("sb") else 0,
+                min(len(left_lem), len(right_lem)),
+                len(right_lem),
+            )
+            if best_score is None or score > best_score:
+                best_score = score
+                best_match = (left_lem, fuge, right_lem, right_pos, left_def, right_def)
+
+    if not best_match:
+        return None
+
+    left_lem, fuge, right_lem, right_pos, left_def, right_def = best_match
+    headword = f"{left_lem}{fuge}{right_lem}"
+    syn_def = f"Sammensat af {left_lem} + {right_lem}: {right_def} (vedr. {left_def})."
+    infs = {headword, w, headword.capitalize()}
+    return CanonicalEntry(
+        headword=headword,
+        pos=right_pos,
+        inflections=infs,
+        summary_hook=syn_def,
+        historical_senses=[
+            SenseItem(
+                definition=syn_def,
+                label="sammensætning",
+                source_tag="Morfologi",
+            )
+        ],
+        sources_used=["COR-SEM", "Morfologi"],
+    )
+
+
 def synthesize_compound_entry(word: str, db=None) -> "Optional[CanonicalEntry]":
     """Synthesize compound entry for directional adverbs or negated u- adjectives (Phase 3).
     
@@ -727,5 +875,6 @@ def synthesize_compound_entry(word: str, db=None) -> "Optional[CanonicalEntry]":
                         sources_used=["COR-SEM"],
                     )
 
-    return None
+    # --- Rule C: General Danish Compound Splitting (left + [s|e] + right) ---
+    return _split_danish_compound(w, db)
 

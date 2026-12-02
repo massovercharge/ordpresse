@@ -17,6 +17,7 @@ import subprocess
 from typing import Dict, List, Optional, Set, Tuple
 
 # Re-export StarDictReader and stardict_sort_key for backwards compatibility
+from ordpresse.formatter import strip_inline_css_for_plain_eink
 from ordpresse.models import CanonicalEntry
 from ordpresse.orthography import (
     GENITIVE_WHITELIST,
@@ -53,6 +54,8 @@ class StarDictWriter:
         self.author = author
         self.description = description
         self.date_str = date_str or date.today().strftime("%Y.%m.%d")
+        self.last_wordcount: int = 0
+        self.last_synwordcount: int = 0
 
     def compile(
         self,
@@ -60,6 +63,7 @@ class StarDictWriter:
         output_dir: Path,
         base_filename: str = "ordpresse",
         compress_dict: bool = True,
+        plain_eink: bool = False,
     ) -> Dict[str, Path]:
         """Compile entries into .ifo, .idx, .dict (.dict.dz), and .syn files."""
         output_dir = Path(output_dir)
@@ -122,7 +126,12 @@ class StarDictWriter:
         idx_records = bytearray()
 
         for entry in sorted_entries:
-            content_bytes = entry.html_content.encode("utf-8")
+            html_out = (
+                strip_inline_css_for_plain_eink(entry.html_content)
+                if plain_eink
+                else entry.html_content
+            )
+            content_bytes = html_out.encode("utf-8")
             offset = len(dict_data)
             size = len(content_bytes)
             dict_data.extend(content_bytes)
@@ -256,6 +265,8 @@ class StarDictWriter:
         syn_path.write_bytes(syn_records)
 
         # 8. Write .ifo
+        self.last_wordcount = len(sorted_entries)
+        self.last_synwordcount = len(syn_records_list)
         ifo_path = output_dir / f"{base_filename}.ifo"
         ifo_content = (
             "StarDict's dict ifo file\n"

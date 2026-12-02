@@ -144,6 +144,7 @@ async def enforce_two_zone_boundary_and_auth(request: Request, call_next):
         )
         or path.startswith("/api/v1/koreader/articles/")
         or path.startswith("/api/v1/koreader/goodreads/")
+        or path.startswith("/api/v1/koreader/dictionary/")
         or path.startswith("/opds/download/")
         or path.startswith("/opds/articles/download/")
     )
