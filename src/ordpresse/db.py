@@ -886,11 +886,22 @@ class Database:
         cur = self.datasets_conn.cursor()
         cur.execute(
             """
-            SELECT DISTINCT cs.sense_id, cs.lemma_id, cs.lemma, cs.pos, cd.definition, cd.examples
+            SELECT cs.sense_id, cs.lemma_id, cs.lemma, cs.pos, cd.definition, cd.examples
             FROM cor_sem cs
             JOIN cor_definitions cd ON cd.sense_id = cs.sense_id
-            LEFT JOIN cor_forms cf ON cf.lemma_id = cs.lemma_id
-            WHERE cs.lemma = ? OR cf.fullform = ? OR cf.lemma = ?
+            WHERE cs.lemma = ?
+            UNION
+            SELECT cs.sense_id, cs.lemma_id, cs.lemma, cs.pos, cd.definition, cd.examples
+            FROM cor_forms cf
+            JOIN cor_sem cs ON cs.lemma_id = cf.lemma_id
+            JOIN cor_definitions cd ON cd.sense_id = cs.sense_id
+            WHERE cf.fullform = ?
+            UNION
+            SELECT cs.sense_id, cs.lemma_id, cs.lemma, cs.pos, cd.definition, cd.examples
+            FROM cor_forms cf
+            JOIN cor_sem cs ON cs.lemma_id = cf.lemma_id
+            JOIN cor_definitions cd ON cd.sense_id = cs.sense_id
+            WHERE cf.lemma = ?
             LIMIT 30
             """,
             (lemma_or_word, lemma_or_word, lemma_or_word),

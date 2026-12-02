@@ -396,3 +396,87 @@ def test_archive_build_and_koreader_wifi_dictionary_endpoints(tmp_path, client, 
     assert dl_resp.headers["content-type"] == "application/zip"
     with zipfile.ZipFile(io.BytesIO(dl_resp.content), "r") as zf:
         assert "ordpresse/ordpresse.ifo" in zf.namelist()
+
+
+def test_lookup_cor_query_plan_and_compound_splitter_performance(tmp_path):
+    db = _isolated_db(tmp_path)
+    _seed_cor_for_compounds(db)
+
+    # Seed 'stor' and 'men' so 'stormen' would falsely split if Rule C ran before COR batch lookup
+    with db.datasets_conn:
+        db.datasets_conn.executemany(
+            "INSERT OR IGNORE INTO cor_sem (sense_id, lemma_id, lemma, pos) VALUES (?, ?, ?, ?)",
+            [
+                ("COR.8", "L.8", "stor", "adj."),
+                ("COR.9", "L.9", "men", "sb.itk."),
+            ],
+        )
+        db.datasets_conn.executemany(
+            "INSERT OR IGNORE INTO cor_definitions (sense_id, definition, examples) VALUES (?, ?, ?)",
+            [
+                ("COR.8", "af betydelig størrelse eller omfang", ""),
+                ("COR.9", "skavank eller varig skade", ""),
+            ],
+        )
+
+    # 1. Verify UNION query in lookup_cor_lemma_definitions uses indexes (no table SCAN)
+    plan_rows = db.datasets_conn.execute(
+        """
+        EXPLAIN QUERY PLAN
+        SELECT cs.sense_id, cs.lemma_id, cs.lemma, cs.pos, cd.definition, cd.examples
+        FROM cor_sem cs
+        JOIN cor_definitions cd ON cd.sense_id = cs.sense_id
+        WHERE cs.lemma = ?
+        UNION
+        SELECT cs.sense_id, cs.lemma_id, cs.lemma, cs.pos, cd.definition, cd.examples
+        FROM cor_forms cf
+        JOIN cor_sem cs ON cs.lemma_id = cf.lemma_id
+        JOIN cor_definitions cd ON cd.sense_id = cs.sense_id
+        WHERE cf.fullform = ?
+        UNION
+        SELECT cs.sense_id, cs.lemma_id, cs.lemma, cs.pos, cd.definition, cd.examples
+        FROM cor_forms cf
+        JOIN cor_sem cs ON cs.lemma_id = cf.lemma_id
+        JOIN cor_definitions cd ON cd.sense_id = cs.sense_id
+        WHERE cf.lemma = ?
+        LIMIT 30
+        """,
+        ("husmand", "husmand", "husmand"),
+    ).fetchall()
+    plan_details = " | ".join(str(tuple(r)) for r in plan_rows)
+    assert "SCAN cs" not in plan_details
+    assert "SCAN cf" not in plan_details
+    assert "SCAN cd" not in plan_details
+
+    # Verify both direct lemma and inflected fullform resolve properly
+    assert any(r["lemma"] == "husmand" for r in db.lookup_cor_lemma_definitions("husmand"))
+    assert any(r["lemma"] == "storm" for r in db.lookup_cor_lemma_definitions("stormen"))
+
+    # 2. Verify in-memory lemma_index works with db=None (zero SQLite calls)
+    lemma_index = {
+        "husmand": ("husmand", "sb.fk.", "ejer eller fæster af et lille landbrug"),
+        "kone": ("kone", "sb.fk.", "gift kvinde eller ægtefælle"),
+    }
+    in_mem_entry = synthesize_compound_entry("husmandskone", db=None, lemma_index=lemma_index)
+    assert in_mem_entry is not None
+    assert in_mem_entry.headword == "husmandskone"
+    assert "husmand + kone" in in_mem_entry.summary_hook
+
+    # 3. Verify Pipeline resolves COR inflected 'stormen' via COR (not false 'stor + men' split),
+    # while still synthesizing genuine compound 'vinterstorm' after COR/ODS lookups.
+    out_dir = tmp_path / "perf_out"
+    epub_path = _make_sample_epub(tmp_path, "perf.epub", "Stormen raser mens vinterstorm hærger.")
+    res = Pipeline(db=db, output_dir=out_dir).run(
+        epub_files=[epub_path],
+        include_seeds=False,
+        full_dictionary=False,
+        allow_network=False,
+        compact_mode=True,
+    )
+    idx_bytes = res.files["idx"].read_bytes()
+    assert b"storm\x00" in idx_bytes
+    assert b"vinterstorm\x00" in idx_bytes
+    assert b"stormen\x00" not in idx_bytes
+    assert b"stormen\x00" in res.files["syn"].read_bytes()
+    assert res.coverage_report is not None
+    assert res.coverage_report["compounds_synthesized"] == 1

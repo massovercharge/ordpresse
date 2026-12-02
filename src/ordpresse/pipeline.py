@@ -26,6 +26,7 @@ from ordpresse.config import (
 from ordpresse.db import Database
 from ordpresse.epub_scanner import scan_epub_token_counts, scan_epub_tokens
 from ordpresse.orthography import (
+    _trim_component_def,
     classify_external_lookup_priority,
     generate_orthographic_synonyms,
     historical_aa_to_modern,
@@ -227,6 +228,17 @@ class Pipeline:
             except Exception as e:
                 logger.warning(f"Kunne ikke auto-importere datasæt: {e}")
 
+        # Build fast in-memory lemma index for Rule C compound decomposition
+        cor_lemma_index: dict[str, tuple[str, str, str]] = {}
+        for hw_key, can in resolved_canonical.items():
+            if not can or not can.modern_senses:
+                continue
+            raw_def = re.sub(r"^\([^)]+\)\s*", "", str(can.modern_senses[0].definition or "")).strip()
+            trimmed = _trim_component_def(raw_def)
+            if trimmed:
+                pos_clean = normalize_pos(can.pos or "")
+                cor_lemma_index[hw_key] = (hw_key, pos_clean, trimmed)
+
         # Track distinct historical headwords from 1800s core & cache
         historical_headwords: set[str] = set()
 
@@ -397,7 +409,7 @@ class Pipeline:
                     or get_molbech_1859_entry(t)
                 )
                 if not hist_match:
-                    hist_match = synthesize_compound_entry(t, db)
+                    hist_match = synthesize_compound_entry(t, db=None, allow_compound_split=False)
                     if hist_match:
                         compounds_synthesized += 1
                 if hist_match:
@@ -566,23 +578,39 @@ class Pipeline:
                             new_ods_words[cor_lem]["frequency"] += cnt
                             if is_cust:
                                 new_ods_words[cor_lem]["is_custom"] = True
-                elif t in custom_tokens_set or synthesize_compound_entry(t, db):
-                    cnt = token_counts.get(t, 1)
-                    synth = synthesize_compound_entry(t, db)
-                    pos = synth.pos if synth else ""
-                    if t not in new_ods_words:
-                        new_ods_words[t] = {
-                            "pos": pos,
-                            "inflections": {t},
-                            "frequency": cnt,
-                            "is_custom": True,
-                        }
-                    else:
-                        new_ods_words[t]["inflections"].add(t)
-                        if pos and not new_ods_words[t]["pos"]:
-                            new_ods_words[t]["pos"] = pos
                 else:
-                    non_danish_ignored += 1
+                    synth = synthesize_compound_entry(
+                        t,
+                        db,
+                        allow_compound_split=True,
+                        lemma_index=cor_lemma_index or None,
+                    )
+                    if synth:
+                        hw = synth.headword.lower()
+                        if hw in resolved_entries:
+                            resolved_entries[hw].synonyms.append(t)
+                        else:
+                            resolved_entries[hw] = StarDictEntry(
+                                headword=hw,
+                                html_content=render_canonical_html(synth),
+                                synonyms=generate_orthographic_synonyms(hw, list(set(synth.inflections) | {t})),
+                                canonical_entry=synth,
+                            )
+                        known_surface_strings.add(t)
+                        compounds_synthesized += 1
+                    elif t in custom_tokens_set:
+                        cnt = token_counts.get(t, 1)
+                        if t not in new_ods_words:
+                            new_ods_words[t] = {
+                                "pos": "",
+                                "inflections": {t},
+                                "frequency": cnt,
+                                "is_custom": True,
+                            }
+                        else:
+                            new_ods_words[t]["inflections"].add(t)
+                    else:
+                        non_danish_ignored += 1
 
             # Step 4: Create canonical historical entries for new ODS headwords
             if db:

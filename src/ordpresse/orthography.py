@@ -596,11 +596,15 @@ def _trim_component_def(text: str, max_len: int = 85) -> str:
     return cut or cleaned[:max_len].strip()
 
 
-def _split_danish_compound(word: str, db) -> "Optional[CanonicalEntry]":
+def _split_danish_compound(
+    word: str,
+    db=None,
+    lemma_index: Optional[dict[str, tuple[str, str, str]]] = None,
+) -> "Optional[CanonicalEntry]":
     """Deterministically decompose compound Danish words against COR-SEM definitions (Rule C)."""
-    if not db or not word or len(word) < 6 or not word.isalpha():
+    if (not db and not lemma_index) or not word or len(word) < 6 or not word.isalpha():
         return None
-    if not hasattr(db, "lookup_cor_lemma_definitions"):
+    if lemma_index is None and not hasattr(db, "lookup_cor_lemma_definitions"):
         return None
 
     from ordpresse.formatter import normalize_pos
@@ -621,7 +625,41 @@ def _split_danish_compound(word: str, db) -> "Optional[CanonicalEntry]":
         def_cache[t_low] = rows
         return rows
 
+    def _lookup_in_index(term: str) -> Optional[tuple[str, str, str]]:
+        assert lemma_index is not None
+        t_low = term.lower().strip()
+        hit = lemma_index.get(t_low)
+        if hit is None and "aa" in t_low:
+            mod = historical_aa_to_modern(t_low).lower()
+            if mod != t_low:
+                hit = lemma_index.get(mod)
+        return hit
+
+    def _is_valid_left(seg: str, r_pos: str, r_def: str) -> bool:
+        if not r_def:
+            return False
+        if r_pos in ("art.", "konj.", "pron.", "interj.", "infmærke.", "fork."):
+            return False
+        if r_pos in ("præp.",) and len(seg) < 4:
+            return False
+        return True
+
+    def _is_valid_right(r_pos: str, r_def: str) -> bool:
+        if not r_def:
+            return False
+        return any(p.strip().startswith(("sb", "adj", "vb")) for p in r_pos.split("/"))
+
     def resolve_left(seg: str) -> Optional[tuple[str, str, str]]:
+        if lemma_index is not None:
+            hit = _lookup_in_index(seg)
+            if not hit:
+                return None
+            r_lem, r_pos, r_def = hit
+            r_pos = normalize_pos(r_pos)
+            if not _is_valid_left(seg, r_pos, r_def):
+                return None
+            return r_lem, r_pos, r_def
+
         rows = get_defs(seg)
         if not rows:
             return None
@@ -636,17 +674,32 @@ def _split_danish_compound(word: str, db) -> "Optional[CanonicalEntry]":
         if best_row is None:
             best_row = rows[0]
         r_pos = normalize_pos(best_row.get("pos", ""))
-        if r_pos in ("art.", "konj.", "pron.", "interj.", "infmærke.", "fork."):
-            return None
-        if r_pos in ("præp.",) and len(seg) < 4:
-            return None
         r_lem = str(best_row.get("lemma") or seg).lower().strip()
         r_def = _trim_component_def(str(best_row.get("definition") or ""))
-        if not r_def:
+        if not _is_valid_left(seg, r_pos, r_def):
             return None
         return r_lem, r_pos, r_def
 
     def resolve_right(seg: str) -> Optional[tuple[str, str, str]]:
+        if lemma_index is not None:
+            hit = _lookup_in_index(seg)
+            if not hit and db is not None and hasattr(db, "lookup_cor_forms_batch"):
+                forms = db.lookup_cor_forms_batch([seg]) or {}
+                matches = forms.get(seg, [])
+                for m in matches:
+                    m_lem = str(m.get("lemma") or "").lower().strip()
+                    if m_lem and len(m_lem) >= 3:
+                        hit = _lookup_in_index(m_lem)
+                        if hit:
+                            break
+            if not hit:
+                return None
+            r_lem, r_pos, r_def = hit
+            r_pos = normalize_pos(r_pos)
+            if not _is_valid_right(r_pos, r_def):
+                return None
+            return r_lem, r_pos, r_def
+
         rows = get_defs(seg)
         cand_lemma = seg
         if not rows and hasattr(db, "lookup_cor_forms_batch"):
@@ -672,11 +725,9 @@ def _split_danish_compound(word: str, db) -> "Optional[CanonicalEntry]":
         if best_row is None:
             best_row = rows[0]
         r_pos = normalize_pos(best_row.get("pos", ""))
-        if not r_pos.startswith(("sb", "adj", "vb")):
-            return None
         r_lem = str(best_row.get("lemma") or cand_lemma).lower().strip()
         r_def = _trim_component_def(str(best_row.get("definition") or ""))
-        if not r_def:
+        if not _is_valid_right(r_pos, r_def):
             return None
         return r_lem, r_pos, r_def
 
@@ -702,7 +753,7 @@ def _split_danish_compound(word: str, db) -> "Optional[CanonicalEntry]":
             left_lem, _, left_def = left_info
             right_lem, right_pos, right_def = right_info
             score = (
-                1 if right_pos.startswith("sb") else 0,
+                1 if any(p.strip().startswith("sb") for p in right_pos.split("/")) else 0,
                 min(len(left_lem), len(right_lem)),
                 len(right_lem),
             )
@@ -733,11 +784,18 @@ def _split_danish_compound(word: str, db) -> "Optional[CanonicalEntry]":
     )
 
 
-def synthesize_compound_entry(word: str, db=None) -> "Optional[CanonicalEntry]":
+def synthesize_compound_entry(
+    word: str,
+    db=None,
+    *,
+    allow_compound_split: bool = True,
+    lemma_index: Optional[dict[str, tuple[str, str, str]]] = None,
+) -> "Optional[CanonicalEntry]":
     """Synthesize compound entry for directional adverbs or negated u- adjectives (Phase 3).
     
     Rule A: Directional/locative adverbs: ^(der|her)(nede|oppe|inde|ude|ovre|henne|hjemme|borte|omkringe?|under|over)(fra|til|hen|om)?$
     Rule B: Negated u- adjectives (e.g. uefterrettelig)
+    Rule C: Deterministic Danish compound splitting (when allow_compound_split is True)
     """
     from ordpresse.models import CanonicalEntry, SenseItem
     from ordpresse.formatter import normalize_pos
@@ -850,31 +908,38 @@ def synthesize_compound_entry(word: str, db=None) -> "Optional[CanonicalEntry]":
             sources_used=["ODS", "COR-SEM"],
         )
 
-    # General negated u- adjective fallback if root has definition in db
-    if w.startswith("u") and len(w) > 4 and db is not None:
+    # General negated u- adjective fallback if root has definition in lemma_index or db
+    if w.startswith("u") and len(w) > 4 and (lemma_index is not None or db is not None):
         root = w[1:]
-        if hasattr(db, "lookup_cor_lemma_definitions"):
+        root_pos = ""
+        root_def = ""
+        if lemma_index is not None and root in lemma_index:
+            _, root_pos_raw, root_def = lemma_index[root]
+            root_pos = normalize_pos(root_pos_raw)
+        elif db is not None and hasattr(db, "lookup_cor_lemma_definitions"):
             root_defs = db.lookup_cor_lemma_definitions(root)
             if root_defs:
                 root_pos = normalize_pos(root_defs[0].get("pos", ""))
-                if "adj" in root_pos:
-                    root_def = root_defs[0]["definition"].rstrip(".")
-                    syn_def = f"Som ikke er {root}; som mangler egenskaben: {root_def}."
-                    return CanonicalEntry(
-                        headword=w,
-                        pos="adj.",
-                        inflections={w, w.capitalize(), f"{w}e", f"{w}t"},
-                        summary_hook=syn_def,
-                        historical_senses=[
-                            SenseItem(
-                                definition=syn_def,
-                                label="adj.",
-                                source_tag="COR-SEM",
-                            )
-                        ],
-                        sources_used=["COR-SEM"],
+                root_def = root_defs[0]["definition"].rstrip(".")
+        if root_def and "adj" in root_pos:
+            syn_def = f"Som ikke er {root}; som mangler egenskaben: {root_def}."
+            return CanonicalEntry(
+                headword=w,
+                pos="adj.",
+                inflections={w, w.capitalize(), f"{w}e", f"{w}t"},
+                summary_hook=syn_def,
+                historical_senses=[
+                    SenseItem(
+                        definition=syn_def,
+                        label="adj.",
+                        source_tag="COR-SEM",
                     )
+                ],
+                sources_used=["COR-SEM"],
+            )
 
     # --- Rule C: General Danish Compound Splitting (left + [s|e] + right) ---
-    return _split_danish_compound(w, db)
+    if not allow_compound_split:
+        return None
+    return _split_danish_compound(w, db=db, lemma_index=lemma_index)
 
