@@ -1047,10 +1047,6 @@ async def _run_goodreads_shelf_match_date_read_edition_switcher_and_librarian_me
             search_called["flag"] = True
             return httpx.Response(200, text="<html></html>")
         if path.startswith("/review/list/182948353"):
-            if request.method == "POST":
-                parsed = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(request.content.decode("utf-8")).items()}
-                date_posts.append(parsed)
-                return httpx.Response(200, text="ok")
             if "shelf=currently-reading" in str(request.url) or "shelf=read" in str(request.url):
                 return httpx.Response(200, text=shelf_html)
             return httpx.Response(200, text="<html><body><table id='books'><tbody></tbody></table></body></html>")
@@ -1066,7 +1062,11 @@ async def _run_goodreads_shelf_match_date_read_edition_switcher_and_librarian_me
                 request=httpx.Request("GET", "https://www.goodreads.com/user/sign_in"),
             )
         if request.method == "POST" and path.startswith("/review/update/"):
-            return httpx.Response(404, text="Not Found")
+            parsed = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(request.content.decode("utf-8")).items()}
+            if parsed.get("_method") == "put":
+                return httpx.Response(404, text="Not Found")
+            date_posts.append({"path": path, **parsed})
+            return httpx.Response(200, json={"object": {"id": 9143105387}})
         if request.method == "POST":
             return httpx.Response(200, json={"ok": True})
         return httpx.Response(404, text="Not Found")
@@ -1077,7 +1077,7 @@ async def _run_goodreads_shelf_match_date_read_edition_switcher_and_librarian_me
         date_provider=lambda: "2026-12-02",
     )
 
-    # 2. Finishing Nybyggere matches currently-reading shelf without /search and sets date_read via /review/list/{user_id}
+    # 2. Finishing Nybyggere matches currently-reading shelf without /search and sets date_read via POST /review/update/{book_id}
     res = await svc.sync_reading_event(
         partial_md5="md5_nybyggere",
         title="Nybyggere",
@@ -1091,7 +1091,9 @@ async def _run_goodreads_shelf_match_date_read_edition_switcher_and_librarian_me
     assert res["mapping"]["goodreads_book_id"] == "91316240"
     assert res["mapping"]["match_source"] == "currently-reading_shelf"
     assert len(date_posts) == 1
-    assert date_posts[0]["book_id"] == "91316240"
+    assert date_posts[0]["path"] == "/review/update/91316240"
+    assert date_posts[0]["format"] == "json"
+    assert date_posts[0]["view"] == "table"
     assert date_posts[0]["reading_session_id"] == "amzn1.gr.reading_session.v1.test-session-123"
     assert date_posts[0]["review[read_at(1i)]"] == "2026"
     assert date_posts[0]["review[read_at(2i)]"] == "11"

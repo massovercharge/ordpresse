@@ -1622,12 +1622,13 @@ class GoodreadsSyncService:
         finished_at: str = "",
         csrf_token: str = "",
     ) -> bool:
-        """Persist started_at / finished_at on Goodreads via POST /review/list/{user_id} (Reading Challenge)."""
-        if not user_id or (not finished_at and not started_at):
+        """Persist started_at / finished_at on Goodreads via POST /review/update/{book_id} (ReviewEditor)."""
+        if not book_id or (not finished_at and not started_at):
             return False
         payload: dict[str, str] = {
             "utf8": "✓",
-            "book_id": str(book_id),
+            "format": "json",
+            "view": "table",
         }
         if reading_session_id:
             payload["reading_session_id"] = reading_session_id
@@ -1643,12 +1644,12 @@ class GoodreadsSyncService:
             payload["review[started_at(3i)]"] = start_ymd[2]
 
         try:
-            await self._gr_post(client, f"/review/list/{user_id}", payload, csrf_token=csrf_token)
+            await self._gr_post(client, f"/review/update/{book_id}", payload, csrf_token=csrf_token)
             return True
         except GoodreadsAuthError:
             raise
         except Exception as exc:
-            logger.warning(f"Goodreads /review/list/{user_id} dato-opdatering fejlede for bog {book_id}: {exc}")
+            logger.warning(f"Goodreads /review/update/{book_id} dato-opdatering fejlede: {exc}")
             return False
 
     async def _post_optional_review_update(
@@ -1666,7 +1667,7 @@ class GoodreadsSyncService:
         started_at: str = "",
         finished_at: str = "",
     ) -> bool:
-        """Post /review/update/{id}, falling back to /review/list date form & /review/rate on HTTP 404."""
+        """Post /review/update/{id}, falling back to /review/update/{book_id} date form & /review/rate on 404."""
         try:
             await self._gr_post(client, path, data, csrf_token=csrf_token)
             return True
@@ -1676,9 +1677,9 @@ class GoodreadsSyncService:
                     f"Goodreads {path} returnerede 404 (hylde er allerede opdateret via /shelf/add_to_shelf)."
                 )
                 target_bid = book_id or fallback_rate_book_id
-                if user_id and target_bid and (finished_at or started_at):
+                if target_bid and (finished_at or started_at):
                     sess_id = reading_session_id
-                    if not sess_id:
+                    if not sess_id and user_id:
                         _, sess_id = await self._lookup_review_and_session_on_shelf(
                             client,
                             user_id,
