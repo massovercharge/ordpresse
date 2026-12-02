@@ -923,6 +923,20 @@ async def _run_goodreads_review_edit_redirect_cookie_rotation_and_post_403(tmp_p
                 request=httpx.Request("GET", f"https://www.goodreads.com/user/sign_in?returnurl={path}"),
             )
 
+        if path.startswith("/review/list/424242"):
+            return httpx.Response(
+                200,
+                text="""
+                <html><body>
+                  <table id="books"><tbody>
+                    <tr id="review_998877">
+                      <td class="field title"><a href="/book/show/2165.The_Old_Man_and_the_Sea">The Old Man and the Sea</a></td>
+                    </tr>
+                  </tbody></table>
+                </body></html>
+                """,
+            )
+
         if path in ("/user/edit", "/"):
             return httpx.Response(
                 200,
@@ -935,8 +949,13 @@ async def _run_goodreads_review_edit_redirect_cookie_rotation_and_post_403(tmp_p
         if request.method == "POST":
             if post_returns_403["flag"]:
                 return httpx.Response(403, text="Forbidden")
+            if path.startswith("/review/update/"):
+                return httpx.Response(404, text="Not Found")
+            raw_body = request.content.decode("utf-8")
+            parsed = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(raw_body).items()}
             seen_posts.append({
                 "path": path,
+                "data": parsed,
                 "csrf": request.headers.get("x-csrf-token", ""),
                 "origin": request.headers.get("origin", ""),
                 "cookie": cookie_hdr,
@@ -951,11 +970,14 @@ async def _run_goodreads_review_edit_redirect_cookie_rotation_and_post_403(tmp_p
         date_provider=lambda: "2026-12-02",
     )
 
-    # 1 & 2: /review/edit redirect + no CSRF on /book/show + Set-Cookie rotation
+    # 1 & 2: /review/edit redirect + no CSRF on /book/show + Set-Cookie rotation + /review/update 404 resilience
     res = await svc.sync_reading_event(partial_md5="md5_rot", percentage=12.0)
     assert res["status"] == "synced"
     assert db.get_goodreads_config()["session_valid"] is True
-    assert len(seen_posts) >= 2
+    assert res["mapping"]["goodreads_review_id"] == "998877"
+    assert res["mapping"]["last_synced_shelf"] == "currently-reading"
+    assert res["mapping"]["last_synced_pct"] == pytest.approx(12.0)
+    assert any(p["path"] == "/user_status" and p["data"].get("user_status[percent]") == "12" for p in seen_posts)
     for post in seen_posts:
         assert post["csrf"] == "csrf_from_user_edit_88"
         assert post["origin"] == "https://www.goodreads.com"
@@ -963,9 +985,15 @@ async def _run_goodreads_review_edit_redirect_cookie_rotation_and_post_403(tmp_p
     assert "_session_id2=rotated_456" in db.get_goodreads_config()["cookie_header"]
     assert "ccsid=initial" in db.get_goodreads_config()["cookie_header"]
 
+    # Finish + rating=5 when /review/update 404s -> falls back to POST /review/rate/2165
+    res_fin = await svc.sync_reading_event(partial_md5="md5_rot", percentage=100.0, finished=True, rating=5)
+    assert res_fin["status"] == "synced"
+    assert res_fin["mapping"]["last_synced_shelf"] == "read"
+    assert any(p["path"] == "/review/rate/2165" and p["data"].get("rating") == "5" for p in seen_posts)
+
     # 3: Single POST returning 403 while /user/edit is still valid keeps session_valid=True and queues pending
     post_returns_403["flag"] = True
-    res2 = await svc.sync_reading_event(partial_md5="md5_rot", percentage=35.0, force=True)
+    res2 = await svc.sync_reading_event(partial_md5="md5_rot", percentage=35.0, rating=4, force=True)
     assert res2["status"] == "queued"
     assert db.get_goodreads_config()["session_valid"] is True
     pending = db.list_goodreads_queue(statuses=["pending"])

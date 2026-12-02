@@ -1435,13 +1435,60 @@ class GoodreadsSyncService:
             pass
 
         if not csrf:
-            for probe_path in ("/user/edit", "/"):
-                probe_resp = await self._gr_get(client, probe_path)
+            probe_paths = ["/user/edit"]
+            if user_id:
+                probe_paths.append(f"/review/list/{user_id}?shelf=to-read&per_page=1")
+            probe_paths.append("/")
+            for probe_path in probe_paths:
+                try:
+                    probe_resp = await self._gr_get(client, probe_path)
+                except GoodreadsAuthError:
+                    raise
+                except Exception:
+                    continue
+                if probe_resp.status_code != 200:
+                    continue
                 csrf = extract_csrf_token(probe_resp.text)
                 if csrf:
                     break
 
         return csrf, review_state
+
+    async def _post_optional_review_update(
+        self,
+        client: httpx.AsyncClient,
+        path: str,
+        data: dict[str, Any],
+        csrf_token: str,
+        *,
+        fallback_rate_book_id: str = "",
+        fallback_rating: int = 0,
+    ) -> bool:
+        """Post /review/update/{id}, tolerating Goodreads HTTP 404 when shelf state already succeeded."""
+        try:
+            await self._gr_post(client, path, data, csrf_token=csrf_token)
+            return True
+        except GoodreadsSyncError as exc:
+            if "HTTP 404" in str(exc) and path.startswith("/review/update/"):
+                logger.info(
+                    f"Goodreads {path} returnerede 404 (hylde er allerede opdateret via /shelf/add_to_shelf)."
+                )
+                if fallback_rate_book_id and fallback_rating in (1, 2, 3, 4, 5):
+                    try:
+                        await self._gr_post(
+                            client,
+                            f"/review/rate/{fallback_rate_book_id}",
+                            {"rating": str(fallback_rating)},
+                            csrf_token=csrf_token,
+                        )
+                    except GoodreadsAuthError:
+                        raise
+                    except Exception as rate_exc:
+                        logger.warning(
+                            f"Goodreads fallback /review/rate/{fallback_rate_book_id} fejlede: {rate_exc}"
+                        )
+                return False
+            raise
 
     async def _lookup_review_id_on_shelf(
         self,
@@ -1586,7 +1633,7 @@ class GoodreadsSyncService:
                     )
                     actions_taken.append("reread_started")
                 elif review_id:
-                    await self._gr_post(
+                    await self._post_optional_review_update(
                         client,
                         f"/review/update/{review_id}",
                         {
@@ -1595,7 +1642,7 @@ class GoodreadsSyncService:
                             "read_status[status]": "currently-reading",
                             "read_status[started_at]": started_at,
                         },
-                        csrf_token=csrf,
+                        csrf,
                     )
                     actions_taken.append("started")
                 else:
@@ -1656,19 +1703,23 @@ class GoodreadsSyncService:
                     finish_payload["reread"] = "true"
                     await self._gr_post(client, "/read_statuses", finish_payload, csrf_token=csrf)
                     if saved_rating in (1, 2, 3, 4, 5) and review_id:
-                        await self._gr_post(
+                        await self._post_optional_review_update(
                             client,
                             f"/review/update/{review_id}",
                             {"_method": "put", "book_id": book_id, "review[rating]": str(saved_rating)},
-                            csrf_token=csrf,
+                            csrf,
+                            fallback_rate_book_id=book_id,
+                            fallback_rating=saved_rating,
                         )
                     actions_taken.append("reread_finished")
                 elif review_id:
-                    await self._gr_post(
+                    await self._post_optional_review_update(
                         client,
                         f"/review/update/{review_id}",
                         {"_method": "put", **finish_payload},
-                        csrf_token=csrf,
+                        csrf,
+                        fallback_rate_book_id=book_id,
+                        fallback_rating=saved_rating,
                     )
                     actions_taken.append("finished")
                 else:
