@@ -552,10 +552,12 @@ def parse_book_page_html(html: str, fallback_book_id: str = "") -> dict:
         if m_w:
             info["work_id"] = m_w.group(1) or m_w.group(2)
 
-    # 3. Extract existing user review / shelf state if present (avoid public community /review/show/ links)
-    m_rev = re.search(r'/review/edit/(\d+)|"userReviewId"\s*:\s*"?(\d+)"?|id=["\']review_(\d+)["\']', html)
+    # 3. Extract existing user review / shelf state if present (never treat /review/edit/<book_id> as review_id)
+    m_rev = re.search(r'/review/update/(\d+)|"userReviewId"\s*:\s*"?(\d+)"?|id=["\']review_(\d+)["\']', html)
     if m_rev:
-        info["review_id"] = m_rev.group(1) or m_rev.group(2) or m_rev.group(3)
+        cand_rid = m_rev.group(1) or m_rev.group(2) or m_rev.group(3)
+        if cand_rid and cand_rid != info["goodreads_book_id"]:
+            info["review_id"] = cand_rid
 
     shelf_btn = soup.select_one("[data-testid='shelfStatus'], .wtrStatusToRead, .wtrExclusiveShelfName")
     if shelf_btn:
@@ -577,6 +579,22 @@ def parse_book_page_html(html: str, fallback_book_id: str = "") -> dict:
         info["finished_at"] = m_fin.group(1)
 
     return info
+
+
+def extract_review_id_for_book_from_shelf_html(html: str, book_id: str) -> str:
+    """Extract the user's real Goodreads review_id for a given book_id from a /review/list HTML table."""
+    if not html or not book_id:
+        return ""
+    soup = BeautifulSoup(html, "html.parser")
+    pat = re.compile(rf"/book/show/{re.escape(str(book_id))}(?:\D|$)")
+    for tr in soup.select("table#books tbody tr"):
+        tr_id = str(tr.get("id") or "").strip()
+        m_rid = re.match(r"^review_(\d+)$", tr_id)
+        if not m_rid:
+            continue
+        if any(pat.search(str(a.get("href") or "")) for a in tr.select("a[href]")):
+            return m_rid.group(1)
+    return ""
 
 
 def parse_search_results_html(html: str) -> list[dict]:
@@ -1425,6 +1443,54 @@ class GoodreadsSyncService:
 
         return csrf, review_state
 
+    async def _lookup_review_id_on_shelf(
+        self,
+        client: httpx.AsyncClient,
+        user_id: str,
+        book_id: str,
+        shelf: str,
+    ) -> str:
+        """Look up the user's real review_id for book_id from their Goodreads shelf page."""
+        if not user_id or not book_id:
+            return ""
+        try:
+            resp = await client.get(
+                f"/review/list/{user_id}?shelf={shelf}&per_page=20&sort=date_updated&order=d"
+            )
+            if resp.status_code == 200 and not is_login_response(resp.text, str(resp.url)):
+                return extract_review_id_for_book_from_shelf_html(resp.text, book_id)
+        except Exception:
+            pass
+        return ""
+
+    async def _resolve_review_id_after_shelf_post(
+        self,
+        client: httpx.AsyncClient,
+        book_id: str,
+        user_id: str,
+        target_shelf: str,
+        shelf_resp_text: str,
+        current_review_id: str,
+    ) -> str:
+        """Resolve real review_id after /shelf/add_to_shelf (never accepting book_id as review_id)."""
+        if current_review_id and current_review_id != book_id:
+            return current_review_id
+        m = re.search(
+            r'"review_id"\s*:\s*"?(\d+)"?|id=["\']review_(\d+)["\']|/review/update/(\d+)',
+            shelf_resp_text or "",
+        )
+        if m:
+            cand = m.group(1) or m.group(2) or m.group(3)
+            if cand and cand != book_id:
+                return cand
+        if user_id:
+            shelf_rid = await self._lookup_review_id_on_shelf(client, user_id, book_id, target_shelf)
+            if shelf_rid and shelf_rid != book_id:
+                return shelf_rid
+        _, remote2 = await self._fetch_remote_review_context(client, book_id, user_id)
+        cand2 = str(remote2.get("review_id") or "")
+        return cand2 if cand2 and cand2 != book_id else ""
+
     async def _push_to_goodreads(
         self,
         mapping: dict,
@@ -1475,7 +1541,9 @@ class GoodreadsSyncService:
         async with self._build_client(cookie) as client:
             user_id = cfg.get("user_id", "").strip()
             csrf, remote = await self._fetch_remote_review_context(client, book_id, user_id)
-            review_id = mapping.get("goodreads_review_id") or remote.get("review_id") or ""
+            review_id = str(mapping.get("goodreads_review_id") or remote.get("review_id") or "")
+            if review_id == book_id:
+                review_id = ""
             is_reread = bool(mapping.get("is_reread"))
 
             # Detect reread if book is already marked 'read' on Goodreads with an existing finished_at
@@ -1494,15 +1562,15 @@ class GoodreadsSyncService:
             if should_start:
                 started_at = started_at or today
                 if not is_reread:
-                    await self._gr_post(
+                    shelf_resp = await self._gr_post(
                         client,
                         "/shelf/add_to_shelf",
                         {"book_id": book_id, "name": "currently-reading"},
                         csrf_token=csrf,
                     )
-                    if not review_id:
-                        _, remote2 = await self._fetch_remote_review_context(client, book_id, user_id)
-                        review_id = remote2.get("review_id") or review_id
+                    review_id = await self._resolve_review_id_after_shelf_post(
+                        client, book_id, user_id, "currently-reading", shelf_resp.text, review_id
+                    )
 
                 if is_reread:
                     await self._gr_post(
@@ -1565,15 +1633,15 @@ class GoodreadsSyncService:
                 started_at = started_at or remote.get("started_at") or today
 
                 if not is_reread:
-                    await self._gr_post(
+                    shelf_resp = await self._gr_post(
                         client,
                         "/shelf/add_to_shelf",
                         {"book_id": book_id, "name": "read"},
                         csrf_token=csrf,
                     )
-                    if not review_id:
-                        _, remote2 = await self._fetch_remote_review_context(client, book_id, user_id)
-                        review_id = remote2.get("review_id") or review_id
+                    review_id = await self._resolve_review_id_after_shelf_post(
+                        client, book_id, user_id, "read", shelf_resp.text, review_id
+                    )
 
                 finish_payload: dict[str, str] = {
                     "book_id": book_id,

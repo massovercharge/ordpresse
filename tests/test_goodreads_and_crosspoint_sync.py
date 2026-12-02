@@ -25,6 +25,7 @@ from ordpresse.services.crosspoint_sync import (
 from ordpresse.services.goodreads_sync import (
     GoodreadsSyncService,
     extract_isbn_from_epub,
+    extract_review_id_for_book_from_shelf_html,
     normalize_isbn,
     parse_book_page_html,
     parse_search_results_html,
@@ -680,16 +681,42 @@ async def _run_modern_goodreads_react_search_and_crosspoint_catchup(tmp_path):
     assert parsed_pub["review_id"] == ""
     assert parsed_pub["cover_url"] == "https://images-na.ssl-images-amazon.com/books/2165.jpg"
 
-    own_review_html = """
+    edit_link_only_html = """
     <html><body>
       <img class="ResponsiveImage" src="https://images-na.ssl-images-amazon.com/books/own.jpg" />
       <a href="/review/show/42248298">Stranger review</a>
-      <a href="/review/edit/987654321">Edit my review</a>
+      <a href="/review/edit/2165">Review book link (takes book_id, not review_id)</a>
     </body></html>
     """
-    parsed_own = parse_book_page_html(own_review_html)
+    parsed_edit_only = parse_book_page_html(edit_link_only_html, fallback_book_id="2165")
+    assert parsed_edit_only["review_id"] == ""
+    assert parsed_edit_only["cover_url"] == "https://images-na.ssl-images-amazon.com/books/own.jpg"
+
+    own_review_html = """
+    <html><body>
+      <img class="ResponsiveImage" src="https://images-na.ssl-images-amazon.com/books/own.jpg" />
+      <a href="/review/edit/2165">Edit my review</a>
+      <form action="/review/update/987654321"></form>
+    </body></html>
+    """
+    parsed_own = parse_book_page_html(own_review_html, fallback_book_id="2165")
     assert parsed_own["review_id"] == "987654321"
     assert parsed_own["cover_url"] == "https://images-na.ssl-images-amazon.com/books/own.jpg"
+
+    shelf_table_html = """
+    <html><body>
+      <table id="books"><tbody>
+        <tr id="review_9148671716">
+          <td class="field title"><a href="/book/show/26040187-nybyggere">Nybyggere</a></td>
+        </tr>
+        <tr id="review_9148671865">
+          <td class="field title"><a href="/book/show/2165.The_Old_Man_and_the_Sea">The Old Man and the Sea</a></td>
+        </tr>
+      </tbody></table>
+    </body></html>
+    """
+    assert extract_review_id_for_book_from_shelf_html(shelf_table_html, "2165") == "9148671865"
+    assert extract_review_id_for_book_from_shelf_html(shelf_table_html, "999999") == ""
 
     # 3. CrossPoint catchup: snapshot recorded BEFORE Goodreads was enabled (synced_to_goodreads=0)
     # must sync on the next poll once Goodreads is enabled even when remote_timestamp is unchanged.
