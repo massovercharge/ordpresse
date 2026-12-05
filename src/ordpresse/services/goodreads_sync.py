@@ -1529,7 +1529,8 @@ class GoodreadsSyncService:
             except Exception:
                 pass
 
-        mapping = self.db.upsert_goodreads_mapping({
+        edition_changed = bool(existing and str(existing.get("goodreads_book_id") or "").strip() != bid)
+        upsert_payload: dict[str, Any] = {
             "book_key": (existing or {}).get("book_key") or book_key,
             "partial_md5": partial_md5 or (existing or {}).get("partial_md5", ""),
             "title": title or (existing or {}).get("title", "") or chosen.get("title", ""),
@@ -1546,10 +1547,39 @@ class GoodreadsSyncService:
             "match_source": "manual",
             "confidence": 1.0,
             "status": "matched",
-        })
+        }
+        if edition_changed:
+            upsert_payload.update({
+                "goodreads_review_id": "",
+                "last_synced_shelf": "",
+                "last_synced_pct": 0.0,
+                "finished_at": "",
+                "is_reread": 0,
+            })
+
+        mapping = self.db.upsert_goodreads_mapping(upsert_payload)
 
         # Replay any queued 'needs_match' items for this book_key
         flushed = await self.flush_queue(book_key=mapping["book_key"])
+        if edition_changed and flushed.get("sent", 0) == 0 and cfg.get("enabled") and cookie:
+            prog = self.db.find_reading_progress(
+                partial_md5=mapping.get("partial_md5", ""),
+                title=mapping.get("title", ""),
+                author=mapping.get("author", ""),
+            )
+            if prog and float(prog.get("percentage") or 0.0) > float(cfg.get("start_threshold_pct", 2.0)):
+                try:
+                    await self.sync_reading_event(
+                        partial_md5=mapping.get("partial_md5", ""),
+                        title=mapping.get("title", ""),
+                        author=mapping.get("author", ""),
+                        percentage=float(prog["percentage"]),
+                        force=True,
+                    )
+                    mapping = self.db.get_goodreads_mapping(book_key=mapping["book_key"]) or mapping
+                except Exception as exc:
+                    logger.warning(f"Goodreads gensync efter udgaveskift fejlede for {bid}: {exc}")
+
         return {"status": "matched", "mapping": mapping, "flushed": flushed}
 
     async def _fetch_remote_review_context(
@@ -1712,6 +1742,31 @@ class GoodreadsSyncService:
                 return False
             raise
 
+    async def _is_book_missing_from_shelf(
+        self,
+        client: httpx.AsyncClient,
+        user_id: str,
+        book_id: str,
+        shelf: str,
+    ) -> Optional[bool]:
+        """Return True if shelf HTML loaded cleanly and book_id is absent, False if present, None if unknown."""
+        if not user_id or not book_id or not shelf:
+            return None
+        try:
+            resp = await client.get(
+                f"/review/list/{user_id}?shelf={shelf}&per_page=100&sort=date_updated&order=d"
+            )
+            if resp.status_code != 200 or is_login_response(resp.text, str(resp.url)):
+                return None
+            if 'id="books"' not in resp.text and 'id="booksBody"' not in resp.text:
+                return None
+            rid, _ = extract_review_and_session_from_shelf_html(resp.text, book_id)
+            if rid or f"/book/show/{book_id}" in resp.text:
+                return False
+            return True
+        except Exception:
+            return None
+
     async def _lookup_review_and_session_on_shelf(
         self,
         client: httpx.AsyncClient,
@@ -1837,6 +1892,17 @@ class GoodreadsSyncService:
             finished_at = mapping.get("finished_at") or ""
             current_shelf = mapping.get("last_synced_shelf") or ""
             saved_rating = int(rating if rating is not None else (mapping.get("rating") or 0))
+
+            # Self-heal if local DB thinks the book is already on currently-reading,
+            # but Goodreads actually still has it on to-read or missing from currently-reading.
+            if should_send_progress and not should_start and not should_finish and not is_reread:
+                if remote.get("shelf") == "to-read":
+                    should_start = True
+                elif user_id:
+                    missing = await self._is_book_missing_from_shelf(client, user_id, book_id, "currently-reading")
+                    if missing is True:
+                        should_start = True
+                        review_id = ""
 
             # 1. Start reading (> 2%)
             if should_start:

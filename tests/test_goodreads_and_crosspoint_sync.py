@@ -1181,3 +1181,130 @@ async def _run_goodreads_shelf_match_date_read_edition_switcher_and_librarian_me
     finally:
         app_db.delete_downloaded_book(test_md5)
         (books_dir / test_fn).unlink(missing_ok=True)
+
+
+def test_goodreads_edition_rebind_and_missing_shelf_self_healing(tmp_path):
+    asyncio.run(_run_goodreads_edition_rebind_and_missing_shelf_self_healing(tmp_path))
+
+
+async def _run_goodreads_edition_rebind_and_missing_shelf_self_healing(tmp_path):
+    db = _isolated_db(tmp_path)
+    db.save_goodreads_config(
+        enabled=True,
+        cookie_header="session-id=ok",
+        user_id="182948353",
+        user_name="Daniel W",
+        session_valid=True,
+    )
+    db.upsert_reading_progress(
+        partial_md5="cc79b7e171529ef021dce543cb014dde",
+        title="Nybyggere",
+        author="Vilhelm Moberg",
+        percentage=43.13,
+        device_name="KindlePaperWhite5",
+    )
+    db.upsert_goodreads_mapping({
+        "partial_md5": "cc79b7e171529ef021dce543cb014dde",
+        "title": "Nybyggere",
+        "author": "Vilhelm Moberg",
+        "goodreads_book_id": "26040187",
+        "goodreads_review_id": "9148671716",
+        "matched_title": "Nybyggere (Utvandrerne #2, part 2 of 2)",
+        "last_synced_shelf": "currently-reading",
+        "last_synced_pct": 30.0,
+        "status": "matched",
+    })
+
+    shelf_books_in_cr = {"26040187"}
+    posts: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/book/show/91316240"):
+            return httpx.Response(
+                200,
+                text=(
+                    '<html><head><meta name="csrf-token" content="csrf_rebind"></head>'
+                    '<body><script type="application/ld+json">{"@type":"Book","name":"Nybyggere (Danish Edition)"}</script></body></html>'
+                ),
+            )
+        if path.startswith("/review/list/182948353"):
+            rows_html = ""
+            if "91316240" in shelf_books_in_cr:
+                rows_html = (
+                    '<tr id="review_999111" class="bookalike">'
+                    '<td class="field title"><a href="/book/show/91316240">Nybyggere (Danish Edition)</a></td>'
+                    "</tr>"
+                )
+            elif "26040187" in shelf_books_in_cr:
+                rows_html = (
+                    '<tr id="review_9148671716" class="bookalike">'
+                    '<td class="field title"><a href="/book/show/26040187">Nybyggere</a></td>'
+                    "</tr>"
+                )
+            return httpx.Response(200, text=f'<html><body><table id="books"><tbody id="booksBody">{rows_html}</tbody></table></body></html>')
+        if request.method == "POST":
+            parsed = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(request.content.decode("utf-8")).items()}
+            posts.append({"path": path, "data": parsed})
+            if path == "/shelf/add_to_shelf" and parsed.get("name") == "currently-reading":
+                shelf_books_in_cr.add(parsed.get("book_id", ""))
+                return httpx.Response(200, json={"review_id": "999111"})
+            if path.startswith("/review/update/"):
+                return httpx.Response(200, json={"ok": True})
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404, text="Not Found")
+
+    svc = GoodreadsSyncService(
+        db=db,
+        transport=httpx.MockTransport(handler),
+        date_provider=lambda: "2026-12-05",
+    )
+
+    # 1. Rebinding from 26040187 -> 91316240 clears stale sync state and syncs 43.13% onto currently-reading
+    res1 = await svc.bind_manual_edition(
+        book_key="cc79b7e171529ef021dce543cb014dde",
+        goodreads_book_id="91316240",
+    )
+    assert res1["status"] == "matched"
+    m1 = res1["mapping"]
+    assert m1["goodreads_book_id"] == "91316240"
+    assert m1["last_synced_shelf"] == "currently-reading"
+    assert m1["last_synced_pct"] == pytest.approx(43.13)
+    assert m1["goodreads_review_id"] == "999111"
+    assert any(
+        p["path"] == "/shelf/add_to_shelf"
+        and p["data"].get("book_id") == "91316240"
+        and p["data"].get("name") == "currently-reading"
+        for p in posts
+    )
+    assert any(
+        p["path"] == "/user_status"
+        and p["data"].get("user_status[book_id]") == "91316240"
+        and p["data"].get("user_status[percent]") == "43"
+        for p in posts
+    )
+
+    # 2. Self-healing when local mapping thinks 91316240 is on currently-reading, but Goodreads shelf lacks it
+    posts.clear()
+    shelf_books_in_cr.discard("91316240")
+    res2 = await svc.sync_reading_event(
+        partial_md5="cc79b7e171529ef021dce543cb014dde",
+        title="Nybyggere",
+        author="Vilhelm Moberg",
+        percentage=45.0,
+        force=True,
+    )
+    assert res2["status"] == "synced"
+    assert "91316240" in shelf_books_in_cr
+    assert any(
+        p["path"] == "/shelf/add_to_shelf"
+        and p["data"].get("book_id") == "91316240"
+        and p["data"].get("name") == "currently-reading"
+        for p in posts
+    )
+    assert any(
+        p["path"] == "/user_status"
+        and p["data"].get("user_status[book_id]") == "91316240"
+        and p["data"].get("user_status[percent]") == "45"
+        for p in posts
+    )
