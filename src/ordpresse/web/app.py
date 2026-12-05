@@ -2,8 +2,10 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+import hmac
 import logging
 from pathlib import Path
+import re
 import time
 
 from fastapi import FastAPI, Request
@@ -45,6 +47,22 @@ from ordpresse.web.state import (
 )
 
 logger = logging.getLogger(__name__)
+
+_BOOKMARKLET_PATH_RE = re.compile(r"^/api/(?:build|jobs)/([^/]+)/(?:missing-words|skip-queue)$")
+
+
+def _has_valid_worker_token(request: Request, path: str) -> bool:
+    """Lyn-Henter (bookmarklet on ordnet.dk) has no session cookie; accept a per-build token instead."""
+    token = request.headers.get("x-ordpresse-token", "")
+    if not token:
+        return False
+    m = _BOOKMARKLET_PATH_RE.match(path)
+    if m:
+        job = ACTIVE_BUILDS.get(m.group(1))
+        return bool(job and hmac.compare_digest(token, job.worker_token))
+    if path.rstrip("/") == "/api/cache/submit":
+        return any(hmac.compare_digest(token, j.worker_token) for j in list(ACTIVE_BUILDS.values()))
+    return False
 
 
 async def _crosspoint_poll_loop():
@@ -156,6 +174,8 @@ async def enforce_two_zone_boundary_and_auth(request: Request, call_next):
         else:
             resp = await call_next(request)
     elif is_lan_auth_bypassed(request) or request.method == "OPTIONS":
+        resp = await call_next(request)
+    elif _has_valid_worker_token(request, path):
         resp = await call_next(request)
     elif path.startswith("/static/"):
         resp = await call_next(request)

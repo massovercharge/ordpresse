@@ -3,12 +3,15 @@
   const m = location.hash.match(/ordpresse_id=([^&]+)/);
   const o = location.hash.match(/ordpresse_origin=([^&]+)/);
   const l = location.hash.match(/limit=(\d+)/);
+  const tk = location.hash.match(/ordpresse_token=([^&]+)/);
+  const tok = tk ? decodeURIComponent(tk[1]) : "";
+  const authH = tok ? {"X-Ordpresse-Token": tok} : {};
   const bid = m ? m[1] : prompt("Indtast Ordpresse Build-ID:");
   const host = o ? decodeURIComponent(o[1]) : window.location.origin;
   if (!bid) return;
   if (!/^https?:\/\/[^/\s]+/i.test(host)) return;
   if (!location.hostname.includes("ordnet.dk")) {
-    location.href = "https://ordnet.dk/ods/ordbog?query=ordbog#ordpresse_id=" + bid + "&ordpresse_origin=" + encodeURIComponent(location.origin) + (l ? "&limit=" + l[1] : "");
+    location.href = "https://ordnet.dk/ods/ordbog?query=ordbog#ordpresse_id=" + bid + "&ordpresse_origin=" + encodeURIComponent(location.origin) + (tok ? "&ordpresse_token=" + encodeURIComponent(tok) : "") + (l ? "&limit=" + l[1] : "");
     return;
   }
   const box = document.createElement("div");
@@ -23,13 +26,13 @@
     stopped = true;
     box.innerHTML = "<b>⏹ Stopper...</b> Sender afslutning til serveren...";
     try {
-      await fetch(host + "/api/build/" + bid + "/skip-queue", { method: "POST" });
+      await fetch(host + "/api/build/" + bid + "/skip-queue", { method: "POST", headers: authH });
     } catch(e) {}
     box.innerHTML = "<b>✅ Stoppet!</b> Ordbogen færdiggøres nu med de hentede ord.<br>Du kan lukke denne fane.";
   };
 
   const url = host + "/api/build/" + bid + "/missing-words" + (l ? "?limit=" + l[1] : "");
-  const res = await fetch(url);
+  const res = await fetch(url, { headers: authH });
   const data = await res.json();
   const items = data.items || (data.words || []).map(w => ({word: w, target: "ods", priority: 1}));
 
@@ -56,12 +59,29 @@
     jitterRange = 250;
   }
 
+  async function fetchOrdnetRetry(fetchUrl) {
+    while (!stopped) {
+      const res = await fetch(fetchUrl);
+      if (res.status === 429) {
+        contentDiv.innerHTML = "<b>⚠️ ordnet.dk bad om en pause (HTTP 429).</b><br>Venter 20 sekunder før automatisk genoptagelse...";
+        baseDelay += 400;
+        jitterRange += 300;
+        await new Promise(r => setTimeout(r, 20000));
+        continue;
+      }
+      return res;
+    }
+    return null;
+  }
+
   for (let i = 0; i < items.length; i++) {
     if (stopped) break;
     const it = items[i];
     const w = typeof it === "string" ? it : it.word;
     const target = (it && it.target === "ddo") ? "ddo" : "ods";
-    const prioLabel = (it && it.priority === 2) ? " [Prio 2: DDO]" : " [Prio 1: ODS]";
+    const prio = (it && it.priority) ? it.priority : 1;
+    const fallbackWord = (it && it.fallback_word) ? it.fallback_word : w;
+    const prioLabel = prio === 2 ? " [Prio 2: DDO]" : (target === "ddo" ? " [Prio 1: DDO]" : " [Prio 1: ODS]");
     contentDiv.replaceChildren();
     const titleB = document.createElement("b");
     titleB.textContent = "⚡ Ordpresse Lyn-Henter";
@@ -79,8 +99,8 @@
     contentDiv.appendChild(codeEl);
 
     try {
-      const endpoint = target === "ddo" ? "https://ordnet.dk/ddo/ordbog?query=" : "https://ordnet.dk/ods/ordbog?query=";
-      const r = await fetch(endpoint + encodeURIComponent(w));
+      const primaryEndpoint = target === "ddo" ? "https://ordnet.dk/ddo/ordbog?query=" : "https://ordnet.dk/ods/ordbog?query=";
+      const r = await fetch(primaryEndpoint + encodeURIComponent(w));
 
       if (r.status === 429) {
         contentDiv.innerHTML = "<b>⚠️ ordnet.dk bad om en pause (HTTP 429).</b><br>Venter 20 sekunder før automatisk genoptagelse...";
@@ -93,11 +113,34 @@
 
       if (r.ok) {
         const html = await r.text();
-        await fetch(host + "/api/cache/submit", {
+        const isPrio1 = prio === 1;
+        const subRes = await fetch(host + "/api/cache/submit", {
           method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({word: w, html: html, build_id: bid})
+          headers: Object.assign({"Content-Type": "application/json"}, authH),
+          body: JSON.stringify({word: w, html: html, build_id: bid, final: !isPrio1})
         });
+        let subData = {};
+        try { subData = await subRes.json(); } catch(e) {}
+
+        if (isPrio1 && !subData.found && !stopped) {
+          await new Promise(res => setTimeout(res, 250));
+          const secondaryEndpoint = target === "ddo" ? "https://ordnet.dk/ods/ordbog?query=" : "https://ordnet.dk/ddo/ordbog?query=";
+          const r2 = await fetchOrdnetRetry(secondaryEndpoint + encodeURIComponent(fallbackWord));
+          if (r2 && r2.ok && !stopped) {
+            const html2 = await r2.text();
+            await fetch(host + "/api/cache/submit", {
+              method: "POST",
+              headers: Object.assign({"Content-Type": "application/json"}, authH),
+              body: JSON.stringify({word: w, html: html2, build_id: bid, fallback_word: fallbackWord, final: true})
+            });
+          } else if (!stopped) {
+            await fetch(host + "/api/cache/submit", {
+              method: "POST",
+              headers: Object.assign({"Content-Type": "application/json"}, authH),
+              body: JSON.stringify({word: w, html: html, build_id: bid, final: true})
+            });
+          }
+        }
       } else {
         console.warn("Uventet HTTP status for " + w + ": " + r.status);
       }
@@ -112,7 +155,7 @@
 
   if (!stopped) {
     try {
-      await fetch(host + "/api/build/" + bid + "/skip-queue", { method: "POST" });
+      await fetch(host + "/api/build/" + bid + "/skip-queue", { method: "POST", headers: authH });
     } catch(e) {}
     box.innerHTML = "<b>✅ Færdig!</b> Alle " + items.length + " ord er sendt til Ordpresse.<br>Serveren kompilerer nu din ordbog færdig.";
   }

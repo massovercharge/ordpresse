@@ -207,7 +207,7 @@ async def start_build(
         is_plain_eink,
     )
 
-    return {"build_id": build_id, "status": "started"}
+    return {"build_id": build_id, "status": "started", "worker_token": job.worker_token}
 
 
 @router.get("/api/build/events/{build_id}")
@@ -378,20 +378,39 @@ async def submit_cache(payload: CacheSubmitPayload):
         raise HTTPException(status_code=400, detail="Ugyldigt 'html'")
 
     db = _get_database()
-    is_ods = "ods/ordbog" in html or "Ordbog over det danske Sprog" in html
-    is_ddo = ("ddo/ordbog" in html or "modern-definition" in html or "class=\"definitionBox\"" in html) and not is_ods
+    fb_word = payload.fallback_word.strip().lower() if payload.fallback_word else None
+    is_ddo_meta = (
+        'content="ddo"' in html
+        or "ordnet.dk/ddo/ordbog" in html
+        or "/css/ddo_scheme" in html
+    )
+    is_ods_meta = (
+        'content="ods"' in html
+        or "ordnet.dk/ods/ordbog" in html
+        or "/css/ods_scheme" in html
+    )
+    is_ods = is_ods_meta or ("ods/ordbog" in html and not is_ddo_meta)
+    is_ddo = (
+        is_ddo_meta
+        or "ddo/ordbog" in html
+        or "modern-definition" in html
+        or "class=\"definitionBox\"" in html
+    ) and not is_ods
     parsed = None
     if is_ddo:
         try:
             from ordpresse.sources.ddo_scraper import parse_ddo_html
             parsed = parse_ddo_html(word, html)
             if parsed:
+                syns = list(parsed.get("synonyms", []))
+                if fb_word and fb_word not in syns:
+                    syns.append(fb_word)
                 db.set_cached(
                     word=word.lower(),
                     source="ddo",
                     headword=parsed["headword"],
                     html_content=parsed["html_content"],
-                    synonyms=parsed.get("synonyms", []),
+                    synonyms=syns,
                 )
                 if parsed.get("definitions"):
                     db.update_cor_definition(word, parsed["definitions"][0])
@@ -401,44 +420,53 @@ async def submit_cache(payload: CacheSubmitPayload):
     if not parsed:
         parsed = parse_ods_html(word, html)
         if parsed:
+            syns = list(parsed.get("synonyms", []))
+            if fb_word and fb_word not in syns:
+                syns.append(fb_word)
             db.set_cached(
                 word=word.lower(),
                 source="ods",
                 headword=parsed["headword"],
                 html_content=parsed["html_content"],
-                synonyms=parsed.get("synonyms", []),
+                synonyms=syns,
             )
         elif not is_ddo:
             try:
                 from ordpresse.sources.ddo_scraper import parse_ddo_html
                 parsed = parse_ddo_html(word, html)
                 if parsed:
+                    syns = list(parsed.get("synonyms", []))
+                    if fb_word and fb_word not in syns:
+                        syns.append(fb_word)
                     db.set_cached(
                         word=word.lower(),
                         source="ddo",
                         headword=parsed["headword"],
                         html_content=parsed["html_content"],
-                        synonyms=parsed.get("synonyms", []),
+                        synonyms=syns,
                     )
                     if parsed.get("definitions"):
                         db.update_cor_definition(word, parsed["definitions"][0])
             except Exception as e:
                 logger.debug(f"parse_ddo_html fallback failed: {e}")
 
-    if not parsed:
-        # Negative cache: word was looked up on ordnet.dk and has no article
+    if parsed:
+        coordinator.mark_word_resolved(word, build_id)
+    elif payload.final:
+        # Negative cache: word was checked across primary/fallback and has no article
         w_low = word.lower().strip()
         db.set_not_found(word=w_low)
         if "aa" in w_low:
             db.set_not_found(word=w_low.replace("aa", "å"))
         elif "å" in w_low:
             db.set_not_found(word=w_low.replace("å", "aa"))
+        coordinator.mark_word_resolved(word, build_id)
 
-    coordinator.mark_word_resolved(word, build_id)
     remaining = len(coordinator.get_pending_words(build_id)) if build_id else 0
     return {
         "status": "ok",
         "word": word,
+        "found": bool(parsed),
         "remaining": remaining,
     }
 

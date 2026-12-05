@@ -302,11 +302,6 @@ class DDOScraper:
         }
 
     def _parse_soup_into_entry(self, w_clean: str, soup: BeautifulSoup, max_senses: int = 8) -> Optional[dict]:
-        # Reject unfinished DDO placeholder pages
-        page_text = soup.get_text(" ", strip=True)
-        if any(bad in page_text for bad in FORBIDDEN_DDO_SUBSTRINGS):
-            return None
-
         articles = soup.find_all("div", class_="artikel")
         if not articles:
             articles = soup.find_all("article")
@@ -316,6 +311,14 @@ class DDOScraper:
                 articles = [main_el]
             else:
                 articles = [soup]
+
+        # Reject only individual stub/placeholder articles, not valid sibling articles on the same page
+        articles = [
+            art for art in articles
+            if not any(bad in art.get_text(" ", strip=True) for bad in FORBIDDEN_DDO_SUBSTRINGS)
+        ]
+        if not articles:
+            return None
 
         # Inspect each article's headword and flex-table inflections
         candidates = []

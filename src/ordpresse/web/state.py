@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
+import secrets
 import time
 from typing import Dict, List, Optional
 
@@ -47,6 +48,7 @@ class BuildJob:
     error: Optional[str] = None
     cancelled: bool = False
     events: asyncio.Queue = field(default_factory=asyncio.Queue)
+    worker_token: str = field(default_factory=lambda: secrets.token_urlsafe(16))
     created_at: float = field(default_factory=time.monotonic)
     subscribers: List[asyncio.Queue] = field(default_factory=list)
 
@@ -74,6 +76,8 @@ class CacheSubmitPayload(BaseModel):
     word: str = Field(..., min_length=1, max_length=80)
     html: str = Field(..., min_length=1, max_length=500_000)
     build_id: Optional[str] = None
+    final: bool = True
+    fallback_word: Optional[str] = None
 
 
 class ProvisionKeyPayload(BaseModel):

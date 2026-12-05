@@ -95,11 +95,14 @@ class ScrapeCoordinator:
             w_str = it.get("word", "").strip()
             if w_str and w_str.lower() not in seen_words:
                 seen_words.add(w_str.lower())
-                dedup_items.append({
+                item_entry = {
                     "word": w_str,
                     "target": it.get("target", "ods"),
                     "priority": it.get("priority", 1),
-                })
+                }
+                if it.get("fallback_word"):
+                    item_entry["fallback_word"] = str(it["fallback_word"]).strip()
+                dedup_items.append(item_entry)
 
         with self._state_lock:
             self.missing_items_by_build[build_id] = dedup_items

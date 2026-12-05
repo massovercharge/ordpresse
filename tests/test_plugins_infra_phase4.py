@@ -300,7 +300,7 @@ def test_docker_packaging_and_no_hardcoded_domain(tmp_path, monkeypatch):
     assert "USER ordpresse" in dockerfile
     assert "MANIFEST.in" in dockerfile
     compose = Path("docker-compose.yml").read_text(encoding="utf-8")
-    assert "127.0.0.1:${HOST_PORT:-18088}:8088" in compose
+    assert "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-18088}:8088" in compose
     assert ":-ordpresse" not in compose
     assert "no-new-privileges:true" in compose
 

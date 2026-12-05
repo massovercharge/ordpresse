@@ -594,7 +594,17 @@ class Pipeline:
                     hw, pos = match_hw_pos
                     hw = hw.lower()
                     hw_alt = hw.replace("aa", "å") if "aa" in hw else hw.replace("å", "aa")
-                    target_hw = hw if hw in resolved_entries else (hw_alt if hw_alt in resolved_entries else hw)
+                    cor_lem_alt = (cor_lem.replace("aa", "å") if "aa" in cor_lem else cor_lem.replace("å", "aa")) if cor_lem else ""
+                    if hw in resolved_entries:
+                        target_hw = hw
+                    elif hw_alt in resolved_entries:
+                        target_hw = hw_alt
+                    elif cor_lem and cor_lem in resolved_entries:
+                        target_hw = cor_lem
+                    elif cor_lem_alt and cor_lem_alt in resolved_entries:
+                        target_hw = cor_lem_alt
+                    else:
+                        target_hw = hw
                     if target_hw in resolved_entries:
                         resolved_entries[target_hw].synonyms.append(t)
                         if cor_lem and cor_lem in cor_pending_metadata:
@@ -605,25 +615,35 @@ class Pipeline:
                         cnt = token_counts.get(t, 1)
                         is_cust = t in custom_tokens_set or hw in custom_tokens_set or (cor_lem in custom_tokens_set if cor_lem else False)
                         infs = {t, hw}
-                        if cor_lem and cor_lem in cor_pending_metadata:
-                            infs.update(cor_pending_metadata[cor_lem]["inflections"])
-                            if not pos and cor_pending_metadata[cor_lem]["pos"]:
-                                pos = cor_pending_metadata[cor_lem]["pos"]
-                        if hw not in new_ods_words:
-                            new_ods_words[hw] = {
+                        if cor_lem:
+                            infs.add(cor_lem)
+                            if cor_lem in cor_pending_metadata:
+                                infs.update(cor_pending_metadata[cor_lem]["inflections"])
+                                if not pos and cor_pending_metadata[cor_lem]["pos"]:
+                                    pos = cor_pending_metadata[cor_lem]["pos"]
+                            queue_hw = cor_lem
+                            item_target = "ddo"
+                            fallback_word = hw
+                        else:
+                            queue_hw = hw
+                            item_target = "ods"
+                            fallback_word = historical_aa_to_modern(hw).lower() if "aa" in hw else hw
+                        if queue_hw not in new_ods_words:
+                            new_ods_words[queue_hw] = {
                                 "pos": pos,
                                 "inflections": infs,
                                 "frequency": cnt,
                                 "is_custom": is_cust,
+                                "target": item_target,
+                                "fallback_word": fallback_word,
                             }
                         else:
-                            new_ods_words[hw]["inflections"].update(infs)
-                            new_ods_words[hw]["frequency"] += cnt
+                            new_ods_words[queue_hw]["inflections"].update(infs)
+                            new_ods_words[queue_hw]["frequency"] += cnt
                             if is_cust:
-                                new_ods_words[hw]["is_custom"] = True
+                                new_ods_words[queue_hw]["is_custom"] = True
                 elif cor_lem:
-                    # Not found in ODS fullforms, but we have the COR lemma:
-                    # Pass the COR lemma on to ODS scraping / Nordic 1800s / cache lookup!
+                    # Modern COR lemma without COR-SEM definitions: prefer DDO first, fallback to ODS
                     cnt = token_counts.get(t, 1)
                     is_cust = t in custom_tokens_set or cor_lem in custom_tokens_set
                     cor_meta = cor_pending_metadata.get(cor_lem, {})
@@ -639,6 +659,8 @@ class Pipeline:
                                 "inflections": infs,
                                 "frequency": cnt,
                                 "is_custom": is_cust,
+                                "target": "ddo",
+                                "fallback_word": cor_lem,
                             }
                         else:
                             new_ods_words[cor_lem]["inflections"].update(infs)
@@ -673,6 +695,8 @@ class Pipeline:
                                 "inflections": {t},
                                 "frequency": cnt,
                                 "is_custom": True,
+                                "target": "ods",
+                                "fallback_word": t,
                             }
                         else:
                             new_ods_words[t]["inflections"].add(t)
@@ -710,15 +734,24 @@ class Pipeline:
             from ordpresse.scrapers import HistoricalScraper
             scraper = HistoricalScraper(db) if db else None
 
+            def _find_cached(hw_key: str) -> Optional[dict]:
+                hw_alt = hw_key.replace("aa", "å") if "aa" in hw_key else hw_key.replace("å", "aa")
+                fb = new_ods_words[hw_key].get("fallback_word", "")
+                fb_alt = (fb.replace("aa", "å") if "aa" in fb else fb.replace("å", "aa")) if fb else ""
+                for k in (hw_key, hw_alt, fb, fb_alt):
+                    if k and k in cached_map:
+                        return cached_map[k]
+                return None
+
             total_ods = len(new_ods_words)
             uncached_words = [
                 hw for hw in new_ods_words
-                if hw not in cached_map and (hw.replace("aa", "å") if "aa" in hw else hw.replace("å", "aa")) not in cached_map
+                if _find_cached(hw) is None
                 and hw not in not_found_words and (hw.replace("aa", "å") if "aa" in hw else hw.replace("å", "aa")) not in not_found_words
             ]
             cached_words = [
                 hw for hw in new_ods_words
-                if hw in cached_map or (hw.replace("aa", "å") if "aa" in hw else hw.replace("å", "aa")) in cached_map
+                if _find_cached(hw) is not None
             ]
 
             local_summary = (
@@ -741,7 +774,7 @@ class Pipeline:
 
             # 1. Instantly resolve all already-cached words
             for hw in cached_words:
-                c_item = cached_map.get(hw) or cached_map.get(hw.replace("aa", "å") if "aa" in hw else hw.replace("å", "aa"))
+                c_item = _find_cached(hw)
                 raw_hw = c_item.get("headword", "").strip()
                 raw_word = c_item.get("word", "").strip().lower()
                 clean_hw, extra_syns = sanitize_headword(raw_hw or raw_word)
@@ -786,13 +819,17 @@ class Pipeline:
 
             # Priority 1: Uncached historical headwords from new_ods_words
             for hw in uncached_words:
-                priority_1_items.append({
+                meta = new_ods_words[hw]
+                p1_item = {
                     "word": hw,
-                    "target": "ods",
+                    "target": meta.get("target", "ods"),
                     "priority": 1,
-                    "frequency": new_ods_words[hw].get("frequency", 1),
-                    "is_custom": new_ods_words[hw].get("is_custom", False),
-                })
+                    "frequency": meta.get("frequency", 1),
+                    "is_custom": meta.get("is_custom", False),
+                }
+                if meta.get("fallback_word"):
+                    p1_item["fallback_word"] = meta["fallback_word"]
+                priority_1_items.append(p1_item)
 
             # Check candidate headwords from EPUB/custom words against resolved_canonical for Priority 1 / Priority 2
             candidate_headwords: set[str] = set()
@@ -1032,13 +1069,23 @@ class Pipeline:
                             )
                             break
 
+                        fallback_word = it.get("fallback_word") or hw
                         def_data = None
                         scrape_network_error = False
+                        resolved_source = target
                         try:
                             if target == "ddo":
                                 def_data = ddo_scraper.scrape_ddo(hw)
+                                if not def_data and prio == 1 and scraper:
+                                    def_data = scraper.fetch_word_definition(fallback_word, allow_remote=True)
+                                    if def_data:
+                                        resolved_source = "ods"
                             else:
                                 def_data = scraper.fetch_word_definition(hw, allow_remote=True) if scraper else None
+                                if not def_data and prio == 1:
+                                    def_data = ddo_scraper.scrape_ddo(fallback_word)
+                                    if def_data:
+                                        resolved_source = "ddo"
                         except (ODSScraperRateLimitError, DDOScraperRateLimitError) as rle:
                             pct = 60 + int(20 * (idx / total_to_scrape))
                             emit(
@@ -1065,38 +1112,37 @@ class Pipeline:
                             def_data["headword"] = clean_hw or hw
                             if extra_syns:
                                 def_data.setdefault("synonyms", []).extend(extra_syns)
-                            if target == "ddo":
+                            infs = list(new_ods_words.get(hw, {}).get("inflections", []))
+                            existing_syns = resolved_entries[actual_hw].synonyms if actual_hw in resolved_entries else []
+                            extra_forms = [hw] + ([fallback_word] if fallback_word else [])
+                            syns = generate_orthographic_synonyms(
+                                actual_hw,
+                                list(existing_syns) + infs + def_data.get("synonyms", []) + extra_forms,
+                            )
+                            if resolved_source == "ddo":
                                 if db:
                                     db.set_cached(
                                         word=hw,
                                         source="ddo",
                                         headword=def_data["headword"],
                                         html_content=def_data["html_content"],
-                                        synonyms=def_data.get("synonyms", []),
+                                        synonyms=syns,
                                     )
                                     if def_data.get("definitions"):
                                         db.update_cor_definition(hw, def_data["definitions"][0])
-                                existing_syns = resolved_entries[actual_hw].synonyms if actual_hw in resolved_entries else []
-                                syns = generate_orthographic_synonyms(
-                                    actual_hw,
-                                    list(existing_syns) + def_data.get("synonyms", []) + [hw],
-                                )
-                                resolved_entries[actual_hw] = StarDictEntry(
-                                    headword=actual_hw,
+                            elif db and fallback_word and fallback_word != hw:
+                                db.set_cached(
+                                    word=hw,
+                                    source="ods",
+                                    headword=def_data["headword"],
                                     html_content=def_data["html_content"],
                                     synonyms=syns,
                                 )
-                            else:
-                                infs = list(new_ods_words.get(hw, {}).get("inflections", []))
-                                syns = generate_orthographic_synonyms(
-                                    actual_hw,
-                                    infs + def_data.get("synonyms", []) + [hw],
-                                )
-                                resolved_entries[actual_hw] = StarDictEntry(
-                                    headword=actual_hw,
-                                    html_content=def_data["html_content"],
-                                    synonyms=syns,
-                                )
+                            resolved_entries[actual_hw] = StarDictEntry(
+                                headword=actual_hw,
+                                html_content=def_data["html_content"],
+                                synonyms=syns,
+                            )
 
                         completed += 1
                         now = time.time()
@@ -1110,6 +1156,38 @@ class Pipeline:
                         ddo_scraper.close()
                     if scraper is not None and hasattr(scraper, "close"):
                         scraper.close()
+
+                # Pick up any items submitted to cache.sqlite3 by the bookmarklet after skip-queue broke the loop
+                if db:
+                    for it in items_to_scrape:
+                        hw = it["word"]
+                        fallback_word = it.get("fallback_word") or hw
+                        prio = it.get("priority", 1)
+                        cached_entry = db.get_cached_definition(hw) or (
+                            db.get_cached_definition(fallback_word) if fallback_word != hw else None
+                        )
+                        if not cached_entry or "Historisk opslag for »" in cached_entry.get("html_content", ""):
+                            continue
+                        c_html = cached_entry.get("html_content", "")
+                        if not (
+                            (prio == 1 and len(c_html) > 20)
+                            or (prio == 2 and len(c_html) > 50 and not c_html.strip().endswith(("...", "…")))
+                        ):
+                            continue
+                        clean_hw, extra_syns = sanitize_headword(cached_entry.get("headword", ""))
+                        actual_hw = (clean_hw or hw).lower()
+                        if actual_hw in resolved_entries:
+                            continue
+                        infs = list(new_ods_words.get(hw, {}).get("inflections", []))
+                        syns = generate_orthographic_synonyms(
+                            actual_hw,
+                            infs + cached_entry.get("synonyms", []) + list(extra_syns) + [hw, fallback_word],
+                        )
+                        resolved_entries[actual_hw] = StarDictEntry(
+                            headword=actual_hw,
+                            html_content=c_html,
+                            synonyms=syns,
+                        )
 
         # Hard Compiler Guard (Phase 1.2): Filter out any entry without genuine definition
         valid_entries = []

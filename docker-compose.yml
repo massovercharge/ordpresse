@@ -4,7 +4,7 @@ services:
     container_name: ordpresse
     restart: unless-stopped
     ports:
-      - "127.0.0.1:${HOST_PORT:-18088}:8088"
+      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-18088}:8088"
     security_opt:
       - no-new-privileges:true
     cap_drop:
