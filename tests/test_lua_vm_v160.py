@@ -410,7 +410,7 @@ def test_luajit21_patch_install_disable_enable_uninstall_lifecycle(tmp_path, cli
         "id": "patch-clean-statusbar",
         "name": "[Patch] Typografisk Bundlinje (Statusbar)",
         "description": "Rolig bundlinje",
-        "version": "1.6.0",
+        "version": "1.7.0",
         "author": "Ordpresse",
         "category": "patch",
         "target_type": "patch",
@@ -427,7 +427,7 @@ def test_luajit21_patch_install_disable_enable_uninstall_lifecycle(tmp_path, cli
     # 1. Install patch over HTTP from FastAPI
     ordpresse.installPlugin(ordpresse, patch_pkg)
     assert active_file.is_file(), "Patch .lua file was not written to koreader/patches/"
-    assert "@version 1.6.0" in active_file.read_text(encoding="utf-8")
+    assert "@version 1.7.0" in active_file.read_text(encoding="utf-8")
     assert not disabled_file.exists()
 
     # 2. [||] Deaktiver -> atomically renames to .lua.disabled
@@ -476,13 +476,13 @@ def test_luajit21_plugin_dir_disable_enable_uninstall_and_core_lock(tmp_path, cl
     # Seed an installed plugin directory
     p_dir = env.plugins_dir / "ordpresse-kosync.koplugin"
     p_dir.mkdir(parents=True)
-    (p_dir / "_meta.lua").write_text('return { name = "ordpresse_kosync", version = "1.6.0" }', encoding="utf-8")
+    (p_dir / "_meta.lua").write_text('return { name = "ordpresse_kosync", version = "1.7.0" }', encoding="utf-8")
     (p_dir / "main.lua").write_text("return {}", encoding="utf-8")
 
     plugin_pkg = env.lua.table_from({
         "id": "ordpresse-kosync",
         "name": "[Synk] Ordpresse Læse-Synk",
-        "version": "1.6.0",
+        "version": "1.7.0",
         "category": "sync",
         "target_type": "plugin",
         "target_dir": "plugins",

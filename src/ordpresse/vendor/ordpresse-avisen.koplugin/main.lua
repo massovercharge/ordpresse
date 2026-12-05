@@ -1,5 +1,5 @@
 --[[
-    Ordpresse Avisen — Web-til-EPUB ('Læs Senere' & Artikel-Henter) (v1.6.0)
+    Ordpresse Avisen — Web-til-EPUB ('Læs Senere' & Artikel-Henter) (v1.7.0)
     Henter nye vaskede artikel-EPUB'er fra Ordpresse-serveren ned i Artikler/ og åbner den nyeste.
     Nul konfiguration: bruger automatisk ordpresse.koplugin/config.lua.
 --]]

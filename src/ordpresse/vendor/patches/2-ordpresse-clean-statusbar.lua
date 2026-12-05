@@ -1,5 +1,5 @@
 -- @name Ordpresse Typografisk Bundlinje
--- @version 1.6.0
+-- @version 1.7.0
 -- @description Roligere typografisk separator ( · ) og renere layout i KOReaders statuslinje.
 
 local ok, ReaderFooter = pcall(require, "apps/reader/modules/readerfooter")

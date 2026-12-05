@@ -337,7 +337,7 @@ def test_paginated_store_menu_category_filter_and_multi_install(tmp_path, client
         "id": "patch-clean-statusbar",
         "name": "[Patch] Typografisk Bundlinje (Statusbar)",
         "description": "Rolig bundlinje",
-        "version": "1.6.0",
+        "version": "1.7.0",
         "author": "Ordpresse",
         "category": "patch",
         "target_type": "patch",

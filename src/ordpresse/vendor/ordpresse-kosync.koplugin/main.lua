@@ -1,5 +1,5 @@
 --[[
-    Ordpresse Læse-Synk (v1.6.0)
+    Ordpresse Læse-Synk (v1.7.0)
     1-kliks læseposition-synkronisering mod Ordpresse-serveren (Kindle, Kobo, CrossPoint & mobil).
     Nul konfiguration: bruger automatisk ordpresse.koplugin/config.lua.
 --]]

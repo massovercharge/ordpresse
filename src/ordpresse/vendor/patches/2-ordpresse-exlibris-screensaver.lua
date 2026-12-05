@@ -1,5 +1,5 @@
 -- @name Ordpresse Ex Libris Pausedisplay
--- @version 1.6.0
+-- @version 1.7.0
 -- @description Viser et typografisk Ex Libris-kort med bogtitel og læseprocent på pauseskærmen.
 
 local UIManager = require("ui/uimanager")

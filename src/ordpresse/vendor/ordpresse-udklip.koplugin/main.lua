@@ -1,5 +1,5 @@
 --[[
-    Ordpresse Højdepunkter & Glosebog-Synk (v1.6.0)
+    Ordpresse Højdepunkter & Glosebog-Synk (v1.7.0)
     Samler bogens markeringer/noter samt KOReaders Vocabulary Builder og sender dem til Ordpresse Web UI.
     Nul konfiguration: bruger automatisk ordpresse.koplugin/config.lua.
 --]]

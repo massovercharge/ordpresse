@@ -6,15 +6,15 @@ import zipfile
 
 from ordpresse.config import get_public_url
 
-PLUGIN_VERSION = "1.6.0"
-PLUGIN_RELEASE_NOTES = "Ny v1.6.0: Fuld Pakke- & Patch-Manager direkte på e-ink ([||] Deaktiver, [>] Aktiver, [×] Afinstaller), KOReader User Patches (patches/), samt 1-kliks Læse-Synk, Højdepunkter/Glosebog, Web-til-EPUB og Project: Title."
+PLUGIN_VERSION = "1.7.0"
+PLUGIN_RELEASE_NOTES = "Ny v1.7.0: Samlet Ordpresse-menu, enhedslokal ordbogscache (400 ord), direkte Glosebog/Opdater-knapper, systemdiagnostik, pagineret Butik med kategorier, offline-kø i Læse-Synk/Udklip/Avisen, auto Wi-Fi-sluk samt TLS-hærdning."
 
 META_LUA = """local _ = require("gettext")
 return {
     name = "ordpresse",
     fullname = _("Den Danske Ordpresse (Online Opslag & Butik)"),
     description = _("Slå danske og historiske 1700-1900-tals ord op via din private Ordpresse-server og administrer plugins, patches og ressourcer."),
-    version = "1.6.0",
+    version = "1.7.0",
 }
 """
 
@@ -41,7 +41,7 @@ if not ok_cfg or type(config) ~= "table" then
 end
 
 local Bridge = {
-    version = "1.6.0",
+    version = "1.7.0",
     config = config,
 }
 
@@ -299,7 +299,7 @@ local http = require("socket.http")
 local url = require("socket.url")
 local _ = require("gettext")
 
-local PLUGIN_VERSION = "1.6.0"
+local PLUGIN_VERSION = "1.7.0"
 local ok_util, util = pcall(require, "util")
 local ok_ffiutil, ffiUtil = pcall(require, "ffi/util")
 local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
@@ -2335,7 +2335,7 @@ function Ordpresse:installPlugin(plugin, on_finish_callback)
 
             self._pending_restart_count = (self._pending_restart_count or 0) + 1
             UIManager:show(ConfirmBox:new{
-                text = _("[✓] Patchen '") .. tostring(plugin.name or plugin.id) .. _("' (v") .. tostring(plugin.version or "1.6.0") .. _(") er installeret i patches/!") .. "\\n\\n"
+                text = _("[✓] Patchen '") .. tostring(plugin.name or plugin.id) .. _("' (v") .. tostring(plugin.version or "1.7.0") .. _(") er installeret i patches/!") .. "\\n\\n"
                     .. _("KOReader skal genstartes for at aktivere patchen.") .. "\\n"
                     .. _("Vil du genstarte KOReader nu?"),
                 ok_text = _("Genstart nu"),

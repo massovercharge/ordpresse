@@ -1,5 +1,5 @@
 -- @name Ordpresse Clean Bookshelf & Badges
--- @version 1.6.0
+-- @version 1.7.0
 -- @description Pænere mosaik-bogreol med skarpe læseprocent-badges og skjulte filendelser.
 
 local userpatch = require("userpatch")
@@ -23,5 +23,5 @@ userpatch.registerPatchPluginFunc("coverbrowser", function(CoverBrowser)
             return orig_updateItems(self, select_number, ...)
         end
     end
-    logger.info("Ordpresse Patch: Clean Bookshelf v1.6.0 indlæst.")
+    logger.info("Ordpresse Patch: Clean Bookshelf v1.7.0 indlæst.")
 end)
