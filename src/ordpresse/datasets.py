@@ -7,9 +7,11 @@ Follows strict memory-safety rules (< 250 MB RAM) by streaming lines and batch-i
 import csv
 import io
 import logging
+import os
 from pathlib import Path
 import re
 from typing import Callable, Generator, List, Optional, Tuple
+import uuid
 import zipfile
 import requests
 
@@ -34,21 +36,26 @@ BATCH_SIZE = 10000
 
 
 def download_file_stream(url: str, dest_path: Path, progress_cb: Optional[Callable[[str], None]] = None) -> bool:
-    """Download a file with streaming chunks, keeping memory low."""
+    """Download a file with streaming chunks atomically via a .part temp file."""
     headers = {"User-Agent": USER_AGENT}
+    part_path = dest_path.with_name(dest_path.name + ".part")
     try:
         if progress_cb:
             progress_cb(f"Downloader {dest_path.name} fra {url}...")
         with requests.get(url, headers=headers, stream=True, timeout=REQUEST_TIMEOUT) as r:
             if r.status_code != 200:
                 logger.warning(f"Download fejlede for {url} (HTTP {r.status_code})")
+                part_path.unlink(missing_ok=True)
                 return False
-            with open(dest_path, "wb") as f:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(part_path, "wb") as f:
                 for chunk in r.iter_content(chunk_size=65536):
                     if chunk:
                         f.write(chunk)
+        os.replace(part_path, dest_path)
         return True
     except Exception as exc:
+        part_path.unlink(missing_ok=True)
         logger.warning(f"Fejl ved download af {url}: {exc}")
         return False
 
@@ -206,125 +213,150 @@ class DatasetImporter:
                 download_file_stream(fallback_url, target_file, progress_cb)
 
     def import_all(self, progress_cb: Optional[Callable[[str], None]] = None) -> None:
-        """Stream import all downloaded raw datasets into SQLite."""
-        with Database(datasets_path=self.db_path, bulk_mode=True) as db:
-            conn = db.datasets_conn
+        """Stream import all downloaded raw datasets atomically and idempotently into SQLite."""
+        from ordpresse.db import _INITIALIZED_DATASETS_PATHS
 
-            # 1. Import COR base forms
-            for cor_filename in ["cor1.5.1.0.tsv", "cor1.01b.tsv", "corext1.0.tsv"]:
-                cor_path = self.raw_dir / cor_filename
-                if cor_path.exists():
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        staging_path = self.db_path.with_name(f"{self.db_path.name}.{uuid.uuid4().hex[:8]}.staging")
+
+        def _cleanup_sidecars(path: Path) -> None:
+            for suffix in ("", "-wal", "-shm"):
+                Path(f"{path}{suffix}").unlink(missing_ok=True)
+
+        try:
+            with Database(datasets_path=staging_path, bulk_mode=True) as db:
+                conn = db.datasets_conn
+
+                # 1. Import COR base forms
+                for cor_filename in ["cor1.5.1.0.tsv", "cor1.01b.tsv", "corext1.0.tsv"]:
+                    cor_path = self.raw_dir / cor_filename
+                    if cor_path.exists():
+                        if progress_cb:
+                            progress_cb(f"Importerer {cor_filename}...")
+                        batch = []
+                        cursor = conn.cursor()
+                        for item in stream_cor_forms(cor_path):
+                            batch.append(item)
+                            if len(batch) >= BATCH_SIZE:
+                                cursor.executemany(
+                                    "INSERT INTO cor_forms VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                    batch,
+                                )
+                                conn.commit()
+                                batch = []
+                        if batch:
+                            cursor.executemany(
+                                "INSERT INTO cor_forms VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                batch,
+                            )
+                            conn.commit()
+
+                # 2. Import COR semantic mappings
+                sem_path = self.raw_dir / "cor.sem.1.0.tsv"
+                if sem_path.exists():
                     if progress_cb:
-                        progress_cb(f"Importerer {cor_filename}...")
+                        progress_cb("Importerer cor.sem.1.0.tsv...")
                     batch = []
                     cursor = conn.cursor()
-                    for item in stream_cor_forms(cor_path):
+                    for item in stream_cor_sem(sem_path):
+                        batch.append(item)
+                        if len(batch) >= BATCH_SIZE:
+                            cursor.executemany("INSERT INTO cor_sem VALUES (?, ?, ?, ?)", batch)
+                            conn.commit()
+                            batch = []
+                    if batch:
+                        cursor.executemany("INSERT INTO cor_sem VALUES (?, ?, ?, ?)", batch)
+                        conn.commit()
+
+                # 3. Import COR definitions
+                sem_ext_path = self.raw_dir / "cor.sem.ext.1.0.tsv"
+                if sem_ext_path.exists():
+                    if progress_cb:
+                        progress_cb("Importerer cor.sem.ext.1.0.tsv...")
+                    batch = []
+                    cursor = conn.cursor()
+                    for item in stream_cor_sem_ext(sem_ext_path):
                         batch.append(item)
                         if len(batch) >= BATCH_SIZE:
                             cursor.executemany(
-                                "INSERT INTO cor_forms VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                "INSERT OR REPLACE INTO cor_definitions VALUES (?, ?, ?)",
                                 batch,
                             )
                             conn.commit()
                             batch = []
                     if batch:
                         cursor.executemany(
-                            "INSERT INTO cor_forms VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            batch,
-                        )
-                        conn.commit()
-
-            # 2. Import COR semantic mappings
-            sem_path = self.raw_dir / "cor.sem.1.0.tsv"
-            if sem_path.exists():
-                if progress_cb:
-                    progress_cb("Importerer cor.sem.1.0.tsv...")
-                batch = []
-                cursor = conn.cursor()
-                for item in stream_cor_sem(sem_path):
-                    batch.append(item)
-                    if len(batch) >= BATCH_SIZE:
-                        cursor.executemany("INSERT INTO cor_sem VALUES (?, ?, ?, ?)", batch)
-                        conn.commit()
-                        batch = []
-                if batch:
-                    cursor.executemany("INSERT INTO cor_sem VALUES (?, ?, ?, ?)", batch)
-                    conn.commit()
-
-            # 3. Import COR definitions
-            sem_ext_path = self.raw_dir / "cor.sem.ext.1.0.tsv"
-            if sem_ext_path.exists():
-                if progress_cb:
-                    progress_cb("Importerer cor.sem.ext.1.0.tsv...")
-                batch = []
-                cursor = conn.cursor()
-                for item in stream_cor_sem_ext(sem_ext_path):
-                    batch.append(item)
-                    if len(batch) >= BATCH_SIZE:
-                        cursor.executemany(
                             "INSERT OR REPLACE INTO cor_definitions VALUES (?, ?, ?)",
                             batch,
                         )
                         conn.commit()
+
+                # 4. Import ODS Fullforms
+                ods_zip_path = self.raw_dir / "ods-fullform.zip"
+                if not ods_zip_path.exists():
+                    ods_zip_path = self.raw_dir / "ods-fullforms.zip"
+                ods_tsv_path = self.raw_dir / "ods-fullforms.tsv"
+
+                if ods_tsv_path.exists():
+                    if progress_cb:
+                        progress_cb("Importerer ods-fullforms.tsv...")
+                    with open(ods_tsv_path, "r", encoding="utf-8", errors="replace") as f:
                         batch = []
-                if batch:
-                    cursor.executemany(
-                        "INSERT OR REPLACE INTO cor_definitions VALUES (?, ?, ?)",
-                        batch,
-                    )
-                    conn.commit()
-
-            # 4. Import ODS Fullforms
-            ods_zip_path = self.raw_dir / "ods-fullform.zip"
-            if not ods_zip_path.exists():
-                ods_zip_path = self.raw_dir / "ods-fullforms.zip"
-            ods_tsv_path = self.raw_dir / "ods-fullforms.tsv"
-
-            if ods_tsv_path.exists():
-                if progress_cb:
-                    progress_cb("Importerer ods-fullforms.tsv...")
-                with open(ods_tsv_path, "r", encoding="utf-8", errors="replace") as f:
-                    batch = []
-                    cursor = conn.cursor()
-                    for item in stream_ods_forms(f):
-                        batch.append(item)
-                        if len(batch) >= BATCH_SIZE:
+                        cursor = conn.cursor()
+                        for item in stream_ods_forms(f):
+                            batch.append(item)
+                            if len(batch) >= BATCH_SIZE:
+                                cursor.executemany("INSERT INTO ods_forms VALUES (?, ?, ?, ?, ?, ?)", batch)
+                                conn.commit()
+                                batch = []
+                        if batch:
                             cursor.executemany("INSERT INTO ods_forms VALUES (?, ?, ?, ?, ?, ?)", batch)
                             conn.commit()
-                            batch = []
-                    if batch:
-                        cursor.executemany("INSERT INTO ods_forms VALUES (?, ?, ?, ?, ?, ?)", batch)
-                        conn.commit()
 
-            elif ods_zip_path.exists():
-                if progress_cb:
-                    progress_cb(f"Åbner og streamer {ods_zip_path.name}...")
-                try:
-                    with zipfile.ZipFile(ods_zip_path, "r") as zf:
-                        # Find tsv/csv inside zip (excluding macOS metadata)
-                        tsv_names = [
-                            n for n in zf.namelist()
-                            if (n.endswith(".tsv") or n.endswith(".csv") or "ods" in n.lower())
-                            and not n.startswith("__MACOSX")
-                        ]
-                        if tsv_names:
-                            with zf.open(tsv_names[0]) as zf_entry:
-                                stream = io.TextIOWrapper(zf_entry, encoding="utf-8", errors="replace")
-                                batch = []
-                                cursor = conn.cursor()
-                                for item in stream_ods_forms(stream):
-                                    batch.append(item)
-                                    if len(batch) >= BATCH_SIZE:
+                elif ods_zip_path.exists():
+                    if progress_cb:
+                        progress_cb(f"Åbner og streamer {ods_zip_path.name}...")
+                    try:
+                        with zipfile.ZipFile(ods_zip_path, "r") as zf:
+                            file_names = [
+                                n for n in zf.namelist()
+                                if not n.endswith("/") and not n.startswith("__MACOSX")
+                            ]
+                            tsv_names = [n for n in file_names if n.lower().endswith((".tsv", ".csv"))]
+                            if not tsv_names:
+                                tsv_names = [n for n in file_names if "ods" in n.lower()]
+                            if tsv_names:
+                                with zf.open(tsv_names[0]) as zf_entry:
+                                    stream = io.TextIOWrapper(zf_entry, encoding="utf-8", errors="replace")
+                                    batch = []
+                                    cursor = conn.cursor()
+                                    for item in stream_ods_forms(stream):
+                                        batch.append(item)
+                                        if len(batch) >= BATCH_SIZE:
+                                            cursor.executemany("INSERT INTO ods_forms VALUES (?, ?, ?, ?, ?, ?)", batch)
+                                            conn.commit()
+                                            batch = []
+                                    if batch:
                                         cursor.executemany("INSERT INTO ods_forms VALUES (?, ?, ?, ?, ?, ?)", batch)
                                         conn.commit()
-                                        batch = []
-                                if batch:
-                                    cursor.executemany("INSERT INTO ods_forms VALUES (?, ?, ?, ?, ?, ?)", batch)
-                                    conn.commit()
-                except Exception as exc:
-                    logger.warning(f"Fejl ved streaming fra {ods_zip_path.name}: {exc}")
+                    except Exception as exc:
+                        logger.warning(f"Fejl ved streaming fra {ods_zip_path.name}: {exc}")
 
-            if progress_cb:
-                progress_cb("Færdiggør SQLite indeksering...")
-            conn.execute("ANALYZE;")
-            conn.commit()
+                if progress_cb:
+                    progress_cb("Færdiggør SQLite indeksering...")
+                conn.execute("ANALYZE;")
+                conn.commit()
+                conn.execute("PRAGMA synchronous = NORMAL;")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+
+            # Clean stale WAL/SHM sidecars of target and staging before atomic swap
+            for suffix in ("-wal", "-shm"):
+                Path(f"{staging_path}{suffix}").unlink(missing_ok=True)
+                Path(f"{self.db_path}{suffix}").unlink(missing_ok=True)
+            os.replace(staging_path, self.db_path)
+            _INITIALIZED_DATASETS_PATHS.discard(str(staging_path.resolve()))
+            _INITIALIZED_DATASETS_PATHS.add(str(self.db_path.resolve()))
+        except Exception:
+            _cleanup_sidecars(staging_path)
+            _INITIALIZED_DATASETS_PATHS.discard(str(staging_path.resolve()))
+            raise

@@ -1,16 +1,24 @@
 """Curated OTA Plugin, User Patch, and Resource Store catalog for KOReader devices (v1.6.0)."""
 
+import asyncio
 from dataclasses import dataclass
+import hashlib
 import io
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import List, Optional
+import uuid
 import zipfile
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+_PLUGIN_DOWNLOAD_LOCKS: dict[str, asyncio.Lock] = {}
+MAX_PLUGIN_ZIP_ENTRIES = 500
+MAX_PLUGIN_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+MAX_EXTERNAL_DOWNLOAD_BYTES = 25 * 1024 * 1024
 
 
 def _get_vendor_root() -> Path:
@@ -57,6 +65,7 @@ class StorePlugin:
     target_type: str = "plugin"         # "plugin", "patch", "font", "hyph"
     target_dir: Optional[str] = None    # "plugins", "patches", "fonts", "data/hyph"
     can_uninstall: bool = True          # False kun for selve "ordpresse" kerne-pluginet
+    expected_sha256: str = ""           # Valgfri SHA-256 integritetskontrol for eksterne pakker
 
     @property
     def pkg_type(self) -> str:
@@ -341,7 +350,10 @@ def flatten_plugin_zip(raw_zip_bytes: bytes, target_name: str) -> bytes:
     """
     clean_target = target_name.strip("/\\")
     with zipfile.ZipFile(io.BytesIO(raw_zip_bytes), "r") as src_zf:
-        names = [n for n in src_zf.namelist() if not n.startswith("__MACOSX/")]
+        infolist = src_zf.infolist()
+        if len(infolist) > MAX_PLUGIN_ZIP_ENTRIES:
+            raise ValueError(f"Plugin ZIP-arkivet indeholder for mange filer ({len(infolist)} > {MAX_PLUGIN_ZIP_ENTRIES}).")
+        names = [info.filename for info in infolist if not info.filename.startswith("__MACOSX/")]
 
         # Locate the directory containing main.lua (preferring one that also has _meta.lua)
         main_candidates: list[str] = []
@@ -362,10 +374,13 @@ def flatten_plugin_zip(raw_zip_bytes: bytes, target_name: str) -> bytes:
 
         out_buf = io.BytesIO()
         written = 0
+        total_uncompressed = 0
         with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as dst_zf:
             for info in src_zf.infolist():
                 raw_name = info.filename
                 if raw_name.startswith("__MACOSX/") or info.is_dir():
+                    continue
+                if "\x00" in raw_name or "\\" in raw_name or raw_name.startswith("/") or ".." in PurePosixPath(raw_name).parts:
                     continue
                 norm = raw_name.lstrip("./")
                 if chosen_prefix and not norm.startswith(chosen_prefix):
@@ -373,8 +388,14 @@ def flatten_plugin_zip(raw_zip_bytes: bytes, target_name: str) -> bytes:
                 rel = norm[len(chosen_prefix):].lstrip("/")
                 if not rel or ".." in Path(rel).parts:
                     continue
+                if info.file_size > MAX_PLUGIN_UNCOMPRESSED_BYTES:
+                    raise ValueError(f"Plugin-fil '{rel}' overstiger maksgrænsen.")
+                entry_bytes = src_zf.read(raw_name)
+                total_uncompressed += len(entry_bytes)
+                if total_uncompressed > MAX_PLUGIN_UNCOMPRESSED_BYTES:
+                    raise ValueError("Plugin ZIP-arkivet overstiger den maksimale udpakkede størrelse.")
                 arcname = f"{clean_target}/{rel}"
-                dst_zf.writestr(arcname, src_zf.read(raw_name))
+                dst_zf.writestr(arcname, entry_bytes)
                 written += 1
 
         if written == 0:
@@ -395,42 +416,56 @@ async def fetch_and_flatten_external_plugin(plugin: StorePlugin) -> bytes:
     if cache_path.is_file() and cache_path.stat().st_size > 256:
         return cache_path.read_bytes()
 
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "Ordpresse-PluginStore/1.6.0",
-    }
-    download_url = plugin.zipball_url
+    lock = _PLUGIN_DOWNLOAD_LOCKS.setdefault(f"{plugin.id}:{safe_ver}", asyncio.Lock())
+    async with lock:
+        if cache_path.is_file() and cache_path.stat().st_size > 256:
+            return cache_path.read_bytes()
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
-        if "/releases/latest" in download_url:
-            rel_resp = await client.get(download_url, headers=headers)
-            rel_resp.raise_for_status()
-            rel_data = rel_resp.json()
-            assets = rel_data.get("assets") or []
-            zip_asset = next(
-                (a.get("browser_download_url") for a in assets if str(a.get("name", "")).lower().endswith(".zip")),
-                None,
-            )
-            download_url = zip_asset or rel_data.get("zipball_url") or ""
-            if not download_url:
-                raise ValueError(f"Ingen ZIP-release fundet for {plugin.id}.")
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "Ordpresse-PluginStore/1.6.0",
+        }
+        download_url = plugin.zipball_url
 
-        pkg_resp = await client.get(download_url, headers=headers)
-        pkg_resp.raise_for_status()
-        raw_content = pkg_resp.content
-        if zipfile.is_zipfile(io.BytesIO(raw_content)):
-            flattened = flatten_plugin_zip(raw_content, plugin.koplugin_name)
-        elif plugin.id == "project-title":
-            raise ValueError("Hentet Project: Title-fil er ikke et gyldigt ZIP-arkiv.")
-        else:
-            return raw_content
+        async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+            if "/releases/latest" in download_url:
+                rel_resp = await client.get(download_url, headers=headers)
+                rel_resp.raise_for_status()
+                rel_data = rel_resp.json()
+                assets = rel_data.get("assets") or []
+                zip_asset = next(
+                    (a.get("browser_download_url") for a in assets if str(a.get("name", "")).lower().endswith(".zip")),
+                    None,
+                )
+                download_url = zip_asset or rel_data.get("zipball_url") or ""
+                if not download_url:
+                    raise ValueError(f"Ingen ZIP-release fundet for {plugin.id}.")
 
-    try:
-        cache_path.write_bytes(flattened)
-    except Exception as exc:
-        logger.warning(f"Kunne ikke cache {plugin.id} til disk: {exc}")
+            pkg_resp = await client.get(download_url, headers=headers)
+            pkg_resp.raise_for_status()
+            raw_content = pkg_resp.content
+            if len(raw_content) > MAX_EXTERNAL_DOWNLOAD_BYTES:
+                raise ValueError(f"Ekstern pakke overstiger den maksimale downloadgrænse ({MAX_EXTERNAL_DOWNLOAD_BYTES} bytes).")
+            if plugin.expected_sha256:
+                actual_sha256 = hashlib.sha256(raw_content).hexdigest().lower()
+                if actual_sha256 != plugin.expected_sha256.strip().lower():
+                    raise ValueError(f"SHA-256 mismatch for ekstern pakke '{plugin.id}'.")
+            if zipfile.is_zipfile(io.BytesIO(raw_content)):
+                flattened = flatten_plugin_zip(raw_content, plugin.koplugin_name)
+            elif plugin.id == "project-title":
+                raise ValueError("Hentet Project: Title-fil er ikke et gyldigt ZIP-arkiv.")
+            else:
+                return raw_content
 
-    return flattened
+        tmp_cache = cache_dir / f".{plugin.id}-{safe_ver}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp_cache.write_bytes(flattened)
+            os.replace(tmp_cache, cache_path)
+        except Exception as exc:
+            tmp_cache.unlink(missing_ok=True)
+            logger.warning(f"Kunne ikke cache {plugin.id} til disk: {exc}")
+
+        return flattened
 
 
 def build_resource_zip(resource_id: str) -> Optional[bytes]:

@@ -12,7 +12,7 @@ userpatch.registerPatchPluginFunc("coverbrowser", function(CoverBrowser)
     -- Skjul ".epub" / ".pdf" / ".mobi" filendelser i bogreolens tekstvisning
     local orig_updateItems = MosaicMenu.updateItems
     if orig_updateItems then
-        MosaicMenu.updateItems = function(self, select_number)
+        MosaicMenu.updateItems = function(self, select_number, ...)
             for _, item in ipairs(self.item_table or {}) do
                 if item.text and not item.is_directory then
                     item.text = item.text:gsub("%.[eE][pP][uU][bB]$", "")
@@ -20,7 +20,7 @@ userpatch.registerPatchPluginFunc("coverbrowser", function(CoverBrowser)
                     item.text = item.text:gsub("%.[mM][oO][bB][iI]$", "")
                 end
             end
-            return orig_updateItems(self, select_number)
+            return orig_updateItems(self, select_number, ...)
         end
     end
     logger.info("Ordpresse Patch: Clean Bookshelf v1.6.0 indlæst.")

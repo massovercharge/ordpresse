@@ -7,6 +7,7 @@ Inspects every row in cache.sqlite3 (`definitions` table) and classifies each ro
 """
 
 from dataclasses import dataclass, field
+import html as html_lib
 import json
 import logging
 from pathlib import Path
@@ -294,7 +295,12 @@ def attempt_salvage(
         return None  # Unsalvageable (e.g. standalone 'i.')
 
     if effective_hw != headword and html_content:
-        repaired_html = re.sub(r"(<div><b>)[^<]+(</b>)", rf"\g<1>{effective_hw}\g<2>", html_content)
+        repaired_html = re.sub(
+            r"(<div><b>)[^<]+(</b>)",
+            lambda m: f"{m.group(1)}{html_lib.escape(effective_hw, quote=True)}{m.group(2)}",
+            html_content,
+            count=1,
+        )
         if is_clean_keep_row(word, effective_hw, repaired_html):
             pos = ""
             m_pos = re.search(r"<i>([^<]+)</i>", repaired_html)
@@ -324,95 +330,98 @@ def run_triage(
     if not cache_db_path.exists():
         raise FileNotFoundError(f"Cache database not found: {cache_db_path}")
 
-    conn = sqlite3.connect(cache_db_path)
+    conn = sqlite3.connect(cache_db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000;")
+    conn.execute("PRAGMA journal_mode = WAL;")
 
-    # Optional local database for COR-SEM lookups
     db = None
-    if datasets_db_path and Path(datasets_db_path).exists():
-        from ordpresse.db import Database
-        db = Database(datasets_path=Path(datasets_db_path), cache_path=cache_db_path)
+    try:
+        # Optional local database for COR-SEM lookups
+        if datasets_db_path and Path(datasets_db_path).exists():
+            from ordpresse.db import Database
+            db = Database(datasets_path=Path(datasets_db_path), cache_path=cache_db_path)
 
-    cur = conn.cursor()
-    cur.execute("SELECT word, source, headword, html_content, synonyms_json FROM definitions")
-    rows = cur.fetchall()
+        cur = conn.cursor()
+        cur.execute("SELECT word, source, headword, html_content, synonyms_json FROM definitions")
+        rows = cur.fetchall()
 
-    result = TriageResult(total_before=len(rows))
+        result = TriageResult(total_before=len(rows))
 
-    to_update: List[Tuple[str, str, str, str]] = []  # (html_content, headword, synonyms_json, word)
-    to_delete: List[str] = []
+        to_update: List[Tuple[str, str, str, str]] = []  # (html_content, headword, synonyms_json, word)
+        to_delete: List[str] = []
 
-    for r in rows:
-        word = r["word"] or ""
-        source = r["source"] or ""
-        headword = r["headword"] or ""
-        html = r["html_content"] or ""
-        try:
-            synonyms = json.loads(r["synonyms_json"]) if r["synonyms_json"] else []
-        except Exception:
-            synonyms = []
+        for r in rows:
+            word = r["word"] or ""
+            source = r["source"] or ""
+            headword = r["headword"] or ""
+            html = r["html_content"] or ""
+            try:
+                synonyms = json.loads(r["synonyms_json"]) if r["synonyms_json"] else []
+            except Exception:
+                synonyms = []
 
-        # 1. Bucket 1: KEEP
-        if is_clean_keep_row(word, headword, html):
-            result.keep_count += 1
-            continue
-
-        # 2. Bucket 2: SALVAGE
-        salvage_res = attempt_salvage(
-            word=word,
-            source=source,
-            headword=headword,
-            html_content=html,
-            synonyms=synonyms,
-            db=db,
-        )
-
-        if salvage_res is not None:
-            entry, new_html = salvage_res
-            # Re-verify that repaired HTML passes clean keep check!
-            if is_clean_keep_row(word, entry.headword, new_html):
-                result.salvaged_count += 1
-                all_syns = generate_orthographic_synonyms(entry.headword, list(entry.inflections) + synonyms)
-                syns_json = json.dumps(all_syns, ensure_ascii=False)
-                to_update.append((new_html, entry.headword, syns_json, word))
-
-                if len(result.salvaged_examples) < 5:
-                    before_snippet = re.sub(r"<[^>]+>", " ", html)[:80].strip()
-                    after_snippet = re.sub(r"<[^>]+>", " ", new_html)[:80].strip()
-                    result.salvaged_examples.append((word, before_snippet, after_snippet))
+            # 1. Bucket 1: KEEP
+            if is_clean_keep_row(word, headword, html):
+                result.keep_count += 1
                 continue
 
-        # 3. Bucket 3: PURGE
-        result.purged_count += 1
-        to_delete.append(word)
-        result.purged_words.append(word)
+            # 2. Bucket 2: SALVAGE
+            salvage_res = attempt_salvage(
+                word=word,
+                source=source,
+                headword=headword,
+                html_content=html,
+                synonyms=synonyms,
+                db=db,
+            )
 
-    if not dry_run:
-        with conn:
-            if to_update:
-                conn.executemany(
-                    "UPDATE definitions SET html_content = ?, headword = ?, synonyms_json = ? WHERE word = ?",
-                    to_update,
-                )
-            if to_delete:
-                conn.executemany("DELETE FROM definitions WHERE word = ?", [(w,) for w in to_delete])
+            if salvage_res is not None:
+                entry, new_html = salvage_res
+                # Re-verify that repaired HTML passes clean keep check!
+                if is_clean_keep_row(word, entry.headword, new_html):
+                    result.salvaged_count += 1
+                    all_syns = generate_orthographic_synonyms(entry.headword, list(entry.inflections) + synonyms)
+                    syns_json = json.dumps(all_syns, ensure_ascii=False)
+                    to_update.append((new_html, entry.headword, syns_json, word))
 
-        # Write purged words list
-        if purged_output_path and result.purged_words:
-            purged_path = Path(purged_output_path)
-            purged_path.parent.mkdir(parents=True, exist_ok=True)
-            # Read existing purged words to deduplicate
-            existing_words: Set[str] = set()
-            if purged_path.exists():
-                existing_words = set(purged_path.read_text(encoding="utf-8").splitlines())
-            all_purged = sorted(list(existing_words | set(result.purged_words)))
-            purged_path.write_text("\n".join(all_purged) + "\n", encoding="utf-8")
+                    if len(result.salvaged_examples) < 5:
+                        before_snippet = re.sub(r"<[^>]+>", " ", html)[:80].strip()
+                        after_snippet = re.sub(r"<[^>]+>", " ", new_html)[:80].strip()
+                        result.salvaged_examples.append((word, before_snippet, after_snippet))
+                    continue
 
-    conn.close()
-    if db:
-        db.close()
+            # 3. Bucket 3: PURGE
+            result.purged_count += 1
+            to_delete.append(word)
+            result.purged_words.append(word)
 
-    return result
+        if not dry_run:
+            with conn:
+                if to_update:
+                    conn.executemany(
+                        "UPDATE definitions SET html_content = ?, headword = ?, synonyms_json = ? WHERE word = ?",
+                        to_update,
+                    )
+                if to_delete:
+                    conn.executemany("DELETE FROM definitions WHERE word = ?", [(w,) for w in to_delete])
+
+            # Write purged words list
+            if purged_output_path and result.purged_words:
+                purged_path = Path(purged_output_path)
+                purged_path.parent.mkdir(parents=True, exist_ok=True)
+                # Read existing purged words to deduplicate
+                existing_words: Set[str] = set()
+                if purged_path.exists():
+                    existing_words = set(purged_path.read_text(encoding="utf-8").splitlines())
+                all_purged = sorted(list(existing_words | set(result.purged_words)))
+                purged_path.write_text("\n".join(all_purged) + "\n", encoding="utf-8")
+
+        return result
+    finally:
+        conn.close()
+        if db:
+            db.close()
 
 
 def main():

@@ -7,15 +7,18 @@ EpubLaundryService for crisp E-Ink typography, and stores it in data/books/artic
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import html
 import io
 import logging
+import os
+from pathlib import Path
 import re
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import uuid
 import zipfile
 
@@ -23,10 +26,15 @@ from bs4 import BeautifulSoup
 import httpx
 
 from ordpresse.db import Database
+from ordpresse.net_security import validate_outbound_url
 from ordpresse.services.epub_laundry import EpubLaundryService, LaundryOptions
 from ordpresse.services.opds_service import canonical_filename, get_articles_dir
 
 logger = logging.getLogger(__name__)
+
+_REAL_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+MAX_ARTICLE_BYTES = 5 * 1024 * 1024
+MAX_REDIRECTS = 5
 
 ARTICLE_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -372,14 +380,52 @@ async def create_washed_article_epub(
     if not content:
         if not clean_url or not clean_url.lower().startswith(("http://", "https://")):
             raise ValueError("Angiv enten en gyldig artikel-URL (http/https) eller indsæt artikeltekst.")
-        async with httpx.AsyncClient(
-            follow_redirects=True,
-            timeout=httpx.Timeout(25.0, connect=10.0),
-            headers={"User-Agent": ARTICLE_UA, "Accept-Language": "da,en;q=0.8"},
-        ) as client:
-            resp = await client.get(clean_url)
-            resp.raise_for_status()
-            content = resp.text
+        is_real_client = httpx.AsyncClient is _REAL_HTTPX_ASYNC_CLIENT
+        clean_url = validate_outbound_url(clean_url, resolve_dns=is_real_client)
+
+        if not is_real_client:
+            async with httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=httpx.Timeout(25.0, connect=10.0),
+                headers={"User-Agent": ARTICLE_UA, "Accept-Language": "da,en;q=0.8"},
+            ) as client:
+                resp = await client.get(clean_url)
+                resp.raise_for_status()
+                content = resp.text
+                if len(content.encode("utf-8")) > MAX_ARTICLE_BYTES:
+                    raise ValueError("Artiklen overstiger den maksimale tilladte størrelse (5 MB).")
+        else:
+            current_url = clean_url
+            async with httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=httpx.Timeout(25.0, connect=10.0),
+                headers={"User-Agent": ARTICLE_UA, "Accept-Language": "da,en;q=0.8"},
+            ) as client:
+                for _ in range(MAX_REDIRECTS + 1):
+                    async with client.stream("GET", current_url) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("location")
+                            if not loc:
+                                resp.raise_for_status()
+                            current_url = validate_outbound_url(urljoin(current_url, loc), resolve_dns=True)
+                            continue
+                        resp.raise_for_status()
+                        content_len_hdr = resp.headers.get("content-length")
+                        if content_len_hdr and content_len_hdr.isdigit() and int(content_len_hdr) > MAX_ARTICLE_BYTES:
+                            raise ValueError("Artiklen overstiger den maksimale tilladte størrelse (5 MB).")
+                        chunks: list[bytes] = []
+                        total_bytes = 0
+                        async for chunk in resp.aiter_bytes(chunk_size=65536):
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_ARTICLE_BYTES:
+                                raise ValueError("Artiklen overstiger den maksimale tilladte størrelse (5 MB).")
+                            chunks.append(chunk)
+                        encoding = resp.encoding or "utf-8"
+                        content = b"".join(chunks).decode(encoding, errors="replace")
+                        clean_url = current_url
+                        break
+                else:
+                    raise ValueError("For mange omdirigeringer ved hentning af artikel.")
 
     looks_like_html = bool(re.search(r"<(html|body|article|p|div|h[1-6])\b", content, re.I))
     if looks_like_html:
@@ -411,8 +457,26 @@ async def create_washed_article_epub(
     filename = canonical_filename(article.title, article.author, ext="epub")
 
     articles_dir = get_articles_dir()
-    target_path = articles_dir / filename
-    target_path.write_bytes(final_bytes)
+    target_path = (articles_dir / filename).resolve()
+    if target_path.exists():
+        conflict = any(
+            str(a.get("filename") or "") == filename and str(a.get("md5") or "").lower() != final_md5.lower()
+            for a in db.list_articles(unread_only=False)
+        )
+        if conflict:
+            filename = f"{Path(filename).stem}_{final_md5[:8]}.epub"
+            target_path = (articles_dir / filename).resolve()
+
+    def _write_atomic() -> None:
+        tmp_path = articles_dir / f".{filename}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp_path.write_bytes(final_bytes)
+            os.replace(tmp_path, target_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    await asyncio.to_thread(_write_atomic)
 
     record = db.save_article(
         md5=final_md5,

@@ -4,6 +4,7 @@ import logging
 import re
 import time
 from typing import Dict, List, Optional
+from urllib.parse import quote
 from bs4 import BeautifulSoup
 import requests
 
@@ -107,6 +108,22 @@ class HistoricalScraper:
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": USER_AGENT})
         self.ods_scraper = ODSScraper(session=self.session)
+
+    def close(self) -> None:
+        if hasattr(self, "ods_scraper") and self.ods_scraper is not None:
+            self.ods_scraper.close()
+        if getattr(self, "session", None) is not None:
+            try:
+                self.session.close()
+            except Exception:
+                pass
+            self.session = None
+
+    def __enter__(self) -> "HistoricalScraper":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def fetch_word_definition(self, word: str, allow_remote: bool = True) -> Optional[dict]:
         """Fetch word definition via Cache -> Nordic 1800s -> Seed -> ODS -> Molbech -> NAOB chain."""
@@ -262,7 +279,7 @@ class HistoricalScraper:
 
     def _scrape_naob(self, word: str) -> Optional[dict]:
         """Scrape NAOB (Det Norske Akademis ordbok) for Dano-Norwegian 19th c. terms."""
-        url = f"{NAOB_BASE_URL}{word}"
+        url = f"{NAOB_BASE_URL}{quote(word, safe='')}"
         try:
             time.sleep(REQUEST_DELAY_SECONDS)
             resp = self.session.get(url, timeout=REQUEST_TIMEOUT)
@@ -305,10 +322,16 @@ class HistoricalScraper:
             if pos_elem:
                 raw_pos = pos_elem.get_text(" ", strip=True)
                 raw_pos = re.sub(r"\s+", " ", raw_pos).strip()
-                raw_pos = re.sub(rf"^{re.escape(headword_clean)}\s*", "", raw_pos, flags=re.IGNORECASE).strip()
-                raw_pos = re.sub(rf"^{re.escape(word)}\s*", "", raw_pos, flags=re.IGNORECASE).strip()
-                raw_pos = re.sub(re.escape(headword_clean), "", raw_pos, flags=re.IGNORECASE).strip()
-                raw_pos = re.sub(re.escape(word), "", raw_pos, flags=re.IGNORECASE).strip()
+                known_norm = {"sb. fk.", "sb. itk.", "sb.", "adj.", "vb.", "adv.", "præp.", "konj.", "pron.", "interj.", "talord"}
+                for hw_tok in (headword_clean, word.strip().lower()):
+                    if not hw_tok:
+                        continue
+                    low_pos = raw_pos.lower()
+                    if low_pos.startswith(hw_tok):
+                        rest = raw_pos[len(hw_tok):].strip()
+                        if rest and (raw_pos[len(hw_tok):len(hw_tok) + 1].isspace() or normalize_pos(rest) in known_norm):
+                            raw_pos = rest
+                    raw_pos = re.sub(rf"\b{re.escape(hw_tok)}\b", "", raw_pos, flags=re.IGNORECASE).strip()
                 pos = normalize_pos(raw_pos)
 
             # 4. Extract definitions using space separator and stripping SITATER remnants

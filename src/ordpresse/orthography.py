@@ -110,6 +110,9 @@ def _expand_parentheses(text: str) -> Set[str]:
     if "(" not in text or ")" not in text:
         return {text}
     parts = re.split(r"\(([^()]+)\)", text)
+    if (len(parts) // 2) > 4:
+        cleaned = re.sub(r"[()]", "", text).strip()
+        return {cleaned} if cleaned else set()
     forms = {""}
     for i, piece in enumerate(parts):
         if i % 2 == 0:
@@ -145,7 +148,7 @@ def sanitize_headword(raw_hw: str) -> tuple[str, Set[str]]:
     extra_synonyms: Set[str] = set()
 
     # Comma variants (e.g. 'dvæl, i. dvæle', 'ingensteds, intetsteds', 'kumpan, kumpen')
-    m_ref = re.match(r"^(.+?),\s*(?:i\.|se|jf\.)\s*(.+)$", raw, re.I)
+    m_ref = re.match(r"^(.+?),\s*(?:i\.|se\b|jf\.)\s*(.+)$", raw, re.I)
     if m_ref:
         alt_part = m_ref.group(1).strip()
         primary_part = m_ref.group(2).strip()
@@ -158,7 +161,7 @@ def sanitize_headword(raw_hw: str) -> tuple[str, Set[str]]:
             extra_synonyms.add(p)
 
     # Strip leading Roman numerals and homograph markers (unless ordinal like "1. g'er")
-    is_ordinal = bool(re.match(r"^\d+\.\s+[a-zæøåA-ZÆØÅ]('er|\b)", raw))
+    is_ordinal = bool(re.match(r"^\d+\.\s+[a-zæøåA-ZÆØÅ]'er\b", raw))
     if not is_ordinal:
         raw = re.sub(r"^(?:[iIvVxX]+(?:-[iIvVxX]+)?\.\s*|\d+\.\s+)", "", raw, flags=re.I).strip()
 
@@ -270,6 +273,13 @@ def is_redundant_genitive(form: str, headword: str, pos: Optional[str] = None) -
     if form_low == hw_low or form_low in GENITIVE_WHITELIST:
         return False
 
+    # Preserve passive verb forms ending in -s (e.g. "menes", "tjenes", "spises")
+    is_verb = bool(pos and any(p.strip().startswith("vb") for p in pos.split("/")))
+    if is_verb and form_low.endswith("s"):
+        base_v = form_low[:-1]
+        if base_v == hw_low or base_v == hw_low.replace("å", "aa") or base_v == hw_low.replace("aa", "å"):
+            return False
+
     # 2. Endings in ("ens", "enes", "ernes", "ets", "ers", "'s", "s'")
     # Skip if not headword.lower().endswith(form[-3:])
     for ending in GENITIVE_ENDINGS:
@@ -287,14 +297,11 @@ def is_redundant_genitive(form: str, headword: str, pos: Optional[str] = None) -
             or base == hw_low.replace("aa", "å")
         )
         if base_matches:
-            # If pos is explicitly known as a verb (e.g. "vb."), keep passive form (e.g. "spises")
-            if pos and any(p.strip().startswith("vb") for p in pos.split("/")):
-                return False
             # Otherwise (sb., None, empty), it is a redundant noun genitive (e.g. "abbeds", "bils", "gårds")
             return True
 
     if form_low.endswith("'") or form_low.endswith("'s"):
-        base = form_low.rstrip("'s").rstrip("'")
+        base = form_low[:-2] if form_low.endswith("'s") else form_low[:-1]
         if base == hw_low or base == hw_low.replace("å", "aa") or base == hw_low.replace("aa", "å"):
             return True
 

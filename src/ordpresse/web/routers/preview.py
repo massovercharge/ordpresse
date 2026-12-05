@@ -1,8 +1,12 @@
 """Router for dictionary lookup preview (Canonical 3-Layer E-Ink display)."""
 
+import html as html_lib
 import logging
+import re
 from typing import Optional
+from urllib.parse import urlsplit
 
+from bs4 import BeautifulSoup
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
@@ -17,6 +21,51 @@ from ordpresse.sources.nordic_1800s import get_nordic_1800s_entry
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_DANGEROUS_TAGS = {
+    "script",
+    "style",
+    "iframe",
+    "object",
+    "embed",
+    "form",
+    "input",
+    "button",
+    "textarea",
+    "svg",
+    "math",
+    "link",
+    "meta",
+    "base",
+}
+_DANGEROUS_STYLE_RE = re.compile(r"(expression\s*\(|url\s*\(|javascript:|vbscript:|-moz-binding)", re.IGNORECASE)
+
+
+def sanitize_dictionary_html(raw_html: str) -> str:
+    """Strip executable tags, event handlers, and unsafe URI schemes from dictionary HTML."""
+    if not raw_html:
+        return ""
+    soup = BeautifulSoup(raw_html, "html.parser")
+    for tag in soup.find_all(_DANGEROUS_TAGS):
+        tag.decompose()
+    for tag in soup.find_all(True):
+        attrs = dict(tag.attrs)
+        for attr_name, attr_val in attrs.items():
+            lower_attr = attr_name.lower()
+            if lower_attr.startswith("on"):
+                del tag.attrs[attr_name]
+                continue
+            if lower_attr in ("href", "src", "action", "formaction", "xlink:href"):
+                val_str = " ".join(attr_val) if isinstance(attr_val, list) else str(attr_val)
+                scheme = (urlsplit(val_str.strip()).scheme or "").lower()
+                if scheme not in ("http", "https"):
+                    del tag.attrs[attr_name]
+                continue
+            if lower_attr == "style":
+                val_str = " ".join(attr_val) if isinstance(attr_val, list) else str(attr_val)
+                if _DANGEROUS_STYLE_RE.search(val_str):
+                    del tag.attrs[attr_name]
+    return str(soup)
 
 
 @router.get("/api/preview")
@@ -39,6 +88,7 @@ def preview_lookup(request: Request, q: str, format: Optional[str] = None):
             entry = reader.lookup_entry(word)
             if entry:
                 hw, html = entry
+                html = sanitize_dictionary_html(html)
                 if format == "html":
                     return HTMLResponse(content=html)
                 resolution = f"Bøjningsopslag: {q} → {hw}" if q.strip().lower() != hw.strip().lower() else f"Direkte opslag: {hw}"
@@ -56,7 +106,7 @@ def preview_lookup(request: Request, q: str, format: Optional[str] = None):
     # 2. Fallback to curated Nordic 1800s vocabulary (35+ Moberg and 19th c. terms)
     nordic = get_nordic_1800s_entry(word)
     if nordic:
-        html = render_canonical_html(nordic)
+        html = sanitize_dictionary_html(render_canonical_html(nordic))
         if format == "html":
             return HTMLResponse(content=html)
         resolution = f"Bøjningsopslag: {q} → {nordic.headword}" if q.strip().lower() != nordic.headword.strip().lower() else f"Direkte opslag: {nordic.headword}"
@@ -99,7 +149,7 @@ def preview_lookup(request: Request, q: str, format: Optional[str] = None):
                 modern_senses=modern_senses,
                 sources_used=["COR-SEM"],
             )
-            html = render_canonical_html(canonical)
+            html = sanitize_dictionary_html(render_canonical_html(canonical))
             if format == "html":
                 return HTMLResponse(content=html)
             resolution = f"Bøjningsopslag: {q} → {lemma}" if q.strip().lower() != lemma.strip().lower() else f"Direkte opslag: {lemma}"
@@ -115,7 +165,7 @@ def preview_lookup(request: Request, q: str, format: Optional[str] = None):
     # 4. Fallback to morphological compound synthesis (dernedefra, uefterrettelig)
     synth = synthesize_compound_entry(word, db)
     if synth:
-        html = render_canonical_html(synth)
+        html = sanitize_dictionary_html(render_canonical_html(synth))
         if format == "html":
             return HTMLResponse(content=html)
         resolution = f"Morfologisk opslag: {q} → {synth.headword}" if q.strip().lower() != synth.headword.strip().lower() else f"Direkte opslag: {synth.headword}"
@@ -132,7 +182,7 @@ def preview_lookup(request: Request, q: str, format: Optional[str] = None):
     scraper = HistoricalScraper(db)
     res = scraper.fetch_word_definition(word, allow_remote=True)
     if res:
-        html = res["html_content"]
+        html = sanitize_dictionary_html(res["html_content"])
         if format == "html":
             return HTMLResponse(content=html)
         resolution = f"Opslag ({res.get('source', 'ODS')}): {res['headword']}"
@@ -145,7 +195,8 @@ def preview_lookup(request: Request, q: str, format: Optional[str] = None):
             "resolution": resolution,
         }
 
-    fallback_html = f"<div style='color:#666;font-style:italic;'>Ingen definition fundet for »{q}«.</div>"
+    safe_q = html_lib.escape(q, quote=True)
+    fallback_html = f"<div style='color:#666;font-style:italic;'>Ingen definition fundet for »{safe_q}«.</div>"
     if format == "html":
         return HTMLResponse(content=fallback_html)
     return {

@@ -2,12 +2,42 @@
 
 from collections import Counter
 import io
-from pathlib import Path
+import logging
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO, List, Set, Union
 import zipfile
 from bs4 import BeautifulSoup
 
 from ordpresse.orthography import extract_word_tokens, sanitize_text
+
+logger = logging.getLogger(__name__)
+
+MAX_ZIP_ENTRIES = 2000
+MAX_ENTRY_BYTES = 10 * 1024 * 1024
+MAX_TOTAL_BYTES = 100 * 1024 * 1024
+
+
+def _is_safe_member_name(name: str) -> bool:
+    if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+        return False
+    return ".." not in PurePosixPath(name).parts
+
+
+def _read_bounded_member(zf: zipfile.ZipFile, item: zipfile.ZipInfo, max_bytes: int) -> bytes:
+    if item.file_size > max_bytes:
+        raise ValueError(f"ZIP-entry '{item.filename}' overstiger maksgrænsen ({max_bytes} bytes).")
+    chunks: List[bytes] = []
+    total = 0
+    with zf.open(item, "r") as fp:
+        while True:
+            chunk = fp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"ZIP-entry '{item.filename}' overstiger dekomprimeringsgrænsen ({max_bytes} bytes).")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class EpubScanner:
@@ -28,12 +58,24 @@ class EpubScanner:
         tokens_counter: Counter = Counter()
 
         try:
-            for item in zf.infolist():
+            infolist = zf.infolist()
+            if len(infolist) > MAX_ZIP_ENTRIES:
+                raise ValueError(f"EPUB indeholder for mange filer ({len(infolist)} > {MAX_ZIP_ENTRIES}).")
+
+            total_read_bytes = 0
+            for item in infolist:
+                if item.is_dir() or not _is_safe_member_name(item.filename):
+                    continue
                 filename = item.filename.lower()
+                if filename.startswith("meta-inf/"):
+                    continue
                 # Process HTML, XHTML, XML content files
-                if filename.endswith((".xhtml", ".html", ".htm", ".xml")) and not filename.endswith("container.xml"):
+                if filename.endswith((".xhtml", ".html", ".htm", ".xml")):
+                    content_bytes = _read_bounded_member(zf, item, MAX_ENTRY_BYTES)
+                    total_read_bytes += len(content_bytes)
+                    if total_read_bytes > MAX_TOTAL_BYTES:
+                        raise ValueError("EPUB overstiger maksgrænsen for samlet tekstindhold.")
                     try:
-                        content_bytes = zf.read(item)
                         # Try decoding utf-8
                         try:
                             html_text = content_bytes.decode("utf-8")
@@ -50,7 +92,8 @@ class EpubScanner:
                         # Extract tokens using orthography sanitization rules
                         file_tokens = extract_word_tokens(raw_text)
                         tokens_counter.update(file_tokens)
-                    except Exception:
+                    except Exception as exc:
+                        logger.warning(f"Kunne ikke scanne EPUB-entry '{item.filename}': {exc}")
                         continue
         finally:
             zf.close()

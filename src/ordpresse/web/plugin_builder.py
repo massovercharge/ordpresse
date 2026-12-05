@@ -4,6 +4,8 @@ import io
 import re
 import zipfile
 
+from ordpresse.config import get_public_url
+
 PLUGIN_VERSION = "1.6.0"
 PLUGIN_RELEASE_NOTES = "Ny v1.6.0: Fuld Pakke- & Patch-Manager direkte på e-ink ([||] Deaktiver, [>] Aktiver, [×] Afinstaller), KOReader User Patches (patches/), samt 1-kliks Læse-Synk, Højdepunkter/Glosebog, Web-til-EPUB og Project: Title."
 
@@ -101,27 +103,16 @@ function Bridge:request(opts)
     if block_timeout < base_timeout then block_timeout = base_timeout end
     local total_timeout = block_timeout + 15
 
+    local is_https = req_url:sub(1, 8) == "https://"
     local request_fn = http.request
-    if req_url:sub(1, 8) == "https://" and ok_https and https then
+    if is_https then
+        if not ok_https or not https then
+            return false, nil, "tls_unavailable", ""
+        end
         https.TIMEOUT = block_timeout
         request_fn = https.request
     else
         http.TIMEOUT = block_timeout
-    end
-
-    local resp_body = {}
-    local sink
-    if ok_su and socketutil and socketutil.table_sink then
-        sink = socketutil.table_sink(resp_body)
-    else
-        sink = ltn12.sink.table(resp_body)
-    end
-
-    local source = nil
-    local content_length = nil
-    if body and type(body) == "string" and #body > 0 then
-        source = ltn12.source.string(body)
-        content_length = tostring(#body)
     end
 
     local headers = {
@@ -130,8 +121,9 @@ function Bridge:request(opts)
         ["User-Agent"] = "KOReader-Ordpresse-Bridge/" .. self.version,
         ["Connection"] = "close",
     }
-    if content_length then
-        headers["Content-Length"] = content_length
+    local has_body = body and type(body) == "string" and #body > 0
+    if has_body then
+        headers["Content-Length"] = tostring(#body)
         headers["Content-Type"] = opts.content_type or "application/json"
     end
     if opts.headers and type(opts.headers) == "table" then
@@ -141,18 +133,35 @@ function Bridge:request(opts)
     end
 
     local function doAttempt()
+        local resp_body = {}
+        local sink
+        if ok_su and socketutil and socketutil.table_sink then
+            sink = socketutil.table_sink(resp_body)
+        else
+            sink = ltn12.sink.table(resp_body)
+        end
+
+        local source = nil
+        if has_body then
+            source = ltn12.source.string(body)
+        end
+
         if ok_su and socketutil and socketutil.set_timeout then
             pcall(socketutil.set_timeout, socketutil, block_timeout, total_timeout)
         end
 
         local ok, res, code_or_err = pcall(function()
-            return request_fn({
+            local req_tbl = {
                 url = req_url,
                 method = method,
                 headers = headers,
                 source = source,
                 sink = sink,
-            })
+            }
+            if is_https then
+                req_tbl.verify = "peer"
+            end
+            return request_fn(req_tbl)
         end)
 
         if ok_su and socketutil and socketutil.reset_timeout then
@@ -234,6 +243,40 @@ function Bridge:apiCall(action, params, callback, options)
 
             if callback then callback(data, nil) end
         end)
+    end)
+end
+
+function Bridge:maybeDisableWifi()
+    if not G_reader_settings or not G_reader_settings.isTrue then return false end
+    if not G_reader_settings:isTrue("ordpresse_auto_disable_wifi") then return false end
+    if NetworkMgr and NetworkMgr.disableWifi then
+        pcall(NetworkMgr.disableWifi, NetworkMgr)
+        return true
+    elseif NetworkMgr and NetworkMgr.turnOffWifi then
+        pcall(NetworkMgr.turnOffWifi, NetworkMgr)
+        return true
+    end
+    return false
+end
+
+function Bridge:runAsync(loading_text, work_fn, done_fn)
+    local loading = nil
+    if loading_text and loading_text ~= "" then
+        loading = InfoMessage:new{ text = loading_text }
+        UIManager:show(loading)
+    end
+    UIManager:scheduleIn(0.05, function()
+        local ok_work, a, b, c = pcall(work_fn)
+        if loading then
+            pcall(function() UIManager:close(loading) end)
+        end
+        if done_fn then
+            if ok_work then
+                done_fn(a, b, c)
+            else
+                done_fn(false, a, nil)
+            end
+        end
     end)
 end
 
@@ -436,6 +479,47 @@ function Ordpresse:init()
         self.ui.menu:registerToMainMenu(self)
     end
     self:registerHooks()
+    self:onDispatcherRegisterActions()
+end
+
+function Ordpresse:onDispatcherRegisterActions()
+    if self._dispatcher_registered then return end
+    local ok_disp, Dispatcher = pcall(require, "dispatcher")
+    if not ok_disp or not Dispatcher or not Dispatcher.registerAction then return end
+    self._dispatcher_registered = true
+    pcall(Dispatcher.registerAction, Dispatcher, "ordpresse_lookup_manual", {
+        category = "none",
+        event = "OrdpresseLookup",
+        title = _("Ordpresse: Manuelt ordopslag"),
+        general = true,
+    })
+    pcall(Dispatcher.registerAction, Dispatcher, "ordpresse_open_store", {
+        category = "none",
+        event = "OrdpresseStore",
+        title = _("Ordpresse: Åbn Butik"),
+        general = true,
+    })
+    pcall(Dispatcher.registerAction, Dispatcher, "ordpresse_diagnostics", {
+        category = "none",
+        event = "OrdpresseStatus",
+        title = _("Ordpresse: Systemstatus & Diagnostik"),
+        general = true,
+    })
+end
+
+function Ordpresse:onOrdpresseLookup()
+    self:showManualLookupDialog()
+    return true
+end
+
+function Ordpresse:onOrdpresseStore()
+    self:openPluginStore()
+    return true
+end
+
+function Ordpresse:onOrdpresseStatus()
+    self:showDiagnosticsDialog()
+    return true
 end
 
 function Ordpresse:onReaderReady()
@@ -523,35 +607,72 @@ function Ordpresse:onDictButtonsReady(dict_popup, buttons)
 end
 
 function Ordpresse:addToMainMenu(menu_items)
-    menu_items.ordpresse_online = {
-        text = _("[Ord] Ordpresse Online Opslag"),
+    menu_items.ordpresse_hub = {
+        text = _("Den Danske Ordpresse"),
         sorting_hint = "more_tools",
-        callback = function()
-            self:showManualLookupDialog()
-        end,
+        sub_item_table = {
+            {
+                text = _("[Ord] Manuelt ordopslag"),
+                callback = function()
+                    self:showManualLookupDialog()
+                end,
+            },
+            {
+                text = _("[Butik] Ordpresse Butik (Plugins & Ressourcer)"),
+                callback = function()
+                    self:openPluginStore()
+                end,
+            },
+            {
+                text = _("[OPDS] Forbind OPDS Bogkatalog"),
+                callback = function()
+                    local ok, msg = self:setupOpdsCatalog()
+                    UIManager:show(InfoMessage:new{ text = msg })
+                end,
+            },
+            {
+                text = _("[↻] Søg efter opdateringer"),
+                callback = function()
+                    self:checkForUpdates(true)
+                end,
+            },
+            {
+                text = _("[i] Systemstatus & Diagnostik"),
+                callback = function()
+                    self:showDiagnosticsDialog()
+                end,
+            },
+            {
+                text = _("Sluk Wi-Fi automatisk efter synkronisering"),
+                checked_func = function()
+                    return G_reader_settings and G_reader_settings.isTrue
+                        and G_reader_settings:isTrue("ordpresse_auto_disable_wifi") or false
+                end,
+                callback = function()
+                    if G_reader_settings and G_reader_settings.flipNilOrFalse then
+                        G_reader_settings:flipNilOrFalse("ordpresse_auto_disable_wifi")
+                    elseif G_reader_settings and G_reader_settings.saveSetting then
+                        local cur = G_reader_settings.isTrue and G_reader_settings:isTrue("ordpresse_auto_disable_wifi")
+                        G_reader_settings:saveSetting("ordpresse_auto_disable_wifi", not cur)
+                    end
+                end,
+            },
+        },
     }
-    menu_items.ordpresse_opds = {
-        text = _("[OPDS] Ordpresse: Forbind OPDS Bogkatalog"),
-        sorting_hint = "more_tools",
-        callback = function()
-            local ok, msg = self:setupOpdsCatalog()
-            UIManager:show(InfoMessage:new{ text = msg })
-        end,
-    }
-    menu_items.ordpresse_update = {
-        text = _("[↻] Ordpresse: Søg efter opdateringer"),
-        sorting_hint = "more_tools",
-        callback = function()
-            self:checkForUpdates(true)
-        end,
-    }
-    menu_items.ordpresse_store = {
-        text = _("[Butik] Ordpresse Butik (Plugins & Ressourcer)"),
-        sorting_hint = "more_tools",
-        callback = function()
-            self:openPluginStore()
-        end,
-    }
+end
+
+local function isOrdpresseOpdsEntry(entry, expected_base_url)
+    if type(entry) ~= "table" then return false end
+    if (entry.title and entry.title:find("Ordpresse")) or (entry.name and entry.name:find("Ordpresse")) then
+        return true
+    end
+    if type(expected_base_url) == "string" and expected_base_url ~= "" and type(entry.url) == "string" then
+        local normalized_base = expected_base_url:gsub("/+$", "")
+        if entry.url:find(normalized_base .. "/opds", 1, true) then
+            return true
+        end
+    end
+    return false
 end
 
 function Ordpresse:setupOpdsCatalog()
@@ -601,7 +722,7 @@ function Ordpresse:setupOpdsCatalog()
             local servers = opds_settings:readSetting("servers") or {}
             local s_found = false
             for idx, s in ipairs(servers) do
-                if (s.title and s.title:find("Ordpresse")) or (s.name and s.name:find("Ordpresse")) or (s.url and s.url:find("/opds")) then
+                if isOrdpresseOpdsEntry(s, base_url) then
                     servers[idx] = opds_entry
                     s_found = true
                     break
@@ -616,7 +737,7 @@ function Ordpresse:setupOpdsCatalog()
             local catalogs = opds_settings:readSetting("catalogs") or {}
             local c_found = false
             for idx, s in ipairs(catalogs) do
-                if (s.title and s.title:find("Ordpresse")) or (s.name and s.name:find("Ordpresse")) or (s.url and s.url:find("/opds")) then
+                if isOrdpresseOpdsEntry(s, base_url) then
                     catalogs[idx] = opds_entry
                     c_found = true
                     break
@@ -636,7 +757,7 @@ function Ordpresse:setupOpdsCatalog()
         local servers = G_reader_settings:readSetting("opds_servers") or {}
         local existing_idx = nil
         for idx, s in ipairs(servers) do
-            if (s.title and s.title:find("Ordpresse")) or (s.name and s.name:find("Ordpresse")) or (s.url and s.url:find("/opds")) then
+            if isOrdpresseOpdsEntry(s, base_url) then
                 existing_idx = idx
                 break
             end
@@ -738,14 +859,17 @@ function Ordpresse:httpGet(req_url, timeout_override)
     if block_timeout < base_timeout then block_timeout = base_timeout end
     local total_timeout = block_timeout + 15
 
-    http.TIMEOUT = block_timeout
+    local is_https = req_url:sub(1, 8) == "https://"
     local request_fn = http.request
-    if req_url:sub(1, 8) == "https://" then
+    if is_https then
         local ok_https, https = pcall(require, "ssl.https")
-        if ok_https and https then
-            https.TIMEOUT = block_timeout
-            request_fn = https.request
+        if not ok_https or not https then
+            return false, nil, "tls_unavailable", ""
         end
+        https.TIMEOUT = block_timeout
+        request_fn = https.request
+    else
+        http.TIMEOUT = block_timeout
     end
 
     local ok_su, socketutil = pcall(require, "socketutil")
@@ -763,7 +887,7 @@ function Ordpresse:httpGet(req_url, timeout_override)
         end
 
         local ok, res, code_or_err = pcall(function()
-            return request_fn({
+            local req_tbl = {
                 url = req_url,
                 method = "GET",
                 headers = {
@@ -773,7 +897,11 @@ function Ordpresse:httpGet(req_url, timeout_override)
                     ["Connection"] = "close",
                 },
                 sink = sink,
-            })
+            }
+            if is_https then
+                req_tbl.verify = "peer"
+            end
+            return request_fn(req_tbl)
         end)
 
         if ok_su and socketutil and socketutil.reset_timeout then
@@ -799,23 +927,280 @@ function Ordpresse:lookupInEmbeddedBookCache(doc_path, word_lower)
         self.book_lexcache = {}
         local ok, arc = pcall(function() return Archiver.Reader:new() end)
         if ok and arc and arc.open and arc:open(doc_path) then
-            for entry in arc:iter() do
-                if entry.path == "META-INF/ordpresse_lexcache.json" then
-                    local raw = arc:extractToMemory(entry.index)
-                    local dec_ok, parsed = pcall(json.decode, raw)
-                    if dec_ok and type(parsed) == "table" then
-                        self.book_lexcache = parsed
+            pcall(function()
+                for entry in arc:iterate() do
+                    if entry and entry.path == "META-INF/ordpresse_lexcache.json" then
+                        local raw = arc:extractToMemory(entry.path)
+                        if type(raw) == "string" and #raw > 0 then
+                            local dec_ok, parsed = pcall(json.decode, raw)
+                            if dec_ok and type(parsed) == "table" then
+                                self.book_lexcache = parsed
+                            end
+                        end
+                        break
                     end
-                    break
                 end
-            end
-            arc:close()
+            end)
+            pcall(arc.close, arc)
         end
     end
     return self.book_lexcache and self.book_lexcache[word_lower] or nil
 end
 
-function Ordpresse:performLookup(raw_word)
+local DICT_CACHE_MAX = 400
+
+local function readFileSafe(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local content = f:read("*a")
+    f:close()
+    return content
+end
+
+function Ordpresse:getLocalDictCachePath()
+    local data_dir = (ok_ds and DataStorage and DataStorage.getDataDir) and DataStorage:getDataDir() or "."
+    local cache_dir = data_dir .. "/cache"
+    ensureDir(cache_dir)
+    return cache_dir .. "/ordpresse_dict_cache.json"
+end
+
+function Ordpresse:loadLocalDictCache()
+    local raw = readFileSafe(self:getLocalDictCachePath())
+    if raw and raw ~= "" then
+        local ok_dec, data = pcall(json.decode, raw)
+        if ok_dec and type(data) == "table" and type(data.entries) == "table" and type(data.order) == "table" then
+            return data
+        end
+    end
+    return { order = {}, entries = {} }
+end
+
+function Ordpresse:getLocalDictCache(word_lower)
+    if not word_lower or word_lower == "" then return nil end
+    local cache = self:loadLocalDictCache()
+    return cache.entries and cache.entries[word_lower] or nil
+end
+
+function Ordpresse:saveLocalDictCache(word_lower, word_orig, text)
+    if not word_lower or word_lower == "" or not text or text == "" then return end
+    local cache = self:loadLocalDictCache()
+    local new_order = {}
+    for _, k in ipairs(cache.order) do
+        if k ~= word_lower then
+            table.insert(new_order, k)
+        end
+    end
+    table.insert(new_order, word_lower)
+    while #new_order > DICT_CACHE_MAX do
+        local oldest = table.remove(new_order, 1)
+        if oldest then cache.entries[oldest] = nil end
+    end
+    cache.order = new_order
+    cache.entries[word_lower] = {
+        word = word_orig,
+        text = text,
+        ts = os.time(),
+    }
+    local ok_enc, encoded = pcall(json.encode, cache)
+    if ok_enc and type(encoded) == "string" then
+        pcall(writeFileAtomic, self:getLocalDictCachePath(), encoded)
+    end
+end
+
+function Ordpresse:saveWordToVocabBuilder(word)
+    word = cleanWord(word)
+    if word == "" then
+        UIManager:show(InfoMessage:new{ text = _("Intet ord at gemme.") })
+        return false
+    end
+
+    if self.ui and self.ui.vocabbuilder and self.ui.vocabbuilder.addWord then
+        local ok_vb = pcall(function() self.ui.vocabbuilder:addWord(word) end)
+        if ok_vb then
+            UIManager:show(InfoMessage:new{ text = _("[✓] Gemt i Glosebog: ") .. word, timeout = 2 })
+            return true
+        end
+    end
+
+    local ok_sql, SQ3 = pcall(require, "lua-ljsqlite3/init")
+    if not ok_sql or not SQ3 then
+        UIManager:show(InfoMessage:new{ text = _("Glosebog (SQLite) er ikke tilgængelig.") })
+        return false
+    end
+    local settings_dir = (ok_ds and DataStorage and DataStorage.getSettingsDir) and DataStorage:getSettingsDir() or "./settings"
+    ensureDir(settings_dir)
+    local db_path = settings_dir .. "/vocabulary_builder.sqlite3"
+    local ok_open, conn = pcall(SQ3.open, db_path)
+    if not ok_open or not conn then
+        UIManager:show(InfoMessage:new{ text = _("Kunne ikke åbne Glosebog-databasen.") })
+        return false
+    end
+
+    local book_title = "Ordpresse Opslag"
+    if self.ui and self.ui.doc_props then
+        book_title = self.ui.doc_props.display_title or self.ui.doc_props.title or book_title
+    end
+    local now = os.time()
+    local saved = false
+    pcall(function()
+        conn:exec([[
+            CREATE TABLE IF NOT EXISTS book_title (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT UNIQUE);
+            CREATE TABLE IF NOT EXISTS vocabulary (
+                word TEXT PRIMARY KEY,
+                title_id INTEGER,
+                create_time INTEGER,
+                review_time INTEGER,
+                due_time INTEGER,
+                review_count INTEGER DEFAULT 0,
+                streak_count INTEGER DEFAULT 0,
+                prev_context TEXT DEFAULT '',
+                next_context TEXT DEFAULT ''
+            );
+        ]])
+        local ins_b = conn:prepare("INSERT OR IGNORE INTO book_title (title) VALUES (?)")
+        if ins_b then ins_b:bind(book_title); ins_b:step(); ins_b:close() end
+        local sel_b = conn:prepare("SELECT id FROM book_title WHERE title = ?")
+        local title_id = 1
+        if sel_b then
+            sel_b:bind(book_title)
+            local r = sel_b:step()
+            if r and r[1] then title_id = tonumber(r[1]) or 1 end
+            sel_b:close()
+        end
+        local ins_w = conn:prepare([[
+            INSERT OR IGNORE INTO vocabulary (word, title_id, create_time, review_time, due_time, review_count, streak_count, prev_context, next_context)
+            VALUES (?, ?, ?, ?, ?, 0, 0, '', '')
+        ]])
+        if ins_w then
+            ins_w:bind(word, title_id, now, now, now)
+            ins_w:step()
+            ins_w:close()
+            saved = true
+        end
+    end)
+    pcall(conn.close, conn)
+
+    if saved then
+        UIManager:show(InfoMessage:new{ text = _("[✓] Gemt i Glosebog: ") .. word, timeout = 2 })
+    else
+        UIManager:show(InfoMessage:new{ text = _("Kunne ikke gemme ordet i Glosebogen.") })
+    end
+    return saved
+end
+
+function Ordpresse:showLookupResult(word, title, text, opts)
+    opts = opts or {}
+    local viewer
+    local action_row = {
+        {
+            text = _("[+] Gem i Glosebog"),
+            callback = function()
+                self:saveWordToVocabBuilder(word)
+            end,
+        },
+        {
+            text = _("[Ord] Slå andet ord op"),
+            callback = function()
+                closeWidgetSafe(viewer)
+                self:showManualLookupDialog()
+            end,
+        },
+        {
+            text = _("[↻] Opdater"),
+            callback = function()
+                closeWidgetSafe(viewer)
+                self:performLookup(word, true)
+            end,
+        },
+    }
+    viewer = TextViewer:new{
+        title = title,
+        text = text,
+        buttons_table = { action_row },
+    }
+    UIManager:show(viewer)
+end
+
+function Ordpresse:showDiagnosticsDialog()
+    local endpoint = config.endpoint_url or ""
+    local api_key = config.api_key or ""
+    local bridge = package.loaded["ordpresse.bridge"]
+    if bridge and bridge.getConfig then
+        local bcfg = bridge:getConfig()
+        if bcfg and bcfg.endpoint_url and bcfg.endpoint_url ~= "" then
+            endpoint = bcfg.endpoint_url
+            api_key = bcfg.api_key or api_key
+        end
+    end
+
+    local tls_status = (endpoint:sub(1, 8) == "https://") and "HTTPS (TLS verify=peer)"
+        or ((endpoint:sub(1, 7) == "http://") and "HTTP (lokalt netværk)" or "Ikke konfigureret")
+
+    local cache = self:loadLocalDictCache()
+    local cache_count = #(cache.order or {})
+
+    local settings_dir = (ok_ds and DataStorage and DataStorage.getSettingsDir) and DataStorage:getSettingsDir() or "./settings"
+    local sync_pending = 0
+    local raw_sq = readFileSafe(settings_dir .. "/ordpresse_sync_queue.json")
+    if raw_sq then
+        local ok_d, arr = pcall(json.decode, raw_sq)
+        if ok_d and type(arr) == "table" then sync_pending = #arr end
+    end
+    local udklip_pending = (readFileSafe(settings_dir .. "/ordpresse_udklip_pending.json") ~= nil) and "Ja" or "Nej"
+
+    local articles_pending = 0
+    local data_dir = (ok_ds and DataStorage and DataStorage.getDataDir) and DataStorage:getDataDir() or "."
+    local raw_art = readFileSafe(data_dir .. "/Artikler/.ordpresse_articles_index.json")
+    if raw_art then
+        local ok_a, idx = pcall(json.decode, raw_art)
+        if ok_a and type(idx) == "table" then
+            for _, entry in pairs(idx) do
+                if type(entry) == "table" and entry.pending_read then
+                    articles_pending = articles_pending + 1
+                end
+            end
+        end
+    end
+
+    local ping_str = "Ikke testet (offline)"
+    if endpoint ~= "" and (not NetworkMgr or not NetworkMgr.isConnected or NetworkMgr:isConnected()) then
+        local t0 = socket.gettime and socket.gettime() or os.clock()
+        local ok, res, code = self:httpGet(endpoint .. "?action=check_update", 5)
+        local t1 = socket.gettime and socket.gettime() or os.clock()
+        local ms = math.floor((t1 - t0) * 1000)
+        if ok and res and code == 200 then
+            ping_str = "OK (" .. tostring(ms) .. " ms)"
+        else
+            ping_str = "Fejl (" .. tostring(code or "timeout") .. ", " .. tostring(ms) .. " ms)"
+        end
+    end
+
+    local auto_wifi = (G_reader_settings and G_reader_settings.isTrue and G_reader_settings:isTrue("ordpresse_auto_disable_wifi"))
+        and "Aktiveret" or "Deaktiveret"
+
+    local lines = {
+        "Den Danske Ordpresse — Systemstatus & Diagnostik",
+        string.rep("─", 32),
+        "Plugin-version: v" .. PLUGIN_VERSION,
+        "Enhedsnavn: " .. tostring(config.device_name or "KOReader"),
+        "Server-adresse: " .. (endpoint ~= "" and endpoint or "(mangler)"),
+        "Forbindelse / TLS: " .. tls_status,
+        "API-nøgle: " .. (api_key ~= "" and "Konfigureret" or "Mangler!"),
+        "Server-ping: " .. ping_str,
+        "",
+        "Lokal ordbogscache: " .. tostring(cache_count) .. " / " .. tostring(DICT_CACHE_MAX) .. " ord",
+        "Ventende læsestatus (KoSync): " .. tostring(sync_pending),
+        "Ventende udklipssync: " .. udklip_pending,
+        "Ventende læst-markeringer (Avisen): " .. tostring(articles_pending),
+        "Sluk Wi-Fi efter sync: " .. auto_wifi,
+    }
+    UIManager:show(TextViewer:new{
+        title = _("[i] Ordpresse Diagnostik"),
+        text = table.concat(lines, "\\n"),
+    })
+end
+
+function Ordpresse:performLookup(raw_word, force_online)
     local word = cleanWord(raw_word)
     if word == "" then
         UIManager:show(InfoMessage:new{ text = _("Intet ord valgt.") })
@@ -823,16 +1208,32 @@ function Ordpresse:performLookup(raw_word)
     end
 
     -- Trin 0: Hurtigt offline-opslag i bogens indlejrede ordbogscache (0 ms, intet Wi-Fi nødvendigt)
-    if self.ui and self.ui.document and self.ui.document.file then
+    if not force_online and self.ui and self.ui.document and self.ui.document.file then
         local cached = self:lookupInEmbeddedBookCache(self.ui.document.file, word:lower())
         if cached then
             local def_txt = cached.definition or cached.display_text or ""
             local pos_str = cached.pos and (" (" .. cached.pos .. ")") or ""
             local src_str = cached.source and ("\\n\\n[Kilde: " .. cached.source .. " — Offline Bogcache]") or ""
-            UIManager:show(TextViewer:new{
-                title = _("Den Danske Ordpresse (Offline Bogcache): ") .. (cached.headword or word),
-                text = (cached.headword or word) .. pos_str .. "\\n\\n" .. def_txt .. src_str,
-            })
+            self:showLookupResult(
+                cached.headword or word,
+                _("Den Danske Ordpresse (Offline Bogcache): ") .. (cached.headword or word),
+                (cached.headword or word) .. pos_str .. "\\n\\n" .. def_txt .. src_str,
+                { source = "embedded" }
+            )
+            return
+        end
+    end
+
+    -- Trin 1: Enhedslokal vedvarende ordbogscache (hurtigst ved gentagne opslag & offline)
+    if not force_online then
+        local local_hit = self:getLocalDictCache(word:lower())
+        if local_hit and local_hit.text and local_hit.text ~= "" then
+            self:showLookupResult(
+                local_hit.word or word,
+                _("Den Danske Ordpresse (Lokal Cache): ") .. (local_hit.word or word),
+                local_hit.text,
+                { source = "local_cache" }
+            )
             return
         end
     end
@@ -843,7 +1244,7 @@ function Ordpresse:performLookup(raw_word)
     end
 
     if NetworkMgr and NetworkMgr.willRerunWhenOnline then
-        if NetworkMgr:willRerunWhenOnline(function() self:performLookup(word) end) then
+        if NetworkMgr:willRerunWhenOnline(function() self:performLookup(word, force_online) end) then
             return
         end
     end
@@ -883,10 +1284,13 @@ function Ordpresse:performLookup(raw_word)
             text = self:formatFallback(parsed)
         end
 
-        UIManager:show(TextViewer:new{
-            title = _("Den Danske Ordpresse: ") .. word,
-            text = text,
-        })
+        self:saveLocalDictCache(word:lower(), word, text)
+        self:showLookupResult(
+            word,
+            _("Den Danske Ordpresse: ") .. word,
+            text,
+            { source = "online" }
+        )
     end)
 end
 
@@ -999,6 +1403,19 @@ function Ordpresse:downloadAndApplyUpdate(target_version)
             return
         end
 
+        if type(data.sha256) == "string" and #data.sha256 == 64 then
+            local ok_sha, sha2 = pcall(require, "ffi/sha2")
+            if ok_sha and sha2 and type(sha2.sha256) == "function" then
+                local ok_h, actual_hash = pcall(sha2.sha256, data.main_lua)
+                if not ok_h or type(actual_hash) ~= "string" or actual_hash:lower() ~= data.sha256:lower() then
+                    UIManager:show(InfoMessage:new{
+                        text = _("Opdateringspakke fejlede SHA-256 integritetstjek og blev afvist."),
+                    })
+                    return
+                end
+            end
+        end
+
         local base_dir = getPluginDir(self)
         local file_path = base_dir .. "main.lua"
 
@@ -1058,12 +1475,19 @@ end
 -- [Butik] Pakke-inspektion, Versions-tjek og Mappe-routing
 -- ===================================================================
 
+local ALLOWED_PKG_DIRS = {
+    ["plugins"] = true,
+    ["patches"] = true,
+    ["fonts"] = true,
+    ["data/hyph"] = true,
+}
+
 local function findPackageDest(item)
     local data_dir = (ok_ds and DataStorage and DataStorage.getDataDir) and DataStorage:getDataDir() or "./"
     local cat = item.category or "utility"
     local target_type = item.target_type or item.pkg_type or (cat == "patch" and "patch" or (cat == "resources" and "font" or "plugin"))
     local rel_dir = item.target_dir
-    if not rel_dir or rel_dir == "" then
+    if not rel_dir or not ALLOWED_PKG_DIRS[rel_dir] then
         if target_type == "patch" then
             rel_dir = "patches"
         elseif target_type == "font" then
@@ -1074,7 +1498,11 @@ local function findPackageDest(item)
             rel_dir = "plugins"
         end
     end
-    local safe_name = (item.target_name or item.koplugin_name or item.id):gsub("[^%w%._%-]", "_")
+    local raw_name = tostring(item.target_name or item.koplugin_name or item.id or "package")
+    local safe_name = raw_name:gsub("[^%w%._%-]", "_"):gsub("^%.+", "")
+    if safe_name == "" or safe_name == "." or safe_name == ".." then
+        safe_name = "ordpresse_pkg"
+    end
     local base_dir = data_dir .. "/" .. rel_dir
     local dest_dir = base_dir .. "/" .. safe_name
     local disabled_path = dest_dir .. ".disabled"
@@ -1175,7 +1603,7 @@ local function inspectInstalledPackage(item)
                 local s = opds_settings:readSetting("servers") or opds_settings:readSetting("catalogs")
                 if type(s) == "table" then
                     for _, entry in ipairs(s) do
-                        if (entry.title and entry.title:find("Ordpresse")) or (entry.name and entry.name:find("Ordpresse")) or (entry.url and entry.url:find("/opds")) then
+                        if isOrdpresseOpdsEntry(entry, "") then
                             is_configured = true
                             break
                         end
@@ -1188,7 +1616,7 @@ local function inspectInstalledPackage(item)
         if not is_configured and G_reader_settings then
             local servers = G_reader_settings:readSetting("opds_servers") or {}
             for _, s in ipairs(servers) do
-                if (s.title and s.title:find("Ordpresse")) or (s.name and s.name:find("Ordpresse")) or (s.url and s.url:find("/opds")) then
+                if isOrdpresseOpdsEntry(s, "") then
                     is_configured = true
                     break
                 end
@@ -1293,6 +1721,111 @@ function Ordpresse:showPluginCatalog(catalog)
         if p._status == "update_available" then
             table.insert(outdated, p)
         end
+    end
+
+    self._store_catalog = catalog
+    self._store_category = self._store_category or "all"
+
+    local ok_menu, Menu = pcall(require, "ui/widget/menu")
+    if ok_menu and Menu then
+        local function matchesCategory(item, cat)
+            if not cat or cat == "all" then return true end
+            local icat = (item.category or ""):lower()
+            local ttype = (item.target_type or item.pkg_type or ""):lower()
+            if cat == "plugins" then
+                return icat ~= "patch" and icat ~= "resources" and ttype ~= "patch" and ttype ~= "font" and ttype ~= "hyph"
+            elseif cat == "patches" then
+                return icat == "patch" or ttype == "patch"
+            elseif cat == "resources" then
+                return icat == "resources" or ttype == "font" or ttype == "hyph"
+            end
+            return true
+        end
+
+        local menu_items = {}
+        local cat_tabs = {
+            { id = "all", label = _("Alle") },
+            { id = "plugins", label = _("Plugins") },
+            { id = "patches", label = _("Patches") },
+            { id = "resources", label = _("Typografi") },
+        }
+        for _idx, tab in ipairs(cat_tabs) do
+            local active = (self._store_category == tab.id)
+            table.insert(menu_items, {
+                text = (active and "[•] Kategori: " or "[ ] Kategori: ") .. tab.label,
+                mandatory = active and _("Aktiv") or _("Skift"),
+                bold = active,
+                callback = function()
+                    self._store_category = tab.id
+                    closeWidgetSafe(self._store_dialog)
+                    self._store_dialog = nil
+                    self:showPluginCatalog(catalog)
+                end,
+            })
+        end
+
+        if (self._pending_restart_count or 0) > 0 then
+            table.insert(menu_items, {
+                text = _("[↻] Genstart KOReader nu (") .. tostring(self._pending_restart_count) .. _(" ændringer)"),
+                mandatory = _("Genstart"),
+                bold = true,
+                callback = function()
+                    closeWidgetSafe(self._store_dialog)
+                    self._store_dialog = nil
+                    self:triggerRestart()
+                end,
+            })
+        end
+
+        if #outdated > 0 then
+            table.insert(menu_items, {
+                text = _("[↻] Opdater alle (") .. tostring(#outdated) .. _(" opdateringer)"),
+                mandatory = _("Opdater"),
+                bold = true,
+                callback = function()
+                    closeWidgetSafe(self._store_dialog)
+                    self._store_dialog = nil
+                    self:updateAllPlugins(outdated)
+                end,
+            })
+        end
+
+        for _idx, p in ipairs(catalog) do
+            if matchesCategory(p, self._store_category) then
+                local prefix = "[+] "
+                local status_col = "~" .. tostring(p.size_estimate_kb or "?") .. " KB"
+                if p._status == "update_available" then
+                    prefix = "[↻] "
+                    status_col = "v" .. tostring(p._installed_version or "?") .. " → v" .. tostring(p.version)
+                elseif p._status == "disabled" then
+                    prefix = "[||] "
+                    status_col = "Pause · v" .. tostring(p._installed_version or p.version)
+                elseif p._status == "installed" then
+                    prefix = "[✓] "
+                    status_col = "v" .. tostring(p._installed_version or p.version)
+                end
+
+                table.insert(menu_items, {
+                    text = prefix .. p.name,
+                    mandatory = status_col,
+                    callback = function()
+                        self:showPluginDetail(p)
+                    end,
+                })
+            end
+        end
+
+        self._store_dialog = Menu:new{
+            title = _("Ordpresse Butik (Plugins, Patches & Ressourcer)"),
+            item_table = menu_items,
+            is_borderless = true,
+            is_popout = false,
+            close_callback = function()
+                self._store_dialog = nil
+            end,
+        }
+        UIManager:show(self._store_dialog)
+        return
     end
 
     local ok_bd, ButtonDialog = pcall(require, "ui/widget/buttondialog")
@@ -1750,7 +2283,10 @@ function Ordpresse:installPlugin(plugin, on_finish_callback)
         end
 
         local data_dir = DataStorage:getDataDir()
-        local safe_koplugin = (plugin.target_name or plugin.koplugin_name or plugin.id):gsub("[^%w%._%-]", "_")
+        local safe_koplugin = tostring(plugin.target_name or plugin.koplugin_name or plugin.id or "package"):gsub("[^%w%._%-]", "_"):gsub("^%.+", "")
+        if safe_koplugin == "" or safe_koplugin == "." or safe_koplugin == ".." then
+            safe_koplugin = "ordpresse_pkg"
+        end
 
         -- Særlig hurtigsti til KOReader User Patches (enkeltstående .lua-fil i patches/)
         if target_type == "patch" or plugin.target_dir == "patches" then
@@ -1797,14 +2333,22 @@ function Ordpresse:installPlugin(plugin, on_finish_callback)
                 return
             end
 
+            self._pending_restart_count = (self._pending_restart_count or 0) + 1
             UIManager:show(ConfirmBox:new{
                 text = _("[✓] Patchen '") .. tostring(plugin.name or plugin.id) .. _("' (v") .. tostring(plugin.version or "1.6.0") .. _(") er installeret i patches/!") .. "\\n\\n"
                     .. _("KOReader skal genstartes for at aktivere patchen.") .. "\\n"
                     .. _("Vil du genstarte KOReader nu?"),
                 ok_text = _("Genstart nu"),
-                cancel_text = _("Senere"),
+                cancel_text = _("Fortsæt i Butik"),
                 ok_callback = function()
                     self:triggerRestart()
+                end,
+                cancel_callback = function()
+                    if self._store_catalog then
+                        UIManager:nextTick(function()
+                            self:showPluginCatalog(self._store_catalog)
+                        end)
+                    end
                 end,
             })
             return
@@ -1946,12 +2490,24 @@ function Ordpresse:installPlugin(plugin, on_finish_callback)
             end
         end
 
-        -- Metode 2: Fallback til system unzip
+        -- Metode 2: Fallback til system unzip (med Zip Slip-validering)
         if not extract_ok then
             removePath(staging_dir)
+            local zip_safe = true
+            local list_h = io.popen("unzip -Z1 " .. shellEscapeArg(zip_path) .. " 2>/dev/null")
+            if list_h then
+                for entry_line in list_h:lines() do
+                    if entry_line:sub(1, 1) == "/" or entry_line:find("\\\\", 1, true) or ("/" .. entry_line .. "/"):find("/../", 1, true) then
+                        zip_safe = false
+                        extract_err = "usikker ZIP-sti (traversal)"
+                        break
+                    end
+                end
+                list_h:close()
+            end
             local tmp_extract = tmp_dir .. "/ordpresse_extract_" .. safe_koplugin
             removePath(tmp_extract)
-            if ensureDir(tmp_extract) then
+            if zip_safe and ensureDir(tmp_extract) then
                 local unzip_ret = os.execute("unzip -o -q " .. shellEscapeArg(zip_path) .. " -d " .. shellEscapeArg(tmp_extract))
                 if unzip_ret == 0 or unzip_ret == true then
                     local entries = {}
@@ -2112,7 +2668,9 @@ function Ordpresse:installPlugin(plugin, on_finish_callback)
             return
         end
 
-        -- Enkeltstående installation: vis genstart-dialog
+        self._pending_restart_count = (self._pending_restart_count or 0) + 1
+
+        -- Enkeltstående installation: vis genstart-dialog med mulighed for at fortsætte i butik
         local restart_msg = (target_type == "plugin")
             and (_("KOReader skal genstartes for at aktivere pluginet."))
             or (_("Genstart KOReader for at opdatere skrifttyper og læseressourcer."))
@@ -2122,9 +2680,16 @@ function Ordpresse:installPlugin(plugin, on_finish_callback)
                 .. restart_msg .. "\\n"
                 .. _("Vil du genstarte KOReader nu?"),
             ok_text = _("Genstart nu"),
-            cancel_text = _("Senere"),
+            cancel_text = _("Fortsæt i Butik"),
             ok_callback = function()
                 self:triggerRestart()
+            end,
+            cancel_callback = function()
+                if self._store_catalog then
+                    UIManager:nextTick(function()
+                        self:showPluginCatalog(self._store_catalog)
+                    end)
+                end
             end,
         })
     end)
@@ -2241,8 +2806,14 @@ MAIN_LUA = MAIN_LUA_TEMPLATE.replace("__EMBEDDED_BRIDGE_LUA__", BRIDGE_LUA)
 
 
 def _escape_lua_string(val: str) -> str:
-    """Escape backslashes and double quotes for Lua string literals."""
-    return val.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "")
+    """Escape backslashes, double quotes, and control characters for Lua string literals."""
+    return (
+        val.replace("\x00", "")
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "")
+    )
 
 
 def slugify_device_name(name: str) -> str:
@@ -2254,7 +2825,8 @@ def slugify_device_name(name: str) -> str:
 
 def build_koplugin_zip(device_name: str, raw_api_key: str, endpoint_url: str) -> bytes:
     """Generate in-memory ordpresse.koplugin.zip for KOReader."""
-    clean_endpoint = endpoint_url.strip() or "https://ordpresse.seame.click/api/v1/koreader/lookup"
+    public_base = get_public_url() or "https://ordpresse.example.com"
+    clean_endpoint = endpoint_url.strip() or f"{public_base}/api/v1/koreader/lookup"
     config_lua = f"""return {{
     endpoint_url = "{_escape_lua_string(clean_endpoint)}",
     api_key = "{_escape_lua_string(raw_api_key)}",

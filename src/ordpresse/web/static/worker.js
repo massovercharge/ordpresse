@@ -4,8 +4,9 @@
   const o = location.hash.match(/ordpresse_origin=([^&]+)/);
   const l = location.hash.match(/limit=(\d+)/);
   const bid = m ? m[1] : prompt("Indtast Ordpresse Build-ID:");
-  const host = o ? decodeURIComponent(o[1]) : (window.location.origin || "https://ordpresse.seame.click");
+  const host = o ? decodeURIComponent(o[1]) : window.location.origin;
   if (!bid) return;
+  if (!/^https?:\/\/[^/\s]+/i.test(host)) return;
   if (!location.hostname.includes("ordnet.dk")) {
     location.href = "https://ordnet.dk/ods/ordbog?query=ordbog#ordpresse_id=" + bid + "&ordpresse_origin=" + encodeURIComponent(location.origin) + (l ? "&limit=" + l[1] : "");
     return;
@@ -61,7 +62,21 @@
     const w = typeof it === "string" ? it : it.word;
     const target = (it && it.target === "ddo") ? "ddo" : "ods";
     const prioLabel = (it && it.priority === 2) ? " [Prio 2: DDO]" : " [Prio 1: ODS]";
-    contentDiv.innerHTML = "<b>⚡ Ordpresse Lyn-Henter</b><br>Henter <b>" + (i+1) + " / " + items.length + "</b>" + prioLabel + ": <code style='color:#f59e0b;font-size:14px;'>" + w + "</code>";
+    contentDiv.replaceChildren();
+    const titleB = document.createElement("b");
+    titleB.textContent = "⚡ Ordpresse Lyn-Henter";
+    contentDiv.appendChild(titleB);
+    contentDiv.appendChild(document.createElement("br"));
+    contentDiv.appendChild(document.createTextNode("Henter "));
+    const countB = document.createElement("b");
+    countB.textContent = (i + 1) + " / " + items.length;
+    contentDiv.appendChild(countB);
+    contentDiv.appendChild(document.createTextNode(prioLabel + ": "));
+    const codeEl = document.createElement("code");
+    codeEl.style.color = "#f59e0b";
+    codeEl.style.fontSize = "14px";
+    codeEl.textContent = w;
+    contentDiv.appendChild(codeEl);
 
     try {
       const endpoint = target === "ddo" ? "https://ordnet.dk/ddo/ordbog?query=" : "https://ordnet.dk/ods/ordbog?query=";

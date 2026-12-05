@@ -1,7 +1,8 @@
 """Router for KOReader Device Provisioning and API Keys Management."""
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 
+from ordpresse.config import get_public_url
 from ordpresse.db import Database
 from ordpresse.web.plugin_builder import (
     PLUGIN_VERSION,
@@ -21,7 +22,7 @@ def get_api_keys():
 
 
 @router.post("/api/v1/keys/provision")
-def provision_api_key(payload: ProvisionKeyPayload):
+def provision_api_key(payload: ProvisionKeyPayload, request: Request):
     """
     Generate a new API key for an e-reader device and return a customized ordpresse.koplugin.zip.
     The raw key is only returned inside the zip configuration file and never stored unhashed.
@@ -30,9 +31,15 @@ def provision_api_key(payload: ProvisionKeyPayload):
     if not name:
         raise HTTPException(status_code=422, detail="Enhedsnavn må ikke være tomt.")
 
-    endpoint_url = (payload.endpoint_url or "").strip() or "https://ordpresse.seame.click/api/v1/koreader/lookup"
+    public_base = get_public_url() or str(request.base_url).rstrip("/")
+    endpoint_url = (payload.endpoint_url or "").strip() or f"{public_base}/api/v1/koreader/lookup"
     db = Database()
-    raw_key, key_row = db.create_api_key(name, custom_key=payload.custom_key)
+    try:
+        raw_key, key_row = db.create_api_key(name, custom_key=payload.custom_key)
+    except ValueError as exc:
+        msg = str(exc)
+        status_code = 409 if "allerede" in msg.lower() else 422
+        raise HTTPException(status_code=status_code, detail=msg) from exc
     zip_bytes = build_koplugin_zip(name, raw_key, endpoint_url)
     slug = slugify_device_name(name)
 

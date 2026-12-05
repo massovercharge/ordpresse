@@ -38,4 +38,14 @@ ordpresse = "ordpresse.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"*" = ["*"]
+ordpresse = [
+    "vendor/**/*",
+    "vendor/*",
+    "vendor/**/.version",
+]
+"ordpresse.web" = [
+    "templates/**/*",
+    "templates/*",
+    "static/**/*",
+    "static/*",
+]

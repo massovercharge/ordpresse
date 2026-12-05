@@ -4,9 +4,19 @@ local util = require("util")
 
 local Scraper = {}
 
-local COOKIE_JAR = "/tmp/annas_cookies.txt"
+local ok_ds, DataStorage = pcall(require, "datastorage")
+local CACHE_DIR = (ok_ds and DataStorage and DataStorage.getDataDir) and (DataStorage:getDataDir() .. "/cache") or nil
+local COOKIE_JAR = CACHE_DIR and (CACHE_DIR .. "/annas_cookies.txt") or "plugins/annas-fetch.koplugin/annas_cookies.txt"
 local CACHE_FILE = "plugins/annas-fetch.koplugin/mirrors_cache.json"
 local CACHE_TTL = 3600
+
+local function is_safe_http_url(u)
+    return type(u) == "string" and u:match("^https?://[^%c%s]+$") ~= nil
+end
+
+local function redact_api_key(s)
+    return tostring(s or ""):gsub("([?&]api_key=)[^&]+", "%1***")
+end
 
 local USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -73,9 +83,12 @@ function Scraper.getOrdpresseEndpoint()
 end
 
 function Scraper.execCurl(url, max_time)
-    local timeout = max_time or 20
+    if not is_safe_http_url(url) then
+        return nil
+    end
+    local timeout = tonumber(max_time) or 20
     local cmd = string.format(
-        "curl -k -L -sS --max-time %d -A %s -c %s -b %s %s 2>&1",
+        "curl -L -sS --max-time %d -A %s -c %s -b %s -- %s 2>&1",
         timeout,
         shell_quote(USER_AGENT),
         shell_quote(COOKIE_JAR),
@@ -124,15 +137,12 @@ function Scraper.getActiveMirrors()
     end
 
     local cfg = Scraper.getOrdpresseConfig()
-    if cfg and cfg.endpoint_url then
+    if cfg and cfg.endpoint_url and is_safe_http_url(cfg.endpoint_url) then
         local sep = string.find(cfg.endpoint_url, "?", 1, true) and "&" or "?"
         local api_url = cfg.endpoint_url .. sep .. "action=annas_mirrors"
-        if cfg.api_key and cfg.api_key ~= "" then
-            api_url = api_url .. "&api_key=" .. url_encode(cfg.api_key)
-        end
         local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
         local cmd = string.format(
-            "curl -k -L -sS --max-time 3 %s -A %s -c %s -b %s %s 2>&1",
+            "curl -L -sS --max-time 3 %s -A %s -c %s -b %s -- %s 2>&1",
             extra_header,
             shell_quote(USER_AGENT),
             shell_quote(COOKIE_JAR),
@@ -279,6 +289,11 @@ function Scraper.parseAnnasHtml(html, base_url)
 end
 
 function Scraper.search(query, options)
+    local page_num = tonumber((type(options) == "table" and options.page) or 1) or 1
+    if page_num > 1 then
+        -- Neither server search nor fallback HTML scrapers currently paginate beyond page 1
+        return {}
+    end
     local category = (type(options) == "table" and options.category)
         or (type(options) == "string" and options)
     if not category or category == "" then
@@ -327,7 +342,7 @@ function Scraper.search(query, options)
 
     -- Step 1: Zero-config server-assisted search via Ordpresse if reachable
     local cfg = Scraper.getOrdpresseConfig()
-    if cfg and cfg.endpoint_url then
+    if cfg and cfg.endpoint_url and is_safe_http_url(cfg.endpoint_url) then
         local sep = string.find(cfg.endpoint_url, "?", 1, true) and "&" or "?"
         local api_url = cfg.endpoint_url .. sep .. "action=annas_search&q=" .. url_encode(query)
         if category and category ~= "" then
@@ -338,12 +353,9 @@ function Scraper.search(query, options)
                 api_url = api_url .. "&lang=" .. url_encode(lang)
             end
         end
-        if cfg.api_key and cfg.api_key ~= "" then
-            api_url = api_url .. "&api_key=" .. url_encode(cfg.api_key)
-        end
         local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
         local cmd = string.format(
-            "curl -k -L -sS --max-time 8 %s -A %s %s 2>&1",
+            "curl -L -sS --max-time 8 %s -A %s -- %s 2>&1",
             extra_header,
             shell_quote(USER_AGENT),
             shell_quote(api_url)
@@ -463,7 +475,7 @@ function Scraper.search(query, options)
 end
 
 function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
-    if not book or not book.md5 then
+    if not book or type(book.md5) ~= "string" or not book.md5:match("^[0-9a-fA-F]+$") or #book.md5 ~= 32 then
         return "Failed, invalid book metadata"
     end
 
@@ -473,27 +485,25 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
 
     local clean_title = Scraper.sanitize_name(book.title or "Book"):sub(1, 60)
     local clean_author = Scraper.sanitize_name(book.author or "Author"):sub(1, 40)
-    local ext = tostring(book.format or book.extension or "epub"):lower()
+    local raw_ext = tostring(book.format or book.extension or "epub"):lower():gsub("[^a-z0-9]", "")
+    local ext = (#raw_ext >= 1 and #raw_ext <= 8) and raw_ext or "epub"
     local filename = string.format("%s/%s_%s.%s", path:gsub("/+$", ""), clean_title, clean_author, ext)
     local temp_file = filename .. ".part"
 
     -- 1. Try server-assisted streaming download through Ordpresse
     local cfg = Scraper.getOrdpresseConfig()
-    if cfg and cfg.endpoint_url then
+    if cfg and cfg.endpoint_url and is_safe_http_url(cfg.endpoint_url) then
         local sep = string.find(cfg.endpoint_url, "?", 1, true) and "&" or "?"
         local title_param = url_encode(clean_title)
         local author_param = url_encode(clean_author)
         local fn_param = url_encode(clean_title .. "_" .. clean_author .. "." .. ext)
         local stream_url = cfg.endpoint_url .. sep .. "action=annas_download&md5=" .. url_encode(book.md5) .. "&title=" .. title_param .. "&author=" .. author_param .. "&filename=" .. fn_param
-        if cfg.api_key and cfg.api_key ~= "" then
-            stream_url = stream_url .. "&api_key=" .. url_encode(cfg.api_key)
-        end
         local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
 
         pcall(os.remove, temp_file)
-        logger.info("AnnasFetch: Streaming book download from Ordpresse server: " .. stream_url)
+        logger.info("AnnasFetch: Streaming book download from Ordpresse server: " .. redact_api_key(stream_url))
         local dl_cmd = string.format(
-            "curl -k -L -sS --max-time 180 %s -A %s -o %s %s 2>&1",
+            "curl -L -sS --max-time 180 %s -A %s -o %s -- %s 2>&1",
             extra_header,
             shell_quote(USER_AGENT),
             shell_quote(temp_file),
@@ -523,15 +533,12 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
 
     -- 2. Try server-assisted download ticket resolution if Ordpresse available
     local direct_ticket_url = nil
-    if cfg and cfg.endpoint_url then
+    if cfg and cfg.endpoint_url and is_safe_http_url(cfg.endpoint_url) then
         local sep = string.find(cfg.endpoint_url, "?", 1, true) and "&" or "?"
         local api_url = cfg.endpoint_url .. sep .. "action=annas_download_ticket&md5=" .. url_encode(book.md5)
-        if cfg.api_key and cfg.api_key ~= "" then
-            api_url = api_url .. "&api_key=" .. url_encode(cfg.api_key)
-        end
         local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
         local cmd = string.format(
-            "curl -k -L -sS --max-time 10 %s -A %s %s 2>&1",
+            "curl -L -sS --max-time 10 %s -A %s -- %s 2>&1",
             extra_header,
             shell_quote(USER_AGENT),
             shell_quote(api_url)
@@ -544,7 +551,7 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
         end
         if raw and #raw > 0 then
             local ok, payload = pcall(json.decode, raw)
-            if ok and type(payload) == "table" and payload.download_url then
+            if ok and type(payload) == "table" and is_safe_http_url(payload.download_url) then
                 direct_ticket_url = payload.download_url
             end
         end
@@ -556,9 +563,9 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
 
     if direct_ticket_url then
         pcall(os.remove, temp_file)
-        logger.info("AnnasFetch: Downloading from server-resolved ticket: " .. direct_ticket_url)
+        logger.info("AnnasFetch: Downloading from server-resolved ticket: " .. redact_api_key(direct_ticket_url))
         local dl_cmd = string.format(
-            "curl -k -L -sS --max-time 180 -A %s -c %s -b %s -o %s %s 2>&1",
+            "curl -L -sS --max-time 180 -A %s -c %s -b %s -o %s -- %s 2>&1",
             shell_quote(USER_AGENT),
             shell_quote(COOKIE_JAR),
             shell_quote(COOKIE_JAR),
@@ -608,33 +615,35 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
                 direct_download_url = string.format("%s/get.php?md5=%s", base_url, book.md5)
             end
 
-            logger.info("AnnasFetch: Downloading from " .. direct_download_url)
-            pcall(os.remove, temp_file)
+            if is_safe_http_url(direct_download_url) then
+                logger.info("AnnasFetch: Downloading from " .. redact_api_key(direct_download_url))
+                pcall(os.remove, temp_file)
 
-            local dl_cmd = string.format(
-                "curl -k -L -sS --max-time 180 -A %s -c %s -b %s -o %s %s 2>&1",
-                shell_quote(USER_AGENT),
-                shell_quote(COOKIE_JAR),
-                shell_quote(COOKIE_JAR),
-                shell_quote(temp_file),
-                shell_quote(direct_download_url)
-            )
+                local dl_cmd = string.format(
+                    "curl -L -sS --max-time 180 -A %s -c %s -b %s -o %s -- %s 2>&1",
+                    shell_quote(USER_AGENT),
+                    shell_quote(COOKIE_JAR),
+                    shell_quote(COOKIE_JAR),
+                    shell_quote(temp_file),
+                    shell_quote(direct_download_url)
+                )
 
-            local dl_ok = os.execute(dl_cmd)
-            local f = io.open(temp_file, "rb")
-            if f then
-                local head = f:read(512) or ""
-                local sz = f:seek("end")
-                f:close()
+                local dl_ok = os.execute(dl_cmd)
+                local f = io.open(temp_file, "rb")
+                if f then
+                    local head = f:read(512) or ""
+                    local sz = f:seek("end")
+                    f:close()
 
-                local is_html = head:find("^%s*<!doctype html") or head:find("^%s*<html")
-                if sz and sz > 1000 and not is_html then
-                    os.rename(temp_file, filename)
-                    logger.info("AnnasFetch: Download complete: " .. filename .. " (" .. sz .. " bytes)")
-                    return filename
-                else
-                    logger.warn("AnnasFetch: Download from " .. base_url .. " returned HTML or invalid file.")
-                    pcall(os.remove, temp_file)
+                    local is_html = head:find("^%s*<!doctype html") or head:find("^%s*<html")
+                    if sz and sz > 1000 and not is_html then
+                        os.rename(temp_file, filename)
+                        logger.info("AnnasFetch: Download complete: " .. filename .. " (" .. sz .. " bytes)")
+                        return filename
+                    else
+                        logger.warn("AnnasFetch: Download from " .. base_url .. " returned HTML or invalid file.")
+                        pcall(os.remove, temp_file)
+                    end
                 end
             end
         end
@@ -649,6 +658,9 @@ function scraper(query, page, options)
     local opts = options
     if not opts and type(page) == "table" then
         opts = page
+    elseif type(page) == "number" then
+        opts = type(options) == "table" and options or {}
+        opts.page = page
     end
     return Scraper.search(query, opts)
 end
@@ -670,7 +682,12 @@ function check_url(url, timeout)
 end
 
 function force_refresh_domains()
-    return Scraper.getActiveMirrors()
+    pcall(os.remove, CACHE_FILE)
+    local mirrors = Scraper.getActiveMirrors()
+    if type(mirrors) == "table" and ((mirrors.libgen and #mirrors.libgen > 0) or (mirrors.annas and #mirrors.annas > 0)) then
+        return true, "Mirrors refreshed successfully."
+    end
+    return false, "Could not refresh mirrors."
 end
 
 return Scraper

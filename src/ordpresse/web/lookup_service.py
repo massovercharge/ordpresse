@@ -520,6 +520,22 @@ async def perform_koreader_lookup(query: str, db: Database) -> dict:
                     if len(lemma_hints) >= 2:
                         break
 
+    # Fast negative-cache check before hitting ordnet.dk live (avoid repeating 30-day NOT_FOUND lookups)
+    for cand in lookup_candidates:
+        cached = db.get_online_cache(cand)
+        if cached and cached["status"] == "NOT_FOUND":
+            try:
+                db.record_lookup_miss(q_lower)
+            except Exception:
+                pass
+            return {
+                "query": cleaned,
+                "resolved_lemma": None,
+                "display_text": f"Ingen resultater fundet for '{cleaned}'.",
+                "entries": [],
+                "cached_not_found": True,
+            }
+
     # -------------------------------------------------------------
     # Tier 1: ALWAYS query ordnet.dk live first (DDO + ODS)
     # -------------------------------------------------------------

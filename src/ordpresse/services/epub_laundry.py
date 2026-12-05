@@ -12,38 +12,142 @@ import hashlib
 import io
 import json
 import logging
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
+from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 import zipfile
 
 from bs4 import BeautifulSoup, CData, Comment, Declaration, Doctype, NavigableString, ProcessingInstruction
 import ftfy
 from lingua import Language, LanguageDetectorBuilder
+from lxml import etree as lxml_etree, html as lxml_html
 from PIL import Image, ImageOps
 import tinycss2
 
 from ordpresse.db import Database
+from ordpresse.services.opds_service import get_books_dir
 from ordpresse.sources.nordic_1800s import get_nordic_1800s_entry
 
 logger = logging.getLogger("ordpresse.laundry")
 
-# Initialiser sprogdetektor ved modul-import
-DETECTOR = (
-    LanguageDetectorBuilder.from_languages(
-        Language.DANISH,
-        Language.ENGLISH,
-        Language.BOKMAL,
-        Language.SWEDISH,
-        Language.GERMAN,
+MAX_RAW_EPUB_BYTES = 50 * 1024 * 1024
+MAX_ZIP_ENTRIES = 2000
+MAX_TEXT_ENTRY_BYTES = 15 * 1024 * 1024
+MAX_IMAGE_ENTRY_BYTES = 25 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED_BYTES = 150 * 1024 * 1024
+MAX_IMAGE_PIXELS = 25_000_000
+
+_DETECTOR: Any = None
+_DETECTOR_LOCK = threading.Lock()
+
+
+def _get_language_detector():
+    """Lazy-load Lingua language detector on first use."""
+    global _DETECTOR
+    if _DETECTOR is None:
+        with _DETECTOR_LOCK:
+            if _DETECTOR is None:
+                _DETECTOR = (
+                    LanguageDetectorBuilder.from_languages(
+                        Language.DANISH,
+                        Language.ENGLISH,
+                        Language.BOKMAL,
+                        Language.SWEDISH,
+                        Language.GERMAN,
+                    )
+                    .with_preloaded_language_models()
+                    .build()
+                )
+    return _DETECTOR
+
+
+def _is_safe_zip_member(name: str) -> bool:
+    """Reject ZIP entries with null bytes, backslashes, absolute paths, or traversal."""
+    if not name or "\x00" in name or "\\" in name or name.startswith("/"):
+        return False
+    return ".." not in PurePosixPath(name).parts
+
+
+def _read_zip_member_bounded(zin: zipfile.ZipFile, info: zipfile.ZipInfo, max_bytes: int) -> bytes:
+    """Read a ZIP member with a strict uncompressed byte limit (zip-bomb defense)."""
+    if info.file_size > max_bytes:
+        raise ValueError(f"ZIP-entry '{info.filename}' overstiger maksgrænsen ({max_bytes} bytes).")
+    chunks: List[bytes] = []
+    total = 0
+    with zin.open(info, "r") as zf_member:
+        while True:
+            chunk = zf_member.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"ZIP-entry '{info.filename}' dekomprimerer over maksgrænsen ({max_bytes} bytes).")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _assert_no_xml_entities(xml_text: str) -> None:
+    """Reject XML files containing <!ENTITY declarations to prevent XML entity bombs."""
+    if re.search(r"<!ENTITY\b", xml_text, re.IGNORECASE):
+        raise ValueError("XML entity declarations are not permitted in EPUB.")
+
+
+def _decode_xml_bytes(data: bytes) -> str:
+    """Detect XML/HTML encoding from BOM or XML declaration and normalize declaration to UTF-8."""
+    if not data:
+        return ""
+    text = ""
+    if data.startswith(b"\xef\xbb\xbf"):
+        text = data[3:].decode("utf-8", errors="replace")
+    elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16", errors="replace")
+    else:
+        head = data[:256]
+        m = re.search(br'encoding\s*=\s*["\']([A-Za-z0-9._-]+)["\']', head, re.IGNORECASE)
+        candidates: List[str] = []
+        if m:
+            candidates.append(m.group(1).decode("ascii", errors="ignore"))
+        for enc in ("utf-8", "cp1252", "latin-1"):
+            if enc not in [c.lower() for c in candidates]:
+                candidates.append(enc)
+        for enc in candidates:
+            try:
+                text = data.decode(enc)
+                break
+            except (LookupError, UnicodeDecodeError):
+                continue
+        else:
+            text = data.decode("latin-1", errors="replace")
+
+    return re.sub(
+        r'(<\?xml\b[^?]*?\bencoding\s*=\s*)(["\'])[^"\']+\2',
+        r'\1"utf-8"',
+        text,
+        count=1,
+        flags=re.IGNORECASE,
     )
-    .with_preloaded_language_models()
-    .build()
-)
+
+
+def _fix_text_nodes_ftfy(node_root: Any) -> None:
+    """Apply ftfy strictly to non-code DOM text nodes without altering XML attributes."""
+    for node in list(node_root.descendants):
+        if type(node) is not NavigableString or isinstance(node, IGNORED_STRING_TYPES):
+            continue
+        if node.find_parent(["script", "style", "pre", "code"]):
+            continue
+        orig = str(node)
+        if not orig or not orig.strip():
+            continue
+        fixed = ftfy.fix_text(orig, uncurl_quotes=False, unescape_html=False)
+        if fixed != orig:
+            node.replace_with(NavigableString(fixed))
 
 # XML-nodetyper der ALDRIG må tekst-transformeres
 IGNORED_STRING_TYPES = (
@@ -118,16 +222,39 @@ class DefaultHistoricalDictionaryService:
         # 2. Opslag i definitionscache
         try:
             cached = self.db.get_cached_definition(w_lower)
-            if cached and cached.get("senses"):
-                def_text = "; ".join(
-                    s.get("definition", "") for s in cached.get("senses", []) if s.get("definition")
-                )
-                return {
-                    "headword": cached.get("headword", w_lower),
-                    "pos": cached.get("pos", "ukendt"),
-                    "definition": def_text,
-                    "source": "Ordpresse Cache",
-                }
+            if cached:
+                if cached.get("senses"):
+                    def_text = "; ".join(
+                        s.get("definition", "") for s in cached.get("senses", []) if s.get("definition")
+                    )
+                    return {
+                        "headword": cached.get("headword", w_lower),
+                        "pos": cached.get("pos", "ukendt"),
+                        "definition": def_text,
+                        "source": "Ordpresse Cache",
+                    }
+                html_content = cached.get("html_content", "")
+                if html_content:
+                    soup = BeautifulSoup(html_content, "html.parser")
+                    pos_tag = soup.find("i")
+                    pos = pos_tag.get_text(" ", strip=True) if pos_tag else "ukendt"
+                    li_defs = [
+                        re.sub(r"\s+", " ", li.get_text(" ", strip=True)).strip()
+                        for li in soup.find_all("li")[:3]
+                    ]
+                    li_defs = [d for d in li_defs if d]
+                    if li_defs:
+                        def_text = "; ".join(li_defs)
+                    else:
+                        plain = re.sub(r"\s+", " ", soup.get_text(" ", strip=True)).strip()
+                        def_text = plain[:280]
+                    if def_text:
+                        return {
+                            "headword": cached.get("headword", w_lower),
+                            "pos": pos or "ukendt",
+                            "definition": def_text,
+                            "source": "Ordpresse Cache",
+                        }
         except Exception as e:
             logger.debug(f"Cache lookup error for {word}: {e}")
 
@@ -155,10 +282,15 @@ class EpubLaundryService:
         "padding-right",
     }
 
-    INLINE_STYLE_BLOCK_RE = re.compile(
-        r"\b(font-family|font-size|font|line-height|letter-spacing|color|background-color)\s*:[^;]+;?",
-        re.IGNORECASE,
-    )
+    INLINE_BLOCKED_CSS_PROPS = {
+        "font",
+        "font-family",
+        "font-size",
+        "line-height",
+        "letter-spacing",
+        "color",
+        "background-color",
+    }
 
     POETIC_OR_SPECIAL_CLASSES = re.compile(
         r"(verse|poem|poetry|lyric|epigraph|center|right|heading|title|author|dedication|toc)",
@@ -180,7 +312,7 @@ class EpubLaundryService:
 
     def __init__(self, dictionary_service: Any = None, books_dir: Optional[Path] = None):
         self.dictionary_service = dictionary_service or DefaultHistoricalDictionaryService()
-        self.books_dir = books_dir or Path("data/books")
+        self.books_dir = books_dir or get_books_dir()
         self.has_calibre = shutil.which("ebook-polish") is not None
 
     async def process_epub(
@@ -194,6 +326,8 @@ class EpubLaundryService:
         self, raw_bytes: bytes, opts: LaundryOptions
     ) -> LaundryResult:
         t0 = time.monotonic()
+        if len(raw_bytes) > MAX_RAW_EPUB_BYTES:
+            raise ValueError("EPUB-filen overstiger den maksimale tilladte størrelse (50 MB).")
         orig_kb = max(1, len(raw_bytes) // 1024)
         paragraphs_healed = 0
         images_optimized = 0
@@ -212,34 +346,45 @@ class EpubLaundryService:
 
             # 2. Gennemløb og transformér indholdet i EPUB ZIP-arkivet
             with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zin:
-                namelist = zin.namelist()
+                infolist = zin.infolist()
+                if len(infolist) > MAX_ZIP_ENTRIES:
+                    raise ValueError(f"EPUB-arkivet indeholder for mange filer ({len(infolist)} > {MAX_ZIP_ENTRIES}).")
+
                 needs_toc_rebuild = (
                     opts.rebuild_missing_toc and self._check_if_toc_is_sparse(zin)
                 )
+
+                seen_names: Set[str] = {"mimetype"}
+                total_uncompressed = 0
 
                 with zipfile.ZipFile(
                     stage1_epub, "w", compression=zipfile.ZIP_DEFLATED
                 ) as zout:
                     # Krav i EPUB OCF-spec: mimetype SKAL ligge først og være ukomprimeret
-                    if "mimetype" in namelist:
-                        zout.writestr(
-                            "mimetype",
-                            zin.read("mimetype"),
-                            compress_type=zipfile.ZIP_STORED,
-                        )
-                    else:
-                        zout.writestr(
-                            "mimetype",
-                            b"application/epub+zip",
-                            compress_type=zipfile.ZIP_STORED,
-                        )
+                    zout.writestr(
+                        "mimetype",
+                        b"application/epub+zip",
+                        compress_type=zipfile.ZIP_STORED,
+                    )
 
-                    for item in zin.infolist():
-                        if item.filename == "mimetype":
+                    for item in infolist:
+                        if item.filename == "mimetype" or item.is_dir():
                             continue
+                        if not _is_safe_zip_member(item.filename):
+                            raise ValueError(f"Ugyldig sti i EPUB ZIP-arkiv: {item.filename}")
+                        if item.filename in seen_names:
+                            continue
+                        seen_names.add(item.filename)
 
-                        data = zin.read(item.filename)
                         lower_name = item.filename.lower()
+                        is_text_like = lower_name.endswith(
+                            (".opf", ".css", ".xhtml", ".html", ".htm", ".ncx", ".xml")
+                        )
+                        entry_limit = MAX_TEXT_ENTRY_BYTES if is_text_like else MAX_IMAGE_ENTRY_BYTES
+                        data = _read_zip_member_bounded(zin, item, entry_limit)
+                        total_uncompressed += len(data)
+                        if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                            raise ValueError("EPUB-arkivets udpakkede størrelse overstiger sikkerhedsgrænsen.")
 
                         # A. Opdater OPF-manifest med korrekt ISO 639-1 sprogkode (da / en)
                         if lower_name.endswith(".opf") and opts.fix_encoding_and_lang:
@@ -329,10 +474,13 @@ class EpubLaundryService:
 
         try:
             with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zin:
-                for name in zin.namelist():
-                    if name.lower().endswith((".xhtml", ".html", ".htm")):
-                        raw_html = zin.read(name).decode("utf-8", errors="ignore")
-                        clean_txt = re.sub(r"<[^>]+>", " ", ftfy.fix_text(raw_html))
+                for info in zin.infolist():
+                    if info.is_dir() or not _is_safe_zip_member(info.filename):
+                        continue
+                    if info.filename.lower().endswith((".xhtml", ".html", ".htm")):
+                        raw_bytes_chunk = _read_zip_member_bounded(zin, info, min(info.file_size or 512_000, 512_000))
+                        raw_html = _decode_xml_bytes(raw_bytes_chunk)
+                        clean_txt = re.sub(r"<[^>]+>", " ", ftfy.fix_text(raw_html, uncurl_quotes=False, unescape_html=False))
                         clean_txt = re.sub(r"\s+", " ", clean_txt).strip()
                         if len(clean_txt) > 200:
                             sample_chunks.append(clean_txt)
@@ -347,7 +495,8 @@ class EpubLaundryService:
             return "da"
 
         try:
-            detected = DETECTOR.detect_language_of(sample_text)
+            detector = _get_language_detector()
+            detected = detector.detect_language_of(sample_text)
             if detected == Language.ENGLISH:
                 return "en"
             if detected in (Language.DANISH, Language.BOKMAL):
@@ -359,17 +508,40 @@ class EpubLaundryService:
 
     def _fix_opf_metadata(self, opf_bytes: bytes, lang: str) -> bytes:
         """Opdaterer OPF-manifest metadata med korrekt sprog og repareret encoding."""
-        opf_str = ftfy.fix_text(opf_bytes.decode("utf-8", errors="ignore"))
-        if re.search(r"<dc:language[^>]*>.*?</dc:language>", opf_str, re.I | re.S):
+        opf_str = _decode_xml_bytes(opf_bytes)
+        _assert_no_xml_entities(opf_str)
+
+        try:
+            soup = BeautifulSoup(opf_str, "lxml-xml")
+            meta_el = soup.find("metadata")
+            if meta_el:
+                _fix_text_nodes_ftfy(meta_el)
+                lang_tag = meta_el.find("dc:language") or meta_el.find("language")
+                if lang_tag:
+                    lang_tag.string = lang
+                else:
+                    new_lang = soup.new_tag("dc:language")
+                    new_lang.string = lang
+                    meta_el.append(new_lang)
+                return str(soup).encode("utf-8")
+        except Exception:
+            pass
+
+        if re.search(r"<(?:[a-zA-Z0-9_-]+:)?language\b[^>]*>.*?</(?:[a-zA-Z0-9_-]+:)?language>", opf_str, re.I | re.S):
             opf_str = re.sub(
-                r"<dc:language[^>]*>.*?</dc:language>",
-                f"<dc:language>{lang}</dc:language>",
+                r"<([a-zA-Z0-9_-]+:)?language\b([^>]*)>.*?</(?:[a-zA-Z0-9_-]+:)?language>",
+                lambda m: f"<{m.group(1) or 'dc:'}language{m.group(2)}>{xml_escape(lang)}</{m.group(1) or 'dc:'}language>",
                 opf_str,
+                count=1,
                 flags=re.IGNORECASE | re.DOTALL,
             )
         else:
-            opf_str = opf_str.replace(
-                "</metadata>", f"  <dc:language>{lang}</dc:language>\n</metadata>"
+            opf_str = re.sub(
+                r"</((?:[a-zA-Z0-9_-]+:)?metadata)>",
+                lambda m: f"  <dc:language>{xml_escape(lang)}</dc:language>\n</{m.group(1)}>",
+                opf_str,
+                count=1,
+                flags=re.IGNORECASE,
             )
         return opf_str.encode("utf-8")
 
@@ -430,6 +602,24 @@ class EpubLaundryService:
 
         return "\n".join(out_parts)
 
+    def _clean_inline_style(self, style_str: str) -> str:
+        """Filter blocked inline CSS declarations using tinycss2 without corrupting property names."""
+        try:
+            decls = tinycss2.parse_declaration_list(style_str, skip_comments=True, skip_whitespace=True)
+            kept: List[str] = []
+            for decl in decls:
+                if decl.type == "declaration":
+                    if decl.lower_name in self.INLINE_BLOCKED_CSS_PROPS:
+                        continue
+                    val_str = tinycss2.serialize(decl.value).strip()
+                    if not val_str:
+                        continue
+                    imp = " !important" if decl.important else ""
+                    kept.append(f"{decl.name}: {val_str}{imp}")
+            return "; ".join(kept)
+        except Exception:
+            return ""
+
     def _process_xhtml_chapter(
         self,
         xhtml_bytes: bytes,
@@ -439,18 +629,21 @@ class EpubLaundryService:
         scan_chapters: bool,
         word_freq_out: Dict[str, int],
     ) -> Tuple[bytes, int, List[Tuple[str, str, str]]]:
-        raw_str = xhtml_bytes.decode("utf-8", errors="ignore")
-        if opts.fix_encoding_and_lang:
-            raw_str = ftfy.fix_text(raw_str)
+        raw_str = _decode_xml_bytes(xhtml_bytes)
+        _assert_no_xml_entities(raw_str)
 
+        used_html_fallback = False
         try:
             soup = BeautifulSoup(raw_str, "lxml-xml")
             if not soup.find("html") and not soup.find("body"):
                 soup = BeautifulSoup(raw_str, "lxml")
+                used_html_fallback = True
         except Exception:
             return xhtml_bytes, 0, []
 
-        # 1. Sæt korrekt sprog-attribut på <html> og <body>
+        # 1. Sæt korrekt sprog-attribut på <html> og <body> samt reparér eventuelle tekst-encoding fejl
+        if opts.fix_encoding_and_lang:
+            _fix_text_nodes_ftfy(soup)
         for root_tag_name in ("html", "body"):
             tag = soup.find(root_tag_name)
             if tag and opts.fix_encoding_and_lang:
@@ -460,7 +653,7 @@ class EpubLaundryService:
         # 2. Rens inline style="..." attributter for låste skrifttyper og farver
         if opts.clean_publisher_css:
             for styled_tag in soup.find_all(style=True):
-                cleaned_style = self.INLINE_STYLE_BLOCK_RE.sub("", styled_tag["style"]).strip()
+                cleaned_style = self._clean_inline_style(str(styled_tag["style"]))
                 if cleaned_style:
                     styled_tag["style"] = cleaned_style
                 else:
@@ -481,7 +674,17 @@ class EpubLaundryService:
             soup, lang=lang, opts=opts, word_freq_out=word_freq_out
         )
 
-        return str(soup).encode("utf-8"), healed_count, chapters_found
+        out_str = str(soup)
+        if used_html_fallback and filename.lower().endswith(".xhtml"):
+            try:
+                parsed_html = lxml_html.fromstring(out_str)
+                out_str = '<?xml version="1.0" encoding="utf-8"?>\n' + lxml_etree.tostring(
+                    parsed_html, encoding="unicode", method="xml"
+                )
+            except Exception:
+                pass
+
+        return out_str.encode("utf-8"), healed_count, chapters_found
 
     def _heal_broken_paragraphs_in_dom(self, soup: BeautifulSoup) -> int:
         """Sammensmelter afsnit der er knækket midt i en sætning pga. OCR/PDF.
@@ -496,6 +699,14 @@ class EpubLaundryService:
             next_p = paragraphs[i + 1]
 
             if curr_p.parent != next_p.parent:
+                i += 1
+                continue
+
+            # Kræv at next_p er den umiddelbare næste ikke-whitespace søskendenode (flet aldrig henover <img>, <h2>, <hr>)
+            sib = curr_p.next_sibling
+            while sib is not None and type(sib) is NavigableString and not isinstance(sib, IGNORED_STRING_TYPES) and not str(sib).strip():
+                sib = sib.next_sibling
+            if sib is not next_p:
                 i += 1
                 continue
 
@@ -571,7 +782,7 @@ class EpubLaundryService:
                     continue
                 if isinstance(node, IGNORED_STRING_TYPES):
                     continue
-                if node.parent and node.parent.name in ("script", "style", "pre", "code"):
+                if node.find_parent(["script", "style", "pre", "code"]):
                     continue
 
                 visited_nodes.add(id(node))
@@ -614,9 +825,9 @@ class EpubLaundryService:
                     in_quote_state = not in_quote_state
             text = "".join(chars)
 
-        # 2. Ellipser og tal-intervaller
+        # 2. Ellipser og tal-intervaller (bevar ISO-datoer som 2026-04-12 og ISBN som 978-87-02-32541-6)
         text = text.replace("...", "…")
-        text = re.sub(r"(?<=\d)-(?=\d)", "–", text)
+        text = re.sub(r"(?<!\d-)(?<![-\d])(\d+)-(\d+)(?!-\d)(?![-\d])", r"\1–\2", text)
 
         # 3. Sprog-specifikke tankestreger og forkortelser
         if lang == "da":
@@ -631,15 +842,51 @@ class EpubLaundryService:
         return text, in_quote_state
 
     def _check_if_toc_is_sparse(self, zin: zipfile.ZipFile) -> bool:
-        """Returnerer True hvis toc.ncx mangler eller har færre end 2 navPoints."""
-        has_ncx = False
-        for name in zin.namelist():
-            if name.lower().endswith(".ncx"):
-                has_ncx = True
-                ncx_str = zin.read(name).decode("utf-8", errors="ignore")
+        """Returnerer True hvis hverken toc.ncx eller EPUB 3 nav har mindst 2 punkter."""
+        nav_candidates: List[str] = []
+        for info in zin.infolist():
+            if info.is_dir() or not _is_safe_zip_member(info.filename):
+                continue
+            low = info.filename.lower()
+            if low.endswith(".ncx"):
+                try:
+                    ncx_str = _read_zip_member_bounded(zin, info, min(info.file_size or 5_000_000, 5_000_000)).decode("utf-8", errors="ignore")
+                except Exception:
+                    continue
                 nav_points = re.findall(r"<navPoint\b", ncx_str, re.IGNORECASE)
                 if len(nav_points) >= 2:
                     return False
+            elif low.endswith(".opf"):
+                try:
+                    opf_str = _read_zip_member_bounded(zin, info, min(info.file_size or 2_000_000, 2_000_000)).decode("utf-8", errors="ignore")
+                    opf_soup = BeautifulSoup(opf_str, "lxml-xml")
+                    opf_dir = posixpath.dirname(info.filename)
+                    for item_el in opf_soup.find_all("item"):
+                        props = str(item_el.get("properties") or "").lower().split()
+                        href = str(item_el.get("href") or "").strip()
+                        if "nav" in props and href:
+                            resolved = posixpath.normpath(posixpath.join(opf_dir, href)) if opf_dir else posixpath.normpath(href)
+                            nav_candidates.append(resolved)
+                except Exception:
+                    continue
+            elif low.endswith(("nav.xhtml", "toc.xhtml")):
+                nav_candidates.append(info.filename)
+
+        info_by_name = {i.filename: i for i in zin.infolist() if not i.is_dir() and _is_safe_zip_member(i.filename)}
+        for nav_name in nav_candidates:
+            nav_info = info_by_name.get(nav_name)
+            if not nav_info:
+                continue
+            try:
+                nav_html = _decode_xml_bytes(_read_zip_member_bounded(zin, nav_info, min(nav_info.file_size or 2_000_000, 2_000_000)))
+                nav_soup = BeautifulSoup(nav_html, "lxml")
+                for nav_tag in nav_soup.find_all("nav"):
+                    ep_type = str(nav_tag.get("epub:type") or nav_tag.get("role") or "").lower()
+                    if not ep_type or "toc" in ep_type:
+                        if len(nav_tag.find_all("a", href=True)) >= 2:
+                            return False
+            except Exception:
+                continue
         return True
 
     def _extract_chapter_anchors(
@@ -663,6 +910,31 @@ class EpubLaundryService:
                 found.append((filename, str(anchor_id), txt))
         return found
 
+    def _register_ncx_in_opf(self, opf_bytes: bytes, ncx_name: str, opf_name: str) -> bytes:
+        """Registrerer en nyoprettet toc.ncx i content.opf manifest og spine."""
+        opf_dir = posixpath.dirname(opf_name)
+        rel_href = posixpath.relpath(ncx_name, opf_dir) if opf_dir else ncx_name
+        opf_str = _decode_xml_bytes(opf_bytes)
+        try:
+            soup = BeautifulSoup(opf_str, "lxml-xml")
+            manifest = soup.find("manifest")
+            ncx_id = "ncx"
+            if manifest:
+                existing_ncx = manifest.find("item", attrs={"media-type": "application/x-dtbncx+xml"})
+                if existing_ncx:
+                    ncx_id = str(existing_ncx.get("id") or "ncx")
+                else:
+                    if manifest.find("item", attrs={"id": ncx_id}):
+                        ncx_id = "ordpresse-ncx"
+                    item_tag = soup.new_tag("item", id=ncx_id, href=rel_href, **{"media-type": "application/x-dtbncx+xml"})
+                    manifest.append(item_tag)
+            spine = soup.find("spine")
+            if spine and not spine.get("toc"):
+                spine["toc"] = ncx_id
+            return str(soup).encode("utf-8")
+        except Exception:
+            return opf_bytes
+
     def _inject_rebuilt_toc_ncx(
         self, epub_path: Path, chapters: List[Tuple[str, str, str]]
     ) -> int:
@@ -671,26 +943,39 @@ class EpubLaundryService:
         rebuilt_count = 0
 
         with zipfile.ZipFile(epub_path, "r") as zin:
-            ncx_name = next((n for n in zin.namelist() if n.lower().endswith(".ncx")), None)
-            opf_name = next((n for n in zin.namelist() if n.lower().endswith(".opf")), None)
+            namelist = zin.namelist()
+            ncx_name = next((n for n in namelist if n.lower().endswith(".ncx")), None)
+            opf_name = next((n for n in namelist if n.lower().endswith(".opf")), None)
 
+            dtb_uid = "urn:uuid:ordpresse"
+            if opf_name:
+                try:
+                    opf_txt = _decode_xml_bytes(zin.read(opf_name))
+                    opf_soup = BeautifulSoup(opf_txt, "lxml-xml")
+                    id_tag = opf_soup.find("dc:identifier") or opf_soup.find("identifier")
+                    if id_tag and id_tag.get_text(strip=True):
+                        dtb_uid = id_tag.get_text(strip=True)
+                except Exception:
+                    pass
+
+            ncx_in_zip = ncx_name is not None
             if not ncx_name:
-                # Opret standard toc.ncx i samme mappe som OPF-filen
-                base_dir = str(Path(opf_name).parent) if opf_name and str(Path(opf_name).parent) != "." else ""
+                base_dir = posixpath.dirname(opf_name) if opf_name else ""
                 ncx_name = f"{base_dir}/toc.ncx" if base_dir else "toc.ncx"
 
-            ncx_dir = str(Path(ncx_name).parent)
+            ncx_dir = posixpath.dirname(ncx_name)
             with zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-                if "mimetype" in zin.namelist():
-                    zout.writestr("mimetype", zin.read("mimetype"), compress_type=zipfile.ZIP_STORED)
+                zout.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
 
                 ncx_written = False
                 for item in zin.infolist():
-                    if item.filename == "mimetype":
+                    if item.filename == "mimetype" or item.is_dir():
                         continue
                     data = zin.read(item.filename)
+                    if opf_name and not ncx_in_zip and item.filename == opf_name:
+                        data = self._register_ncx_in_opf(data, ncx_name, opf_name)
                     if item.filename == ncx_name:
-                        ncx_soup = BeautifulSoup(data.decode("utf-8", errors="ignore"), "lxml-xml")
+                        ncx_soup = BeautifulSoup(_decode_xml_bytes(data), "lxml-xml")
                         nav_map = ncx_soup.find("navMap")
                         if not nav_map:
                             nav_map = ncx_soup.new_tag("navMap")
@@ -699,9 +984,7 @@ class EpubLaundryService:
                         if nav_map:
                             nav_map.clear()
                             for idx, (chap_file, anchor_id, title) in enumerate(chapters, start=1):
-                                rel_src = chap_file
-                                if ncx_dir != "." and chap_file.startswith(ncx_dir + "/"):
-                                    rel_src = chap_file[len(ncx_dir) + 1:]
+                                rel_src = posixpath.relpath(chap_file, ncx_dir) if ncx_dir else chap_file
                                 nav_pt = ncx_soup.new_tag("navPoint", id=f"navPoint-{idx}", playOrder=str(idx))
                                 nav_lbl = ncx_soup.new_tag("navLabel")
                                 txt_tag = ncx_soup.new_tag("text")
@@ -717,22 +1000,20 @@ class EpubLaundryService:
                     zout.writestr(item.filename, data)
 
                 if not ncx_written:
-                    # Byg helt ny toc.ncx
                     new_ncx_content = [
                         '<?xml version="1.0" encoding="utf-8"?>',
                         '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">',
-                        '<head><meta name="dtb:uid" content="urn:uuid:ordpresse"/></head>',
+                        f'<head><meta name="dtb:uid" content={xml_quoteattr(dtb_uid)}/></head>',
                         '<docTitle><text>Indholdsfortegnelse</text></docTitle>',
                         '<navMap>',
                     ]
                     for idx, (chap_file, anchor_id, title) in enumerate(chapters, start=1):
-                        rel_src = chap_file
-                        if ncx_dir != "." and chap_file.startswith(ncx_dir + "/"):
-                            rel_src = chap_file[len(ncx_dir) + 1:]
+                        rel_src = posixpath.relpath(chap_file, ncx_dir) if ncx_dir else chap_file
+                        src_attr = xml_quoteattr(f"{rel_src}#{anchor_id}")
                         new_ncx_content.append(
                             f'  <navPoint id="navPoint-{idx}" playOrder="{idx}">'
-                            f'<navLabel><text>{title}</text></navLabel>'
-                            f'<content src="{rel_src}#{anchor_id}"/></navPoint>'
+                            f'<navLabel><text>{xml_escape(title)}</text></navLabel>'
+                            f'<content src={src_attr}/></navPoint>'
                         )
                     new_ncx_content.append('</navMap></ncx>')
                     zout.writestr(ncx_name, "\n".join(new_ncx_content).encode("utf-8"))
@@ -758,20 +1039,28 @@ class EpubLaundryService:
         try:
             with Image.open(io.BytesIO(img_bytes)) as img:
                 orig_w, orig_h = img.width, img.height
+                if orig_w * orig_h > MAX_IMAGE_PIXELS:
+                    logger.warning(f"Billede {filename} overstiger pixel-grænsen ({orig_w}x{orig_h}), springes over.")
+                    return img_bytes, False
+
                 if orig_w > max_w:
                     ratio = max_w / float(orig_w)
+                    new_h = max(1, int(orig_h * ratio))
                     img = img.resize(
-                        (max_w, int(orig_h * ratio)), Image.Resampling.LANCZOS
+                        (max_w, new_h), Image.Resampling.LANCZOS
                     )
 
                 out = io.BytesIO()
                 if is_png:
-                    # Bevar PNG-format, kvantiser til gråtoner/256 farver
-                    if img.mode not in ("L", "P"):
-                        img = img.quantize(colors=64)
+                    if img.mode == "RGBA":
+                        img = img.quantize(colors=64, method=Image.Quantize.FASTOCTREE)
+                    elif img.mode == "LA":
+                        img = img.convert("RGBA").quantize(colors=64, method=Image.Quantize.FASTOCTREE)
+                    elif img.mode not in ("L", "P"):
+                        img = img.convert("RGB").quantize(colors=64)
                     img.save(out, format="PNG", optimize=True)
                 else:
-                    if img.mode in ("RGBA", "P"):
+                    if img.mode not in ("RGB", "L"):
                         img = img.convert("RGB")
                     if is_cover:
                         img = ImageOps.autocontrast(img, cutoff=0.5)

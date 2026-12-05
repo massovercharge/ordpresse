@@ -330,10 +330,12 @@ def test_koreader_laundry_endpoint_binary_stream(client):
 
 
 def test_koreader_laundry_zero_upload_fast_path(client, tmp_path):
+    from ordpresse.services.opds_service import get_books_dir
+
     db = Database()
     raw_key, _ = db.create_api_key("Fastpath Device")
 
-    books_dir = Path("data/books")
+    books_dir = get_books_dir()
     books_dir.mkdir(parents=True, exist_ok=True)
 
     test_fn = "pre_existing_test_book.epub"

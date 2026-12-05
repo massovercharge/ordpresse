@@ -16,8 +16,8 @@ from ordpresse.db import Database
 from ordpresse.web.plugin_store import get_plugin_by_id
 from ordpresse.sources.rate_limiter import coordinator
 from ordpresse.web.auth import (
-    ORDPRESSE_DISABLE_AUTH,
     is_external_request,
+    is_lan_auth_bypassed,
     verify_session_token,
 )
 from ordpresse.web.routers import (
@@ -152,39 +152,33 @@ async def enforce_two_zone_boundary_and_auth(request: Request, call_next):
     # Layer 1: Strict External Zone Boundary
     if is_external_request(request):
         if not is_opds_or_lookup:
-            return PlainTextResponse("Not Found", status_code=404)
-        return await call_next(request)
-
-    # Layer 2: LAN Zone
-    if ORDPRESSE_DISABLE_AUTH:
-        return await call_next(request)
-
-    if request.method == "OPTIONS":
-        return await call_next(request)
-
-    # Unauthenticated / Self-authenticating LAN routes
-    if path.startswith("/static/"):
+            resp = PlainTextResponse("Not Found", status_code=404)
+        else:
+            resp = await call_next(request)
+    elif is_lan_auth_bypassed(request) or request.method == "OPTIONS":
+        resp = await call_next(request)
+    elif path.startswith("/static/"):
         resp = await call_next(request)
         resp.headers["Cache-Control"] = "no-cache"
-        return resp
-
-    if (
+    elif (
         path in ("/login", "/logout", "/health")
         or path.startswith("/api/books")
         or is_opds_or_lookup
     ):
-        return await call_next(request)
+        resp = await call_next(request)
+    else:
+        session_cookie = request.cookies.get("ordpresse_session")
+        if session_cookie and verify_session_token(session_cookie):
+            resp = await call_next(request)
+        elif path == "/" or ("text/html" in request.headers.get("accept", "") and not path.startswith("/api/")):
+            resp = RedirectResponse(url="/login", status_code=302)
+        else:
+            resp = JSONResponse(status_code=401, content={"detail": "Kræver godkendelse."})
 
-    # Verify LAN session cookie
-    session_cookie = request.cookies.get("ordpresse_session")
-    if session_cookie and verify_session_token(session_cookie):
-        return await call_next(request)
-
-    # LAN Unauthenticated redirect or 401
-    if path == "/" or ("text/html" in request.headers.get("accept", "") and not path.startswith("/api/")):
-        return RedirectResponse(url="/login", status_code=302)
-
-    return JSONResponse(status_code=401, content={"detail": "Kræver godkendelse."})
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return resp
 
 
 # Include modular routers

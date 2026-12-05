@@ -27,9 +27,172 @@ local OrdpresseKosync = WidgetContainer:extend{
 
 function OrdpresseKosync:init()
     self.session_start_ts = os.time()
+    self._finish_prompted = false
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
     end
+    self:onDispatcherRegisterActions()
+end
+
+function OrdpresseKosync:onDispatcherRegisterActions()
+    if self._dispatcher_registered then return end
+    local ok_disp, Dispatcher = pcall(require, "dispatcher")
+    if not ok_disp or not Dispatcher or not Dispatcher.registerAction then return end
+    self._dispatcher_registered = true
+    pcall(Dispatcher.registerAction, Dispatcher, "ordpresse_kosync_push", {
+        category = "none",
+        event = "OrdpresseKosyncPush",
+        title = _("Ordpresse Læse-Synk: Send læseposition"),
+        general = true,
+    })
+    pcall(Dispatcher.registerAction, Dispatcher, "ordpresse_kosync_pull", {
+        category = "none",
+        event = "OrdpresseKosyncPull",
+        title = _("Ordpresse Læse-Synk: Hent læseposition"),
+        general = true,
+    })
+end
+
+function OrdpresseKosync:onOrdpresseKosyncPush()
+    NetworkMgr:runWhenConnected(function()
+        self:pushProgress(true, false)
+    end)
+    return true
+end
+
+function OrdpresseKosync:onOrdpresseKosyncPull()
+    NetworkMgr:runWhenConnected(function()
+        self:pullProgress(true)
+    end)
+    return true
+end
+
+local SYNC_QUEUE_MAX = 50
+
+function OrdpresseKosync:getSyncQueuePath()
+    local settings_dir = (DataStorage and DataStorage.getSettingsDir) and DataStorage:getSettingsDir() or "./settings"
+    return settings_dir .. "/ordpresse_sync_queue.json"
+end
+
+function OrdpresseKosync:loadOfflineQueue()
+    local f = io.open(self:getSyncQueuePath(), "rb")
+    if not f then return {} end
+    local raw = f:read("*a")
+    f:close()
+    if not raw or raw == "" then return {} end
+    local ok_dec, arr = pcall(json.decode, raw)
+    if ok_dec and type(arr) == "table" then
+        return arr
+    end
+    return {}
+end
+
+function OrdpresseKosync:saveOfflineQueue(queue)
+    local path = self:getSyncQueuePath()
+    if not queue or #queue == 0 then
+        pcall(os.remove, path)
+        return true
+    end
+    local ok_enc, encoded = pcall(json.encode, queue)
+    if not ok_enc or type(encoded) ~= "string" then return false end
+    local tmp_path = path .. ".tmp"
+    local f = io.open(tmp_path, "wb")
+    if not f then return false end
+    local ok_w = f:write(encoded)
+    local ok_c = f:close()
+    if not ok_w or ok_c == false then
+        pcall(os.remove, tmp_path)
+        return false
+    end
+    local ok_mv = os.rename(tmp_path, path)
+    if not ok_mv then
+        pcall(os.remove, tmp_path)
+        return false
+    end
+    return true
+end
+
+function OrdpresseKosync:getOfflineQueueCount()
+    return #self:loadOfflineQueue()
+end
+
+function OrdpresseKosync:enqueueOfflineState(state)
+    if type(state) ~= "table" then return end
+    local queue = self:loadOfflineQueue()
+    local filtered = {}
+    for _, item in ipairs(queue) do
+        local same_md5 = (state.partial_md5 and state.partial_md5 ~= "" and item.partial_md5 == state.partial_md5)
+        local same_title = ((not state.partial_md5 or state.partial_md5 == "") and state.title and item.title == state.title)
+        if not same_md5 and not same_title then
+            table.insert(filtered, item)
+        end
+    end
+    table.insert(filtered, state)
+    while #filtered > SYNC_QUEUE_MAX do
+        table.remove(filtered, 1)
+    end
+    self:saveOfflineQueue(filtered)
+end
+
+function OrdpresseKosync:maybeDisableWifi()
+    local bridge = package.loaded["ordpresse.bridge"]
+    if bridge and bridge.maybeDisableWifi then
+        pcall(bridge.maybeDisableWifi, bridge)
+    end
+end
+
+function OrdpresseKosync:flushOfflineQueue(interactive)
+    local queue = self:loadOfflineQueue()
+    if #queue == 0 then
+        if interactive then
+            UIManager:show(InfoMessage:new{ text = _("[✓] Ingen ventende læsepositioner i køen.") })
+        end
+        return 0
+    end
+    local cfg = self:loadConfig()
+    if not cfg then
+        if interactive then
+            UIManager:show(InfoMessage:new{ text = _("Ordpresse-konfiguration mangler.") })
+        end
+        return 0
+    end
+    if NetworkMgr and NetworkMgr.isConnected and not NetworkMgr:isConnected() then
+        if interactive then
+            UIManager:show(InfoMessage:new{ text = _("Offline: offline-kø afventer forbindelse.") })
+        end
+        return 0
+    end
+
+    local req_url = cfg.server_url .. "/api/v1/koreader/sync/progress"
+    local remaining = {}
+    local sent_count = 0
+    for i, item in ipairs(queue) do
+        local body = json.encode(item)
+        local ok, code = self:httpRequest(req_url, "PUT", cfg.api_key, body)
+        if ok and code == 200 then
+            sent_count = sent_count + 1
+        else
+            for j = i, #queue do
+                table.insert(remaining, queue[j])
+            end
+            break
+        end
+    end
+    self:saveOfflineQueue(remaining)
+
+    if interactive then
+        if #remaining == 0 then
+            UIManager:show(InfoMessage:new{
+                text = string.format(_("[✓] Sendte %d ventende læseposition(er) fra offline-køen."), sent_count),
+            })
+            self:maybeDisableWifi()
+        else
+            UIManager:show(InfoMessage:new{
+                text = string.format(_("Sendte %d; %d venter stadig i køen."), sent_count, #remaining),
+            })
+        end
+    end
+    return sent_count
 end
 
 function OrdpresseKosync:loadConfig()
@@ -65,8 +228,12 @@ function OrdpresseKosync:loadConfig()
 end
 
 function OrdpresseKosync:httpRequest(req_url, method, api_key, body_str)
+    local is_https = type(req_url) == "string" and req_url:sub(1, 8) == "https://"
     local req_fn = http.request
-    if req_url:sub(1, 8) == "https://" and ok_https and https then
+    if is_https then
+        if not ok_https or not https then
+            return false, "tls_unavailable", ""
+        end
         https.TIMEOUT = 10
         req_fn = https.request
     else
@@ -87,13 +254,17 @@ function OrdpresseKosync:httpRequest(req_url, method, api_key, body_str)
 
     local resp_chunks = {}
     local ok, res, code = pcall(function()
-        return req_fn({
+        local req_tbl = {
             url = req_url,
             method = method,
             headers = headers,
             source = source,
             sink = ltn12.sink.table(resp_chunks),
-        })
+        }
+        if is_https then
+            req_tbl.verify = "peer"
+        end
+        return req_fn(req_tbl)
     end)
     if not ok or not res then
         return false, nil, ""
@@ -179,27 +350,44 @@ function OrdpresseKosync:pushProgress(interactive, is_close)
     local state = self:getBookProgressState(is_close)
     if not state then return end
 
+    if NetworkMgr and NetworkMgr.isConnected and not NetworkMgr:isConnected() then
+        self:enqueueOfflineState(state)
+        if interactive then
+            UIManager:show(InfoMessage:new{
+                text = string.format(_("[!] Offline: læseposition lagt i kø (%d ventende)."), self:getOfflineQueueCount()),
+            })
+        end
+        return
+    end
+
     local body = json.encode(state)
     local req_url = cfg.server_url .. "/api/v1/koreader/sync/progress"
     local ok, code, raw = self:httpRequest(req_url, "PUT", cfg.api_key, body)
 
-    if interactive then
-        if ok and code == 200 then
-            local msg = string.format(_("[✓] Læseposition gemt (%.1f %%)."), state.percentage)
-            local dec_ok, data = pcall(json.decode, raw or "")
-            if dec_ok and type(data) == "table" and type(data.goodreads) == "table" then
-                local gr_st = data.goodreads.status
-                if gr_st == "needs_review" then
-                    msg = msg .. "\n" .. _("[GR] Flere udgaver fundet – vælg udgave i menuen.")
-                elseif gr_st == "needs_auth" then
-                    msg = msg .. "\n" .. _("[!] Goodreads-cookie er udløbet (sat i kø).")
-                end
-            end
-            UIManager:show(InfoMessage:new{ text = msg })
-        else
+    if not ok or code ~= 200 then
+        self:enqueueOfflineState(state)
+        if interactive then
             UIManager:show(InfoMessage:new{
-                text = _("Kunne ikke gemme læseposition (HTTP ") .. tostring(code or "fejl") .. ").",
+                text = string.format(_("Lagt i offline-kø (HTTP %s). Sendes automatisk ved netværk."), tostring(code or "fejl")),
             })
+        end
+        return
+    end
+
+    if interactive then
+        local msg = string.format(_("[✓] Læseposition gemt (%.1f %%)."), state.percentage)
+        local dec_ok, data = pcall(json.decode, raw or "")
+        if dec_ok and type(data) == "table" and type(data.goodreads) == "table" then
+            local gr_st = data.goodreads.status
+            if gr_st == "needs_review" then
+                msg = msg .. "\n" .. _("[GR] Flere udgaver fundet – vælg udgave i menuen.")
+            elseif gr_st == "needs_auth" then
+                msg = msg .. "\n" .. _("[!] Goodreads-cookie er udløbet (sat i kø).")
+            end
+        end
+        UIManager:show(InfoMessage:new{ text = msg })
+        if self:getOfflineQueueCount() == 0 then
+            self:maybeDisableWifi()
         end
     end
 end
@@ -471,21 +659,52 @@ function OrdpresseKosync:syncGoodreadsNow()
 end
 
 function OrdpresseKosync:onCloseDocument()
-    if NetworkMgr and NetworkMgr:isConnected() then
+    if NetworkMgr and NetworkMgr.isConnected and NetworkMgr:isConnected() then
         pcall(function() self:pushProgress(false, true) end)
+    else
+        pcall(function()
+            local state = self:getBookProgressState(true)
+            if state then self:enqueueOfflineState(state) end
+        end)
     end
 end
 
 function OrdpresseKosync:onSuspend()
-    if NetworkMgr and NetworkMgr:isConnected() then
+    if NetworkMgr and NetworkMgr.isConnected and NetworkMgr:isConnected() then
         pcall(function() self:pushProgress(false, false) end)
+    else
+        pcall(function()
+            local state = self:getBookProgressState(false)
+            if state then self:enqueueOfflineState(state) end
+        end)
     end
+end
+
+function OrdpresseKosync:onNetworkConnected()
+    pcall(function() self:flushOfflineQueue(false) end)
+end
+
+function OrdpresseKosync:onEndOfBook()
+    if self._finish_prompted then return end
+    self._finish_prompted = true
+    UIManager:show(ConfirmBox:new{
+        text = _("Tillykke med bogen! Vil du markere den som færdiglæst og bedømme den på Goodreads?"),
+        ok_text = _("[GR] Ja, bedøm"),
+        cancel_text = _("Ikke nu"),
+        ok_callback = function()
+            NetworkMgr:runWhenConnected(function()
+                self:markGoodreadsFinishedDialog()
+            end)
+        end,
+    })
 end
 
 function OrdpresseKosync:onReaderReady()
     self.session_start_ts = os.time()
+    self._finish_prompted = false
     if NetworkMgr and NetworkMgr:isConnected() then
         UIManager:scheduleIn(0.8, function()
+            pcall(function() self:flushOfflineQueue(false) end)
             pcall(function() self:pullProgress(false) end)
         end)
     end
@@ -542,6 +761,16 @@ function OrdpresseKosync:addToMainMenu(menu_items)
                 callback = function()
                     NetworkMgr:runWhenConnected(function()
                         self:markGoodreadsFinishedDialog()
+                    end)
+                end,
+            },
+            {
+                text_func = function()
+                    return string.format(_("[↻] Send offline-kø (%d)"), self:getOfflineQueueCount())
+                end,
+                callback = function()
+                    NetworkMgr:runWhenConnected(function()
+                        self:flushOfflineQueue(true)
                     end)
                 end,
             },

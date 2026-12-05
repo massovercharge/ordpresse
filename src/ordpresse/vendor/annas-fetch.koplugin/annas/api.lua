@@ -7,6 +7,8 @@ local http = require("socket.http")
 local socketutil = require("socketutil")
 local T = require("annas.gettext")
 
+local ok_https, https = pcall(require, "ssl.https")
+
 local Api = {}
 
 function Api.isAuthenticationError(error_message)
@@ -76,6 +78,16 @@ function Api.makeHttpRequest(options)
         end
     end
 
+    local is_https = type(options.url) == "string" and options.url:sub(1, 8) == "https://"
+    local req_fn = http.request
+    if is_https then
+        if not ok_https or not https then
+            result.error = T("TLS/HTTPS is not available on this device")
+            return result
+        end
+        req_fn = https.request
+    end
+
     local request_params = {
         url = options.url,
         method = options.method or "GET",
@@ -84,10 +96,13 @@ function Api.makeHttpRequest(options)
         sink = sink_to_use,
         redirect = true,
     }
+    if is_https then
+        request_params.verify = "peer"
+    end
 
     logger.dbg(string.format("Annas:Api.makeHttpRequest - Request Params: URL: %s, Method: %s, Timeout: %s", request_params.url, request_params.method, tostring(options.timeout)))
 
-    local req_ok, r_val, r_code, r_headers_tbl, r_status_str = pcall(http.request, request_params)
+    local req_ok, r_val, r_code, r_headers_tbl, r_status_str = pcall(req_fn, request_params)
 
     if options.timeout then
         socketutil:reset_timeout()

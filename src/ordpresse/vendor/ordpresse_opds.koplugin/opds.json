@@ -1,7 +1,7 @@
 [
   {
     "name": "Ordpresse",
-    "url": "https://ordpresse.seame.click/opds",
+    "url": "https://ordpresse.example.com/opds",
     "username": "",
     "password": "",
     "filenameFormat": "title_author"

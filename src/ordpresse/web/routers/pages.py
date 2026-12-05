@@ -8,12 +8,16 @@ from ordpresse.config import (
     CACHE_DB_PATH,
     DATASETS_DB_PATH,
     DEFAULT_BOOKNAME,
+    get_public_url,
 )
 from ordpresse.db import Database
 from ordpresse.web.auth import (
+    LOGIN_RATE_LIMITER,
     ORDPRESSE_ADMIN_PASSWORD,
     create_session_token,
+    get_client_ip,
     is_external_request,
+    is_https_request,
     verify_session_token,
 )
 from ordpresse.web.plugin_builder import PLUGIN_RELEASE_NOTES, PLUGIN_VERSION
@@ -51,9 +55,19 @@ async def login_page(request: Request):
 @router.post("/login", response_class=HTMLResponse)
 async def login_submit(request: Request, password: str = Form("")):
     """Verify admin password (from database or environment) and issue signed session cookie."""
+    client_ip = get_client_ip(request)
+    if LOGIN_RATE_LIMITER.is_blocked(client_ip):
+        return templates.TemplateResponse(
+            request=request,
+            name="login.html",
+            context={"error": "For mange fejlede loginforsøg. Prøv igen senere."},
+            status_code=429,
+        )
+
     db = Database()
     if db.verify_admin_password(password, fallback_password=ORDPRESSE_ADMIN_PASSWORD):
-        token = create_session_token()
+        LOGIN_RATE_LIMITER.clear(client_ip)
+        token = create_session_token(db)
         resp = RedirectResponse(url="/", status_code=303)
         resp.set_cookie(
             key="ordpresse_session",
@@ -61,9 +75,11 @@ async def login_submit(request: Request, password: str = Form("")):
             max_age=30 * 86400,
             httponly=True,
             samesite="lax",
+            secure=is_https_request(request),
         )
         return resp
 
+    LOGIN_RATE_LIMITER.record_failure(client_ip)
     return templates.TemplateResponse(
         request=request,
         name="login.html",
@@ -72,7 +88,6 @@ async def login_submit(request: Request, password: str = Form("")):
     )
 
 
-@router.get("/logout")
 @router.post("/logout")
 async def logout():
     """Clear session cookie and redirect to login."""
@@ -86,6 +101,7 @@ async def index_page(request: Request):
     """Render the main dashboard."""
     datasets_ready = DATASETS_DB_PATH.exists() and DATASETS_DB_PATH.stat().st_size > 1024
     cache_ready = CACHE_DB_PATH.exists()
+    public_url = get_public_url() or str(request.base_url).rstrip("/")
     return templates.TemplateResponse(
         request=request,
         name="index.html",
@@ -97,6 +113,7 @@ async def index_page(request: Request):
             "datasets_ready": datasets_ready,
             "cache_ready": cache_ready,
             "default_bookname": DEFAULT_BOOKNAME,
+            "public_url": public_url,
         },
     )
 
@@ -117,7 +134,7 @@ def get_stats():
 
 
 @router.post("/api/v1/auth/change-password")
-def change_admin_password_endpoint(payload: ChangePasswordPayload):
+def change_admin_password_endpoint(payload: ChangePasswordPayload, request: Request):
     """Update administrator password in database (LAN-Only, session protected)."""
     if payload.new_password != payload.confirm_password:
         raise HTTPException(status_code=400, detail="De to nye adgangskoder stemmer ikke overens.")
@@ -127,5 +144,15 @@ def change_admin_password_endpoint(payload: ChangePasswordPayload):
         raise HTTPException(status_code=400, detail="Den nuværende adgangskode er forkert.")
 
     db.set_admin_password(payload.new_password)
-    return {"status": "ok", "message": "Adgangskoden er opdateret!"}
+    fresh_token = create_session_token(db)
+    resp = JSONResponse({"status": "ok", "message": "Adgangskoden er opdateret!"})
+    resp.set_cookie(
+        key="ordpresse_session",
+        value=fresh_token,
+        max_age=30 * 86400,
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+    )
+    return resp
 

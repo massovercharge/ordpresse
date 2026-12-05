@@ -101,7 +101,7 @@ function initDevices() {
         provisionForm.addEventListener('submit', async (e) => {
             e.preventDefault();
             const deviceName = deviceNameInput.value.trim();
-            const endpointUrl = endpointUrlInput.value.trim() || 'https://ordpresse.seame.click/api/v1/koreader/lookup';
+            const endpointUrl = endpointUrlInput.value.trim() || `${window.location.origin}/api/v1/koreader/lookup`;
 
             if (!deviceName) return;
 

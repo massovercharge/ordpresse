@@ -382,6 +382,8 @@ def test_luajit21_compiles_all_lua_sources():
     ):
         for p in sorted((Path("src/ordpresse/vendor") / d).glob("*.lua")):
             targets.append((str(p), p.read_text(encoding="utf-8")))
+    for p in sorted((Path("src/ordpresse/vendor/annas-fetch.koplugin")).rglob("*.lua")):
+        targets.append((str(p), p.read_text(encoding="utf-8")))
 
     for name, src in targets:
         err = compile_check(src, f"@{name}")

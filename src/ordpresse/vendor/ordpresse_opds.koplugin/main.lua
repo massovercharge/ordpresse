@@ -9,6 +9,21 @@ local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local _ = require("gettext")
 
+local ok_url, socket_url = pcall(require, "socket.url")
+
+local function isOrdpresseEntry(entry, base_url)
+    if type(entry) ~= "table" then return false end
+    if (entry.title and entry.title:find("Ordpresse")) or (entry.name and entry.name:find("Ordpresse")) then
+        return true
+    end
+    if type(base_url) == "string" and base_url ~= "" and type(entry.url) == "string" then
+        if entry.url:find(base_url .. "/opds", 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
 local OrdpresseOpds = WidgetContainer:extend{
     name = "ordpresse_opds",
 }
@@ -18,9 +33,33 @@ function OrdpresseOpds:init()
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
     end
+    self:onDispatcherRegisterActions()
+end
+
+function OrdpresseOpds:onDispatcherRegisterActions()
+    if self._dispatcher_registered then return end
+    local ok_disp, Dispatcher = pcall(require, "dispatcher")
+    if not ok_disp or not Dispatcher or not Dispatcher.registerAction then return end
+    self._dispatcher_registered = true
+    pcall(Dispatcher.registerAction, Dispatcher, "ordpresse_opds_sync", {
+        category = "none",
+        event = "OrdpresseOpdsSync",
+        title = _("Ordpresse: Forbind OPDS Bogkatalog"),
+        general = true,
+    })
+end
+
+function OrdpresseOpds:onOrdpresseOpdsSync()
+    local ok, msg = self:syncOpds(true)
+    UIManager:show(InfoMessage:new{ text = msg })
+    return true
 end
 
 function OrdpresseOpds:addToMainMenu(menu_items)
+    -- Når Ordpresse hovedpluginet (bridge) er indlæst, ligger OPDS allerede i ordpresse_hub
+    if package.loaded["ordpresse.bridge"] ~= nil then
+        return
+    end
     menu_items.ordpresse_opds_sync = {
         text = _("[OPDS] Ordpresse: Forbind OPDS Bogkatalog"),
         sorting_hint = "more_tools",
@@ -77,7 +116,8 @@ function OrdpresseOpds:syncOpds(is_manual)
 
     local opds_url = base_url .. "/opds"
     if api_key ~= "" then
-        opds_url = opds_url .. "?api_key=" .. api_key
+        local esc_key = (ok_url and socket_url and socket_url.escape) and socket_url.escape(api_key) or api_key
+        opds_url = opds_url .. "?api_key=" .. esc_key
     end
 
     local entry = {
@@ -101,7 +141,7 @@ function OrdpresseOpds:syncOpds(is_manual)
             local servers = opds_settings:readSetting("servers") or {}
             local s_found = false
             for idx, s in ipairs(servers) do
-                if (s.title and s.title:find("Ordpresse")) or (s.name and s.name:find("Ordpresse")) or (s.url and s.url:find("/opds")) then
+                if isOrdpresseEntry(s, base_url) then
                     servers[idx] = entry
                     s_found = true
                     break
@@ -116,7 +156,7 @@ function OrdpresseOpds:syncOpds(is_manual)
             local catalogs = opds_settings:readSetting("catalogs") or {}
             local c_found = false
             for idx, s in ipairs(catalogs) do
-                if (s.title and s.title:find("Ordpresse")) or (s.name and s.name:find("Ordpresse")) or (s.url and s.url:find("/opds")) then
+                if isOrdpresseEntry(s, base_url) then
                     catalogs[idx] = entry
                     c_found = true
                     break
@@ -136,7 +176,7 @@ function OrdpresseOpds:syncOpds(is_manual)
         local gs = G_reader_settings:readSetting("opds_servers") or {}
         local g_found = false
         for idx, s in ipairs(gs) do
-            if (s.title and s.title:find("Ordpresse")) or (s.name and s.name:find("Ordpresse")) or (s.url and s.url:find("/opds")) then
+            if isOrdpresseEntry(s, base_url) then
                 gs[idx] = entry
                 g_found = true
                 break

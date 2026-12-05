@@ -277,8 +277,8 @@ function SearchDialog:onMenuChoice(item)
 end
 
 function SearchDialog:onMenuHold(item)
-    local book = self.books[item.book_index]
-    if type(book) ~= "table" and not book.author and not book.title then
+    local book = item and self.books and self.books[item.book_index] or nil
+    if type(book) ~= "table" or (not book.author and not book.title) then
         return
     end
 

@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import html as html_lib
 import json
 from pathlib import Path
 import re
@@ -38,6 +39,17 @@ from ordpresse.sources.nordic_1800s import (
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_CACHE_PATHS: set[str] = set()
 _INITIALIZED_DATASETS_PATHS: set[str] = set()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_path_lock(path: Path) -> threading.RLock:
+    key = str(path.resolve())
+    with _INIT_LOCK:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
 
 
 def get_connection(db_path: Path, read_only: bool = False, synchronous_off: bool = False) -> sqlite3.Connection:
@@ -207,7 +219,12 @@ def clean_corrupted_cached_definitions(conn: sqlite3.Connection) -> int:
 
             # Update headword in HTML header if changed
             if effective_hw != raw_hw:
-                repaired_html = re.sub(r"(<div><b>)[^<]+(</b>)", rf"\g<1>{effective_hw}\g<2>", repaired_html)
+                repaired_html = re.sub(
+                    r"(<div><b>)[^<]+(</b>)",
+                    lambda m: f"{m.group(1)}{html_lib.escape(effective_hw, quote=True)}{m.group(2)}",
+                    repaired_html,
+                    count=1,
+                )
 
             # Polish single-layer ODS entries and suppress identical headword parentheses
             m_header = re.search(r"<div><b>([^<]+)</b>(?:\s*<i>([^<]*)</i>)?\s*<small>\(([^)]+)\)</small></div>", repaired_html)
@@ -309,6 +326,13 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 password_hash TEXT NOT NULL,
                 salt TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_security (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                session_secret TEXT NOT NULL,
+                session_epoch INTEGER NOT NULL DEFAULT 1,
                 updated_at TEXT NOT NULL
             );
 
@@ -512,53 +536,81 @@ class Database:
 
     def __init__(
         self,
-        datasets_path: Path = DATASETS_DB_PATH,
-        cache_path: Path = CACHE_DB_PATH,
+        datasets_path: Optional[Path] = None,
+        cache_path: Optional[Path] = None,
         bulk_mode: bool = False,
     ):
-        self.datasets_path = datasets_path
-        self.cache_path = cache_path
+        from ordpresse import config as _cfg
+
+        self.datasets_path = datasets_path if datasets_path is not None else _cfg.DATASETS_DB_PATH
+        self.cache_path = cache_path if cache_path is not None else _cfg.CACHE_DB_PATH
         self.bulk_mode = bulk_mode
-        self._write_lock = threading.Lock()
-        self._datasets_conn: Optional[sqlite3.Connection] = None
-        self._cache_conn: Optional[sqlite3.Connection] = None
+        self._write_lock = _get_path_lock(self.cache_path)
+        self._datasets_lock = _get_path_lock(self.datasets_path)
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._opened_conns: list[sqlite3.Connection] = []
 
     @property
     def datasets_conn(self) -> sqlite3.Connection:
-        if self._datasets_conn is None:
-            key = str(self.datasets_path.resolve())
-            needs_init = (not self.datasets_path.exists()) or (key not in _INITIALIZED_DATASETS_PATHS)
-            self._datasets_conn = get_connection(
+        conn = getattr(self._local, "datasets_conn", None)
+        if conn is not None:
+            return conn
+        key = str(self.datasets_path.resolve())
+        with _INIT_LOCK:
+            existed = self.datasets_path.exists()
+            conn = get_connection(
                 self.datasets_path,
                 synchronous_off=self.bulk_mode,
             )
+            needs_init = (not existed) or (key not in _INITIALIZED_DATASETS_PATHS)
+            if not needs_init:
+                has_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cor_forms'"
+                ).fetchone()
+                if has_table is None:
+                    needs_init = True
             if needs_init:
-                with _INIT_LOCK:
-                    if (not self.datasets_path.exists()) or (key not in _INITIALIZED_DATASETS_PATHS):
-                        init_datasets_db(self._datasets_conn)
-                        _INITIALIZED_DATASETS_PATHS.add(key)
-        return self._datasets_conn
+                init_datasets_db(conn)
+                _INITIALIZED_DATASETS_PATHS.add(key)
+        self._local.datasets_conn = conn
+        with self._conns_lock:
+            self._opened_conns.append(conn)
+        return conn
 
     @property
     def cache_conn(self) -> sqlite3.Connection:
-        if self._cache_conn is None:
-            key = str(self.cache_path.resolve())
-            needs_init = (not self.cache_path.exists()) or (key not in _INITIALIZED_CACHE_PATHS)
-            self._cache_conn = get_connection(self.cache_path)
+        conn = getattr(self._local, "cache_conn", None)
+        if conn is not None:
+            return conn
+        key = str(self.cache_path.resolve())
+        with _INIT_LOCK:
+            existed = self.cache_path.exists()
+            conn = get_connection(self.cache_path)
+            needs_init = (not existed) or (key not in _INITIALIZED_CACHE_PATHS)
+            if not needs_init:
+                has_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='definitions'"
+                ).fetchone()
+                if has_table is None:
+                    needs_init = True
             if needs_init:
-                with _INIT_LOCK:
-                    if (not self.cache_path.exists()) or (key not in _INITIALIZED_CACHE_PATHS):
-                        init_cache_db(self._cache_conn)
-                        _INITIALIZED_CACHE_PATHS.add(key)
-        return self._cache_conn
+                init_cache_db(conn)
+                _INITIALIZED_CACHE_PATHS.add(key)
+        self._local.cache_conn = conn
+        with self._conns_lock:
+            self._opened_conns.append(conn)
+        return conn
 
     def close(self) -> None:
-        if self._datasets_conn:
-            self._datasets_conn.close()
-            self._datasets_conn = None
-        if self._cache_conn:
-            self._cache_conn.close()
-            self._cache_conn = None
+        with self._conns_lock:
+            for c in self._opened_conns:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            self._opened_conns.clear()
+        self._local = threading.local()
 
     def __enter__(self) -> "Database":
         return self
@@ -669,6 +721,7 @@ class Database:
         html_content: str,
         synonyms: list[str],
     ) -> None:
+        w_clean = word.strip().lower()
         with self._write_lock:
             with self.cache_conn:
                 self.cache_conn.execute(
@@ -677,7 +730,7 @@ class Database:
                     VALUES (?, ?, ?, ?, ?)
                     """,
                     (
-                        word.lower(),
+                        w_clean,
                         source,
                         headword,
                         html_content,
@@ -686,7 +739,7 @@ class Database:
                 )
                 self.cache_conn.execute(
                     "DELETE FROM lookup_misses WHERE word = ?",
-                    (word.strip().lower(),),
+                    (w_clean,),
                 )
 
     def record_lookup_miss(self, word: str) -> None:
@@ -931,7 +984,7 @@ class Database:
             SELECT DISTINCT fullform, pos
             FROM cor_forms
             WHERE lemma = ?
-              AND norm_status != 'U'
+              AND (norm_status IS NULL OR norm_status != 'U')
               AND fullform NOT LIKE '-%'
               AND fullform NOT LIKE '%-'
             LIMIT 100
@@ -972,17 +1025,19 @@ class Database:
         """Fetch all lemmas that have definitions in COR, along with their inflections."""
         if not self.datasets_path.exists():
             return []
+        if limit is not None and limit <= 0:
+            return []
         cur = self.datasets_conn.cursor()
-        limit_clause = f"LIMIT {limit}" if limit else ""
-        cur.execute(
-            f"""
+        base_sql = """
             SELECT cs.sense_id, cs.lemma_id, cs.lemma, cs.pos, cd.definition, cd.examples
             FROM cor_sem cs
             JOIN cor_definitions cd ON cd.sense_id = cs.sense_id
             WHERE cs.lemma != ''
-            {limit_clause}
             """
-        )
+        if limit is not None:
+            cur.execute(base_sql + " LIMIT ?", (int(limit),))
+        else:
+            cur.execute(base_sql)
         rows = cur.fetchall()
         lemma_map: dict[str, dict] = {}
         id_to_lemma: dict[str, str] = {}
@@ -1131,32 +1186,35 @@ class Database:
         return results
 
     def update_cor_definition(self, lemma_or_id: str, new_definition: str) -> bool:
-        """Permanently update a definition in datasets.sqlite3 (cor_definitions) for a lemma or sense_id."""
+        """Permanently update a truncated definition in datasets.sqlite3 (cor_definitions)."""
         if not self.datasets_path.exists():
             return False
-        cur = self.datasets_conn.cursor()
         target = lemma_or_id.strip()
-        updated = 0
-        if target.startswith("COR.SEM."):
-            cur.execute(
-                "UPDATE cor_definitions SET definition = ? WHERE sense_id = ?",
-                (new_definition, target),
-            )
-            updated = cur.rowcount
-        else:
-            cur.execute(
-                """
-                UPDATE cor_definitions
-                SET definition = ?
-                WHERE sense_id IN (
-                    SELECT sense_id FROM cor_sem WHERE lower(lemma) = ?
+        with self._datasets_lock:
+            conn = self.datasets_conn
+            cur = conn.cursor()
+            updated = 0
+            if target.startswith("COR.SEM."):
+                cur.execute(
+                    "UPDATE cor_definitions SET definition = ? WHERE sense_id = ?",
+                    (new_definition, target),
                 )
-                """,
-                (new_definition, target.lower()),
-            )
-            updated = cur.rowcount
-        self.datasets_conn.commit()
-        return updated > 0
+                updated = cur.rowcount
+            else:
+                cur.execute(
+                    """
+                    UPDATE cor_definitions
+                    SET definition = ?
+                    WHERE sense_id IN (
+                        SELECT sense_id FROM cor_sem WHERE lower(lemma) = ?
+                    )
+                      AND (definition LIKE '%…' OR definition LIKE '%...')
+                    """,
+                    (new_definition, target.lower()),
+                )
+                updated = cur.rowcount
+            conn.commit()
+            return updated > 0
 
     # ---------------------------------------------------------
     # API Keys & KOReader Online Cache (V10.2 Zero-Trust)
@@ -1164,12 +1222,14 @@ class Database:
 
     def create_api_key(self, device_name: str, custom_key: Optional[str] = None) -> tuple[str, dict]:
         """Generate a cryptographically secure API key or use custom key, and store its SHA-256 hash."""
-        if custom_key and custom_key.strip():
+        is_custom = bool(custom_key and custom_key.strip())
+        if is_custom:
             c = custom_key.strip()
-            if not c.startswith("ord_"):
-                c = f"ord_{c}"
-            c = re.sub(r"[^a-zA-Z0-9_-]", "", c)[:64]
-            raw_key = c
+            suffix_raw = c[4:] if c.startswith("ord_") else c
+            suffix = re.sub(r"[^a-zA-Z0-9_-]", "", suffix_raw)[:60]
+            if len(suffix) < 5:
+                raise ValueError("Brugerdefineret API-nøgle skal være mindst 5 alfanumeriske tegn (ekskl. 'ord_').")
+            raw_key = f"ord_{suffix}"
         else:
             raw_key = f"ord_{secrets.token_hex(24)}"
         key_prefix = raw_key[:8]
@@ -1180,6 +1240,8 @@ class Database:
             with self.cache_conn as conn:
                 existing = conn.execute("SELECT id FROM api_keys WHERE key_hash = ?", (key_hash,)).fetchone()
                 if existing:
+                    if is_custom:
+                        raise ValueError("Denne API-nøgle er allerede i brug eller har tidligere været oprettet.")
                     conn.execute(
                         "UPDATE api_keys SET is_active = 1, device_name = ?, revoked_at = NULL WHERE id = ?",
                         (device_name.strip(), existing["id"]),
@@ -1264,7 +1326,7 @@ class Database:
         if not row:
             return None
         row_dict = dict(row)
-        if row_dict["status"] == "NOT_FOUND" and row_dict.get("expires_at"):
+        if row_dict.get("expires_at") is not None:
             if int(time.time()) > row_dict["expires_at"]:
                 return None
         return row_dict
@@ -1289,8 +1351,50 @@ class Database:
                     (lookup_key.lower().strip(), status, payload_json, now, expires_at),
                 )
 
+    def get_or_create_session_security(self) -> tuple[str, int]:
+        """Return persistent (session_secret, session_epoch), creating a random 32-byte secret on first use."""
+        row = self.cache_conn.execute(
+            "SELECT session_secret, session_epoch FROM app_security WHERE id = 1"
+        ).fetchone()
+        if row:
+            return str(row["session_secret"]), int(row["session_epoch"])
+
+        now = datetime.now(timezone.utc).isoformat()
+        with self._write_lock:
+            with self.cache_conn as conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO app_security (id, session_secret, session_epoch, updated_at)
+                    VALUES (1, ?, 1, ?)
+                    """,
+                    (secrets.token_hex(32), now),
+                )
+                row = conn.execute(
+                    "SELECT session_secret, session_epoch FROM app_security WHERE id = 1"
+                ).fetchone()
+                return str(row["session_secret"]), int(row["session_epoch"])
+
+    def bump_session_epoch(self) -> int:
+        """Increment session_epoch to invalidate all previously issued session cookies."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._write_lock:
+            with self.cache_conn as conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO app_security (id, session_secret, session_epoch, updated_at)
+                    VALUES (1, ?, 1, ?)
+                    """,
+                    (secrets.token_hex(32), now),
+                )
+                conn.execute(
+                    "UPDATE app_security SET session_epoch = session_epoch + 1, updated_at = ? WHERE id = 1",
+                    (now,),
+                )
+                row = conn.execute("SELECT session_epoch FROM app_security WHERE id = 1").fetchone()
+                return int(row["session_epoch"])
+
     def set_admin_password(self, new_password: str) -> None:
-        """Store new administrator password hashed with PBKDF2-HMAC-SHA256 and unique salt."""
+        """Store new administrator password hashed with PBKDF2-HMAC-SHA256 and invalidate old sessions."""
         salt = secrets.token_bytes(16)
         p_hash = hashlib.pbkdf2_hmac("sha256", new_password.encode("utf-8"), salt, 100_000).hex()
         salt_hex = salt.hex()
@@ -1303,6 +1407,17 @@ class Database:
                     VALUES (1, ?, ?, ?)
                     """,
                     (p_hash, salt_hex, now),
+                )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO app_security (id, session_secret, session_epoch, updated_at)
+                    VALUES (1, ?, 1, ?)
+                    """,
+                    (secrets.token_hex(32), now),
+                )
+                conn.execute(
+                    "UPDATE app_security SET session_epoch = session_epoch + 1, updated_at = ? WHERE id = 1",
+                    (now,),
                 )
 
     def verify_admin_password(self, candidate: str, fallback_password: str = "ordpresse") -> bool:
@@ -1772,30 +1887,30 @@ class Database:
         crosspoint_last_error: Optional[str] = None,
     ) -> dict:
         """Update Goodreads & CrossPoint configuration fields while preserving unspecified settings."""
-        cur_cfg = self.get_goodreads_config()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        merged = {
-            "enabled": int(enabled if enabled is not None else cur_cfg["enabled"]),
-            "cookie_header": cookie_header.strip() if cookie_header is not None else cur_cfg["cookie_header"],
-            "user_id": user_id.strip() if user_id is not None else cur_cfg["user_id"],
-            "user_name": user_name.strip() if user_name is not None else cur_cfg["user_name"],
-            "session_valid": int(session_valid if session_valid is not None else cur_cfg["session_valid"]),
-            "last_verified_at": last_verified_at if last_verified_at is not None else cur_cfg["last_verified_at"],
-            "last_error": last_error if last_error is not None else cur_cfg["last_error"],
-            "notify_webhook_url": notify_webhook_url.strip() if notify_webhook_url is not None else cur_cfg["notify_webhook_url"],
-            "min_progress_delta": float(min_progress_delta if min_progress_delta is not None else cur_cfg["min_progress_delta"]),
-            "start_threshold_pct": float(start_threshold_pct if start_threshold_pct is not None else cur_cfg["start_threshold_pct"]),
-            "finish_threshold_pct": float(finish_threshold_pct if finish_threshold_pct is not None else cur_cfg["finish_threshold_pct"]),
-            "crosspoint_enabled": int(crosspoint_enabled if crosspoint_enabled is not None else cur_cfg["crosspoint_enabled"]),
-            "crosspoint_url": (crosspoint_url.strip().rstrip("/") if crosspoint_url is not None else cur_cfg["crosspoint_url"]) or "https://sync.crosspointreader.com",
-            "crosspoint_username": crosspoint_username.strip() if crosspoint_username is not None else cur_cfg["crosspoint_username"],
-            "crosspoint_auth_key": crosspoint_auth_key.strip().lower() if crosspoint_auth_key is not None else cur_cfg["crosspoint_auth_key"],
-            "crosspoint_poll_seconds": max(30, int(crosspoint_poll_seconds if crosspoint_poll_seconds is not None else cur_cfg["crosspoint_poll_seconds"])),
-            "crosspoint_last_poll_at": crosspoint_last_poll_at if crosspoint_last_poll_at is not None else cur_cfg["crosspoint_last_poll_at"],
-            "crosspoint_last_error": crosspoint_last_error if crosspoint_last_error is not None else cur_cfg["crosspoint_last_error"],
-            "updated_at": now_iso,
-        }
         with self._write_lock:
+            cur_cfg = self.get_goodreads_config()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            merged = {
+                "enabled": int(enabled if enabled is not None else cur_cfg["enabled"]),
+                "cookie_header": cookie_header.strip() if cookie_header is not None else cur_cfg["cookie_header"],
+                "user_id": user_id.strip() if user_id is not None else cur_cfg["user_id"],
+                "user_name": user_name.strip() if user_name is not None else cur_cfg["user_name"],
+                "session_valid": int(session_valid if session_valid is not None else cur_cfg["session_valid"]),
+                "last_verified_at": last_verified_at if last_verified_at is not None else cur_cfg["last_verified_at"],
+                "last_error": last_error if last_error is not None else cur_cfg["last_error"],
+                "notify_webhook_url": notify_webhook_url.strip() if notify_webhook_url is not None else cur_cfg["notify_webhook_url"],
+                "min_progress_delta": float(min_progress_delta if min_progress_delta is not None else cur_cfg["min_progress_delta"]),
+                "start_threshold_pct": float(start_threshold_pct if start_threshold_pct is not None else cur_cfg["start_threshold_pct"]),
+                "finish_threshold_pct": float(finish_threshold_pct if finish_threshold_pct is not None else cur_cfg["finish_threshold_pct"]),
+                "crosspoint_enabled": int(crosspoint_enabled if crosspoint_enabled is not None else cur_cfg["crosspoint_enabled"]),
+                "crosspoint_url": (crosspoint_url.strip().rstrip("/") if crosspoint_url is not None else cur_cfg["crosspoint_url"]) or "https://sync.crosspointreader.com",
+                "crosspoint_username": crosspoint_username.strip() if crosspoint_username is not None else cur_cfg["crosspoint_username"],
+                "crosspoint_auth_key": crosspoint_auth_key.strip().lower() if crosspoint_auth_key is not None else cur_cfg["crosspoint_auth_key"],
+                "crosspoint_poll_seconds": max(30, int(crosspoint_poll_seconds if crosspoint_poll_seconds is not None else cur_cfg["crosspoint_poll_seconds"])),
+                "crosspoint_last_poll_at": crosspoint_last_poll_at if crosspoint_last_poll_at is not None else cur_cfg["crosspoint_last_poll_at"],
+                "crosspoint_last_error": crosspoint_last_error if crosspoint_last_error is not None else cur_cfg["crosspoint_last_error"],
+                "updated_at": now_iso,
+            }
             with self.cache_conn as conn:
                 conn.execute(
                     """
@@ -1911,6 +2026,7 @@ class Database:
     def replace_goodreads_want_to_read(self, items: list[dict]) -> int:
         """Replace cached Want-to-Read shelf entries with freshly fetched items."""
         now = int(time.time())
+        inserted = 0
         with self._write_lock:
             with self.cache_conn as conn:
                 conn.execute("DELETE FROM goodreads_want_to_read")
@@ -1922,7 +2038,7 @@ class Database:
                     author = str(it.get("author") or "").strip()
                     conn.execute(
                         """
-                        INSERT INTO goodreads_want_to_read (
+                        INSERT OR REPLACE INTO goodreads_want_to_read (
                             goodreads_book_id, work_id, title, author, norm_key,
                             isbn13, isbn10, num_pages, pub_year, edition_format,
                             cover_url, ratings_count, review_id, fetched_at
@@ -1945,7 +2061,8 @@ class Database:
                             now,
                         ),
                     )
-        return len(items)
+                    inserted += 1
+        return inserted
 
     def list_goodreads_want_to_read(self, limit: int = 500) -> list[dict]:
         """Return cached Want-to-Read shelf books."""
@@ -1999,11 +2116,11 @@ class Database:
 
         now = int(time.time())
         candidates_json = json.dumps(data.get("candidates") or [], ensure_ascii=False)
-        existing = self.get_goodreads_mapping(book_key=book_key, partial_md5=clean_md5, title=title, author=author)
-        if existing:
-            book_key = existing["book_key"]
-
         with self._write_lock:
+            existing = self.get_goodreads_mapping(book_key=book_key, partial_md5=clean_md5, title=title, author=author)
+            if existing:
+                book_key = existing["book_key"]
+
             with self.cache_conn as conn:
                 conn.execute(
                     """

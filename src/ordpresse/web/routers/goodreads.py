@@ -13,11 +13,18 @@ import httpx
 from pydantic import BaseModel, Field
 
 from ordpresse.db import Database
-from ordpresse.services.crosspoint_sync import DEFAULT_CROSSPOINT_SYNC_URL, hash_kosync_password
+from ordpresse.net_security import SSRFError, validate_outbound_url
+from ordpresse.services.crosspoint_sync import (
+    DEFAULT_CROSSPOINT_SYNC_URL,
+    format_utc_date_from_timestamp,
+    hash_kosync_password,
+    parse_crosspoint_timestamp,
+)
 from ordpresse.web.state import crosspoint_service, goodreads_service
 
 logger = logging.getLogger(__name__)
 
+_REAL_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 router = APIRouter()
 
 
@@ -351,10 +358,15 @@ async def test_goodreads_webhook_admin(payload: Optional[GoodreadsWebhookTestPay
     url = (opts.notify_webhook_url or cfg.get("notify_webhook_url") or "").strip()
     if not url:
         raise HTTPException(status_code=400, detail="Indtast en webhook-URL først.")
+    is_real_client = httpx.AsyncClient is _REAL_HTTPX_ASYNC_CLIENT
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
+        safe_url = validate_outbound_url(url, resolve_dns=is_real_client)
+    except SSRFError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=False) as client:
             resp = await client.post(
-                url,
+                safe_url,
                 json={
                     "event": "goodreads_webhook_test",
                     "source": "ordpresse",
@@ -411,6 +423,15 @@ async def flush_goodreads_queue_admin():
 @router.post("/api/v1/goodreads/crosspoint/config")
 async def save_crosspoint_config_admin(payload: CrossPointConfigPayload):
     """Save CrossPoint Reader Sync (sync.crosspointreader.com) credentials & optionally test + poll."""
+    if payload.crosspoint_url is not None and payload.crosspoint_url.strip():
+        try:
+            validate_outbound_url(
+                payload.crosspoint_url,
+                require_https=True,
+                resolve_dns=(crosspoint_service.transport is None),
+            )
+        except SSRFError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     db = Database()
     auth_key: Optional[str] = None
     if payload.crosspoint_auth_key is not None and payload.crosspoint_auth_key.strip():
@@ -483,8 +504,8 @@ async def sync_single_crosspoint_book_admin(document: str):
     cp_status = str(snap.get("status") or "").lower()
     pct = float(snap.get("percentage") or 0.0)
     is_finished = cp_status in ("finished", "completed", "read") or pct >= 98.0
-    ts = int(snap.get("remote_timestamp") or 0)
-    event_date = datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts > 0 else None
+    ts = parse_crosspoint_timestamp(snap.get("remote_timestamp"))
+    event_date = format_utc_date_from_timestamp(ts)
 
     res = await goodreads_service.sync_reading_event(
         partial_md5=snap["document"],

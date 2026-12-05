@@ -52,7 +52,8 @@ function Cache:_ensureInit()
             util.makePath(dir)
             if not util.directoryExists(dir) then
                 logger.warn("Cache: util.makePath failed, falling back to os.execute")
-                os.execute(string.format('mkdir -p %q', dir))
+                local safe_dir = "'" .. tostring(dir):gsub("'", "'\\''") .. "'"
+                os.execute("mkdir -p " .. safe_dir)
             end
         end
     end

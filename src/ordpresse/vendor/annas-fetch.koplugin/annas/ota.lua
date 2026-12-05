@@ -224,7 +224,7 @@ function Ota.installUpdate(zip_filepath, plugin_base_path)
         end
     end
 
-    os.execute("rm -rf " .. target_plugin_dir)
+    os.execute("rm -rf " .. shell_quote(target_plugin_dir))
     logger.info("Annas:Ota.installUpdate - Trying to clean up old plugin files: " .. target_plugin_dir)
     
     if unpacked_dir then
@@ -274,6 +274,15 @@ function Ota.startUpdateProcess(plugin_path_from_main)
         return
     end
 
+    -- Ordpresse edition of annas-fetch is updated through Ordpresse Butik rather than upstream GitHub
+    if GITHUB_REPO ~= "" then
+        _show_ota_final_message(
+            T("Updates for this Ordpresse edition of Anna's Fetch are managed via Ordpresse Butik."),
+            false
+        )
+        return
+    end
+
     _show_ota_status_loading(T("Checking for updates..."))
 
     local fetch_result = Ota.fetchLatestReleaseInfo()
@@ -316,7 +325,7 @@ function Ota.startUpdateProcess(plugin_path_from_main)
 
     --local download_url = assets[1].browser_download_url
     local download_url = release_info.zipball_url
-    local release_msg = release_info.body:match("([^%.]*)")
+    local release_msg = (type(release_info.body) == "string" and release_info.body:match("([^%.]*)")) or ""
     local asset_name = "annas_plugin_update.zip"
 
     local current_version = Ota.getCurrentPluginVersion(plugin_path_from_main)

@@ -1,5 +1,6 @@
 """Canonical E-Ink HTML formatter and POS normalizer for KOReader."""
 
+import html
 import re
 from ordpresse.models import CanonicalEntry
 from ordpresse.orthography import is_artificial_ods_synonym
@@ -76,10 +77,11 @@ def normalize_pos(pos: str) -> str:
     m = re.match(r"^(sb\.?|adj\.?|vb\.?|adv\.?)", p)
     if m:
         base = m.group(1).rstrip(".")
-        if "fk" in p:
-            return "sb. fk."
-        if "itk" in p:
-            return "sb. itk."
+        if base == "sb":
+            if "fk" in p:
+                return "sb. fk."
+            if "itk" in p:
+                return "sb. itk."
         return f"{base}."
 
     return p
@@ -143,33 +145,33 @@ def render_canonical_html(entry: CanonicalEntry) -> str:
         and meta_inner.lower() != entry.headword.lower()
         and meta_inner.replace("-", "").lower() != entry.headword.replace("-", "").lower()
     ):
-        meta_str = f" <small>({meta_inner})</small>"
+        meta_str = f" <small>({html.escape(meta_inner, quote=True)})</small>"
     else:
         meta_str = ""
 
-    pos_str = f" <i>{entry.pos}</i>" if entry.pos else ""
-    parts = [f"<div><b>{entry.headword}</b>{pos_str}{meta_str}</div>"]
+    pos_str = f" <i>{html.escape(entry.pos, quote=True)}</i>" if entry.pos else ""
+    parts = [f"<div><b>{html.escape(entry.headword, quote=True)}</b>{pos_str}{meta_str}</div>"]
 
     # Layer 1: Immediate 2-second TL;DR Hook (<= 165 chars)
     # Smart handling: Omit if single definition or identical to first definition
     if should_render_summary_hook(entry):
         parts.append(
             f'<div style="margin:3px 0;padding:2px 6px;border-left:2px solid #555;">'
-            f"<b>•</b> {entry.summary_hook}</div>"
+            f"<b>•</b> {html.escape(entry.summary_hook, quote=True)}</div>"
         )
 
     # Layer 2A: Historical Senses (ODS / 1700–1950)
     if entry.historical_senses:
         parts.append('<div><small><b>HISTORISK BETYDNING (ODS / 1700–1950)</b></small><ol>')
         for s in entry.historical_senses[:4]:
-            lbl = f"<i>({s.label})</i> " if s.label else ""
-            q_auth = f" ({s.quote_author})" if s.quote_author else ""
+            lbl = f"<i>({html.escape(s.label, quote=True)})</i> " if s.label else ""
+            q_auth = f" ({html.escape(s.quote_author, quote=True)})" if s.quote_author else ""
             q = ""
             if s.quote:
                 clean_q = s.quote.split("|")[0].strip()
                 if clean_q:
-                    q = f'<br><small><i>»{clean_q}«</i>{q_auth}</small>'
-            parts.append(f"<li>{lbl}{s.definition}{q}</li>")
+                    q = f'<br><small><i>»{html.escape(clean_q, quote=True)}«</i>{q_auth}</small>'
+            parts.append(f"<li>{lbl}{html.escape(s.definition, quote=True)}{q}</li>")
         parts.append("</ol></div>")
 
     # Layer 2B: Modern Senses (COR-SEM / DDO)
@@ -180,25 +182,25 @@ def render_canonical_html(entry: CanonicalEntry) -> str:
         sense_limit = 6 if has_ddo else 3
         parts.append(f"<div>{hdr}<ol>")
         for s in entry.modern_senses[:sense_limit]:
-            lbl = f"<i>({s.label})</i> " if s.label else ""
+            lbl = f"<i>({html.escape(s.label, quote=True)})</i> " if s.label else ""
             q = ""
             if s.quote:
                 clean_q = s.quote.split("|")[0].strip()
                 if clean_q:
-                    q = f'<br><small><i>»{clean_q}«</i></small>'
-            parts.append(f"<li>{lbl}{s.definition}{q}</li>")
+                    q = f'<br><small><i>»{html.escape(clean_q, quote=True)}«</i></small>'
+            parts.append(f"<li>{lbl}{html.escape(s.definition, quote=True)}{q}</li>")
         parts.append("</ol></div>")
 
     # Layer 3: Cultural & Historical Realia Note
     if entry.realia_note:
         parts.append(
-            f'<div style="margin-top:3px;"><small><b>[Historisk kontekst]:</b> {entry.realia_note}</small></div>'
+            f'<div style="margin-top:3px;"><small><b>[Historisk kontekst]:</b> {html.escape(entry.realia_note, quote=True)}</small></div>'
         )
 
     # Footer: Compact Source Attribution
     if entry.sources_used:
         unique_srcs = " · ".join(dict.fromkeys(entry.sources_used))
-        parts.append(f'<div><small style="color:#666;">Kilde: {unique_srcs}</small></div>')
+        parts.append(f'<div><small style="color:#666;">Kilde: {html.escape(unique_srcs, quote=True)}</small></div>')
 
     return "".join(parts)
 

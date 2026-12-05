@@ -4,12 +4,17 @@ services:
     container_name: ordpresse
     restart: unless-stopped
     ports:
-      - "${HOST_PORT:-18088}:8088"
+      - "127.0.0.1:${HOST_PORT:-18088}:8088"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
       - PORT=8088
       - HOST=0.0.0.0
       - ORDPRESSE_DATA_DIR=/app/data
-      - ORDPRESSE_ADMIN_PASSWORD=${ORDPRESSE_ADMIN_PASSWORD:-ordpresse}
+      - ORDPRESSE_PUBLIC_URL=${ORDPRESSE_PUBLIC_URL:-}
+      - ORDPRESSE_ADMIN_PASSWORD=${ORDPRESSE_ADMIN_PASSWORD:-}
       - ORDPRESSE_SECRET_KEY=${ORDPRESSE_SECRET_KEY:-}
     volumes:
       - ./data:/app/data

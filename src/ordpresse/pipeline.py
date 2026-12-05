@@ -3,6 +3,7 @@ import asyncio
 from ordpresse.sources.rate_limiter import coordinator, ScrapeCoordinator
 """Pipeline orchestrator linking SQLite datasets, EPUB scanners, scrapers, and StarDict compiler."""
 
+import copy
 from dataclasses import dataclass
 import logging
 from pathlib import Path
@@ -43,6 +44,7 @@ from ordpresse.sources.molbech_1859 import (
 )
 from ordpresse.sources.nordic_1800s import (
     NORDIC_1800S_ENTRIES,
+    enrich_canonical_entry_with_historical,
     get_nordic_1800s_entry,
 )
 from ordpresse.sources.ods_scraper import ODSScraperRateLimitError
@@ -86,12 +88,48 @@ def _prune_old_build_dirs(output_dir: Path, keep: int, preserve_dir: Path) -> No
 
 
 
+def _extract_historical_canonical_from_cached_html(
+    headword: str,
+    html_content: str,
+    source: str = "ODS",
+) -> Optional[CanonicalEntry]:
+    """Parse rendered KOReader cache HTML into a CanonicalEntry with historical_senses."""
+    if not html_content:
+        return None
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html_content, "html.parser")
+    pos = ""
+    first_div = soup.find("div")
+    if first_div:
+        i_tag = first_div.find("i")
+        if i_tag:
+            pos = normalize_pos(i_tag.get_text(" ", strip=True))
+    senses: list[SenseItem] = []
+    src_tag = (source or "ODS").split("+")[0].upper()
+    for li in soup.find_all("li"):
+        li_clone = BeautifulSoup(str(li), "html.parser")
+        for sm in li_clone.find_all("small"):
+            sm.decompose()
+        txt = re.sub(r"\s+", " ", li_clone.get_text(" ", strip=True)).strip()
+        if txt and len(txt) >= 4:
+            senses.append(SenseItem(definition=txt, source_tag=src_tag))
+    if not senses:
+        return None
+    return CanonicalEntry(
+        headword=headword,
+        pos=pos,
+        historical_senses=senses[:6],
+        sources_used=[src_tag],
+    )
+
+
 def _acquire_token(
     coord: ScrapeCoordinator,
     build_id: str,
     word: str,
     on_wait_cb: Optional[Callable[[float, int], None]] = None,
     loop: Optional[asyncio.AbstractEventLoop] = None,
+    is_cancelled: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """Run coordinator.acquire_token_or_peer_resolve safely across threads and event loops."""
     async def async_wait_cb(wait_s: float, pending: int):
@@ -99,7 +137,10 @@ def _acquire_token(
             on_wait_cb(wait_s, pending)
 
     coro = coord.acquire_token_or_peer_resolve(
-        build_id, word, on_wait_callback=async_wait_cb
+        build_id,
+        word,
+        on_wait_callback=async_wait_cb,
+        is_cancelled=is_cancelled,
     )
 
     if loop is not None and loop.is_running():
@@ -131,6 +172,7 @@ class Pipeline:
         description: str = DEFAULT_DESCRIPTION,
     ):
         self._db = db
+        self._owns_db = False
         self.output_dir = Path(output_dir)
         self.bookname = bookname
         self.author = author
@@ -139,7 +181,20 @@ class Pipeline:
     def get_db(self) -> Database:
         if self._db is None:
             self._db = Database()
+            self._owns_db = True
         return self._db
+
+    def close(self) -> None:
+        if self._owns_db and self._db is not None:
+            self._db.close()
+            self._db = None
+            self._owns_db = False
+
+    def __enter__(self) -> "Pipeline":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def run(
         self,
@@ -225,6 +280,8 @@ class Pipeline:
                     )
                     if item.get("canonical_entry"):
                         resolved_canonical[hw] = item["canonical_entry"]
+                    for lid in item.get("lemma_ids", []):
+                        cor_id_to_headword[lid] = hw
             except Exception as e:
                 logger.warning(f"Kunne ikke auto-importere datasæt: {e}")
 
@@ -242,51 +299,54 @@ class Pipeline:
         # Track distinct historical headwords from 1800s core & cache
         historical_headwords: set[str] = set()
 
-        # b) Always merge all curated entries from nordic_1800s.py and molbech_1859.py
-        historical_lexicons = list(MOLBECH_1859_ENTRIES.values()) + list(NORDIC_1800S_ENTRIES.values())
-        for canonical_seed in historical_lexicons:
-            clean_hw, extra_syns = sanitize_headword(canonical_seed.headword)
-            if not clean_hw:
-                continue
-            canonical_seed.headword = clean_hw
-            hw = clean_hw.lower()
-            historical_headwords.add(hw)
-            ods_infs = db.lookup_ods_headword_inflections(canonical_seed.headword) if db else []
-            all_inflections = set(canonical_seed.inflections) | set(ods_infs) | set(canonical_seed.historical_spellings) | extra_syns
-            canonical_seed.inflections = all_inflections
-            resolved_canonical[hw] = canonical_seed
+        # b) Merge curated entries from nordic_1800s.py and molbech_1859.py when include_seeds is True
+        if include_seeds:
+            historical_lexicons = list(MOLBECH_1859_ENTRIES.values()) + list(NORDIC_1800S_ENTRIES.values())
+            for raw_seed in historical_lexicons:
+                canonical_seed = copy.deepcopy(raw_seed)
+                clean_hw, extra_syns = sanitize_headword(canonical_seed.headword)
+                if not clean_hw:
+                    continue
+                canonical_seed.headword = clean_hw
+                hw = clean_hw.lower()
+                historical_headwords.add(hw)
+                ods_infs = db.lookup_ods_headword_inflections(canonical_seed.headword) if db else []
+                all_inflections = set(canonical_seed.inflections) | set(ods_infs) | set(canonical_seed.historical_spellings) | extra_syns
+                canonical_seed.inflections = all_inflections
 
-            # If entry already exists from COR-SEM, enrich it without losing modern senses
-            if hw in resolved_entries:
-                existing_entry = resolved_entries[hw]
                 existing_can = resolved_canonical.get(hw)
-                if existing_can and existing_can.modern_senses:
-                    merged_can = enrich_canonical_entry_with_historical(existing_can, canonical_seed)
-                    resolved_canonical[hw] = merged_can
-                    merged_syns = generate_orthographic_synonyms(hw, list(all_inflections) + existing_entry.synonyms)
-                    resolved_entries[hw] = StarDictEntry(
-                        headword=hw,
-                        html_content=render_canonical_html(merged_can),
-                        synonyms=merged_syns,
-                        canonical_entry=merged_can,
-                    )
+                # If entry already exists from COR-SEM, enrich it without losing modern senses
+                if hw in resolved_entries:
+                    existing_entry = resolved_entries[hw]
+                    if existing_can and existing_can.modern_senses:
+                        merged_can = enrich_canonical_entry_with_historical(existing_can, canonical_seed)
+                        resolved_canonical[hw] = merged_can
+                        merged_syns = generate_orthographic_synonyms(hw, list(all_inflections) + existing_entry.synonyms)
+                        resolved_entries[hw] = StarDictEntry(
+                            headword=hw,
+                            html_content=render_canonical_html(merged_can),
+                            synonyms=merged_syns,
+                            canonical_entry=merged_can,
+                        )
+                    else:
+                        resolved_canonical[hw] = canonical_seed
+                        canonical_seed.sources_used = list(dict.fromkeys(canonical_seed.sources_used + ["COR-SEM"]))
+                        merged_syns = generate_orthographic_synonyms(hw, list(all_inflections) + existing_entry.synonyms)
+                        resolved_entries[hw] = StarDictEntry(
+                            headword=hw,
+                            html_content=render_canonical_html(canonical_seed),
+                            synonyms=merged_syns,
+                            canonical_entry=canonical_seed,
+                        )
                 else:
-                    canonical_seed.sources_used = list(dict.fromkeys(canonical_seed.sources_used + ["COR-SEM"]))
-                    merged_syns = generate_orthographic_synonyms(hw, list(all_inflections) + existing_entry.synonyms)
+                    resolved_canonical[hw] = canonical_seed
+                    syns = generate_orthographic_synonyms(hw, list(all_inflections))
                     resolved_entries[hw] = StarDictEntry(
                         headword=hw,
                         html_content=render_canonical_html(canonical_seed),
-                        synonyms=merged_syns,
+                        synonyms=syns,
                         canonical_entry=canonical_seed,
                     )
-            else:
-                syns = generate_orthographic_synonyms(hw, list(all_inflections))
-                resolved_entries[hw] = StarDictEntry(
-                    headword=hw,
-                    html_content=render_canonical_html(canonical_seed),
-                    synonyms=syns,
-                    canonical_entry=canonical_seed,
-                )
 
         # c) Always merge all previously cached historical definitions from cache.sqlite3
         cached_defs = db.get_all_cached_definitions() if db else []
@@ -330,11 +390,17 @@ class Pipeline:
                     if existing_can and existing_can.modern_senses:
                         from ordpresse.sources.ods_scraper import parse_ods_html
                         parsed_cached = parse_ods_html(primary_hw, c_item["html_content"])
-                        if parsed_cached and parsed_cached.get("canonical_entry"):
-                            merged_can = enrich_canonical_entry_with_historical(
-                                existing_can, parsed_cached["canonical_entry"]
+                        hist_can = parsed_cached.get("canonical_entry") if parsed_cached else None
+                        if hist_can is None:
+                            hist_can = _extract_historical_canonical_from_cached_html(
+                                primary_hw,
+                                c_item["html_content"],
+                                c_item.get("source", "ODS"),
                             )
+                        if hist_can is not None:
+                            merged_can = enrich_canonical_entry_with_historical(existing_can, hist_can)
                             resolved_canonical[primary_hw] = merged_can
+                            existing_entry.canonical_entry = merged_can
                             existing_entry.html_content = render_canonical_html(merged_can)
                         else:
                             existing_entry.html_content = c_item["html_content"]
@@ -472,12 +538,13 @@ class Pipeline:
                 # 2. Match against existing entry by lemma and POS compatibility
                 for m in matches:
                     lem = m["lemma"].lower()
-                    m_pos = normalize_pos(m.get("pos", ""))
                     if lem in resolved_entries:
                         entry = resolved_entries[lem]
+                        target_can = resolved_canonical.get(lem) or getattr(entry, "canonical_entry", None)
+                        target_pos = normalize_pos(target_can.pos) if target_can and target_can.pos else ""
                         # Invariant: A noun ('sb.') can NEVER take verbal inflections (-ede, -te, -ende, -des)
                         if t.endswith(("ede", "te", "ende", "des")) and not lem.endswith(("ede", "te")):
-                            if m_pos.startswith("vb") or not m_pos.startswith("sb"):
+                            if target_pos.startswith("sb") and "vb" not in target_pos:
                                 continue
                         entry.synonyms.append(t)
                         known_surface_strings.add(t)
@@ -500,9 +567,9 @@ class Pipeline:
                 lem = best_match["lemma"].lower()
                 pos_raw = best_match.get("pos", "")
                 pos_norm = normalize_pos(pos_raw)
-                cor_infs = db.lookup_cor_inflections(lem, pos_norm) if db else []
 
                 if lem not in cor_pending_metadata:
+                    cor_infs = db.lookup_cor_inflections(lem, pos_norm) if db else []
                     cor_pending_metadata[lem] = {
                         "pos": pos_norm,
                         "inflections": set(cor_infs) | {t, lem},
@@ -697,7 +764,7 @@ class Pipeline:
                 local_entry = (
                     get_nordic_1800s_entry(hw)
                     or get_molbech_1859_entry(hw)
-                    or synthesize_compound_entry(hw, db)
+                    or synthesize_compound_entry(hw, db, lemma_index=cor_lemma_index)
                 )
                 if local_entry:
                     actual_hw = local_entry.headword.lower()
@@ -920,7 +987,12 @@ class Pipeline:
                                     last_wait_emit_time = now
 
                         should_scrape = _acquire_token(
-                            coordinator, actual_build_id, hw, on_wait_cb=on_wait, loop=loop
+                            coordinator,
+                            actual_build_id,
+                            hw,
+                            on_wait_cb=on_wait,
+                            loop=loop,
+                            is_cancelled=is_cancelled,
                         )
 
                         if not should_scrape:
@@ -961,6 +1033,7 @@ class Pipeline:
                             break
 
                         def_data = None
+                        scrape_network_error = False
                         try:
                             if target == "ddo":
                                 def_data = ddo_scraper.scrape_ddo(hw)
@@ -976,7 +1049,14 @@ class Pipeline:
                             logger.warning(f"Rate limit reached on {hw}: {rle}. Halting online scraping.")
                             break
                         except Exception as e:
+                            scrape_network_error = True
                             logger.debug(f"Error fetching {hw}: {e}")
+
+                        if def_data is None and not scrape_network_error and db and not coordinator.should_skip_remaining(actual_build_id):
+                            try:
+                                db.set_not_found(hw)
+                            except Exception:
+                                pass
 
                         if def_data:
                             coordinator.mark_word_resolved(hw, actual_build_id)
@@ -1026,6 +1106,10 @@ class Pipeline:
                             last_emit_time = now
                 finally:
                     coordinator.unregister_build(actual_build_id)
+                    if hasattr(ddo_scraper, "close"):
+                        ddo_scraper.close()
+                    if scraper is not None and hasattr(scraper, "close"):
+                        scraper.close()
 
         # Hard Compiler Guard (Phase 1.2): Filter out any entry without genuine definition
         valid_entries = []

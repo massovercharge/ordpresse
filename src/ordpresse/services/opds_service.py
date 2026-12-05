@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from typing import Any, Optional
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 from ordpresse.db import Database
 
@@ -26,21 +27,34 @@ def get_articles_dir() -> Path:
     return d
 
 
+_XML_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _xml_clean(val: Any) -> str:
+    """Strip XML 1.0 forbidden control characters and escape HTML/XML entities (including quotes)."""
+    text = _XML_CONTROL_CHARS_RE.sub("", str(val if val is not None else ""))
+    return html.escape(text, quote=True)
+
+
 def canonical_filename(title: str, author: str, ext: str = "epub") -> str:
     """
     Produce a deterministic, filesystem-safe filename shared between
     Kindle KOReader (Anna Fetch) and CrossPoint OS.
     Max 60 chars for title, 40 for author, no special filesystem characters.
     """
-    clean_title = re.sub(r"[^\w\s.-]", "", title or "Book").strip().replace(" ", "_")[:60]
-    clean_author = re.sub(r"[^\w\s.-]", "", author or "").strip().replace(" ", "_")[:40]
-    clean_ext = ext.lstrip(".").lower() or "epub"
+    raw_title = re.sub(r"\s+", "_", (title or "Book").strip())
+    clean_title = re.sub(r"[^\w.-]", "", raw_title)[:60].strip("._")
+    raw_author = re.sub(r"\s+", "_", (author or "").strip())
+    clean_author = re.sub(r"[^\w.-]", "", raw_author)[:40].strip("._")
+    clean_ext = re.sub(r"[^a-z0-9]", "", (ext or "").lstrip(".").lower()) or "epub"
     if not clean_title:
         clean_title = "Book"
     if clean_author:
         base = f"{clean_title}_{clean_author}".strip("._")
     else:
         base = clean_title.strip("._")
+    if not base:
+        base = "Book"
     return f"{base}.{clean_ext}"
 
 
@@ -64,38 +78,39 @@ def generate_opds_feed(
     allowing zero-prompt one-click downloads in CrossPoint OPDS browser.
     """
     clean_base = base_url.rstrip("/")
+    safe_base = _xml_clean(clean_base)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # Build self and start links
-    self_href = f"{clean_base}/opds"
-    if api_key:
-        self_href += f"?api_key={html.escape(api_key)}"
+    encoded_key = quote(api_key, safe="") if api_key else ""
+    key_qs = f"?api_key={encoded_key}" if encoded_key else ""
+    self_href = _xml_clean(f"{clean_base}/opds{key_qs}")
+    articles_href = _xml_clean(f"{clean_base}/opds/articles{key_qs}")
 
     entries_xml = []
     for b in books:
-        md5 = html.escape(b.get("md5", ""))
-        title = html.escape(b.get("title", "Ukendt titel"))
-        author = html.escape(b.get("author", "Ukendt forfatter"))
-        fmt = b.get("format", "epub").lower()
+        raw_md5 = str(b.get("md5", "") or "")
+        md5 = _xml_clean(raw_md5)
+        title = _xml_clean(b.get("title", "Ukendt titel"))
+        author = _xml_clean(b.get("author", "Ukendt forfatter"))
+        fmt = str(b.get("format", "epub") or "epub").lower()
         size_str = format_size_human(b.get("size_bytes", 0))
 
         mime_type = "application/epub+zip" if fmt == "epub" else "application/octet-stream"
 
-        dl_href = f"{clean_base}/opds/download/{md5}"
-        if api_key:
-            dl_href += f"?api_key={html.escape(api_key)}"
+        dl_href = _xml_clean(f"{clean_base}/opds/download/{quote(raw_md5, safe='')}{key_qs}")
 
-        book_date = b.get("downloaded_at") or now_iso
+        book_date = str(b.get("downloaded_at") or now_iso)
         if not book_date.endswith("Z") and "+" not in book_date:
             book_date += "Z"
+        book_date_clean = _xml_clean(book_date)
 
-        summary = html.escape(f"{b.get('title', '')} af {b.get('author', '')} ({fmt.upper()} - {size_str})")
+        summary = _xml_clean(f"{b.get('title', '')} af {b.get('author', '')} ({fmt.upper()} - {size_str})")
 
         entry = f"""  <entry>
     <title>{title}</title>
     <id>urn:ordpresse:book:{md5}</id>
     <author><name>{author}</name></author>
-    <updated>{book_date}</updated>
+    <updated>{book_date_clean}</updated>
     <summary type="text">{summary}</summary>
     <content type="text">{summary}</content>
     <link rel="http://opds-spec.org/acquisition" href="{dl_href}" type="{mime_type}"/>
@@ -112,11 +127,11 @@ def generate_opds_feed(
   <updated>{now_iso}</updated>
   <author>
     <name>Ordpresse</name>
-    <uri>{clean_base}</uri>
+    <uri>{safe_base}</uri>
   </author>
   <link rel="self" href="{self_href}" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>
   <link rel="start" href="{self_href}" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>
-  <link rel="subsection" href="{clean_base}/opds/articles{('?api_key=' + html.escape(api_key)) if api_key else ''}" type="application/atom+xml;profile=opds-catalog;kind=acquisition" title="[Avis] Læs Senere (Artikler)"/>
+  <link rel="subsection" href="{articles_href}" type="application/atom+xml;profile=opds-catalog;kind=acquisition" title="[Avis] Læs Senere (Artikler)"/>
 {chr(10).join(entries_xml)}
 </feed>"""
     return feed_xml
@@ -129,32 +144,36 @@ def generate_articles_opds_feed(
 ) -> str:
     """Generate an OPDS 1.2 Acquisition Feed for Web-to-EPUB 'Læs Senere' articles."""
     clean_base = base_url.rstrip("/")
+    safe_base = _xml_clean(clean_base)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    key_qs = f"?api_key={html.escape(api_key)}" if api_key else ""
-    self_href = f"{clean_base}/opds/articles{key_qs}"
-    start_href = f"{clean_base}/opds{key_qs}"
+    encoded_key = quote(api_key, safe="") if api_key else ""
+    key_qs = f"?api_key={encoded_key}" if encoded_key else ""
+    self_href = _xml_clean(f"{clean_base}/opds/articles{key_qs}")
+    start_href = _xml_clean(f"{clean_base}/opds{key_qs}")
 
     entries_xml = []
     for art in articles:
-        md5 = html.escape(art.get("md5", ""))
-        title = html.escape(art.get("title", "Web-artikel"))
-        author = html.escape(art.get("author", "Web-artikel"))
+        raw_md5 = str(art.get("md5", "") or "")
+        md5 = _xml_clean(raw_md5)
+        title = _xml_clean(art.get("title", "Web-artikel"))
+        author = _xml_clean(art.get("author", "Web-artikel"))
         size_str = format_size_human(art.get("size_bytes", 0))
-        dl_href = f"{clean_base}/opds/articles/download/{md5}{key_qs}"
+        dl_href = _xml_clean(f"{clean_base}/opds/articles/download/{quote(raw_md5, safe='')}{key_qs}")
 
-        art_date = art.get("created_at") or now_iso
+        art_date = str(art.get("created_at") or now_iso)
         if not art_date.endswith("Z") and "+" not in art_date:
             art_date += "Z"
+        art_date_clean = _xml_clean(art_date)
 
         status_tag = "[Læst] " if art.get("is_read") else ""
-        summary = html.escape(f"{status_tag}{art.get('title', '')} af {art.get('author', '')} (EPUB - {size_str})")
+        summary = _xml_clean(f"{status_tag}{art.get('title', '')} af {art.get('author', '')} (EPUB - {size_str})")
 
         entry = f"""  <entry>
-    <title>{html.escape(status_tag)}{title}</title>
+    <title>{_xml_clean(status_tag)}{title}</title>
     <id>urn:ordpresse:article:{md5}</id>
     <author><name>{author}</name></author>
-    <updated>{art_date}</updated>
+    <updated>{art_date_clean}</updated>
     <summary type="text">{summary}</summary>
     <content type="text">{summary}</content>
     <link rel="http://opds-spec.org/acquisition" href="{dl_href}" type="application/epub+zip"/>
@@ -171,7 +190,7 @@ def generate_articles_opds_feed(
   <updated>{now_iso}</updated>
   <author>
     <name>Ordpresse</name>
-    <uri>{clean_base}</uri>
+    <uri>{safe_base}</uri>
   </author>
   <link rel="self" href="{self_href}" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>
   <link rel="start" href="{start_href}" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>

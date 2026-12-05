@@ -16,6 +16,7 @@ local ReaderUI = require("apps/reader/readerui")
 local AsyncHelper = require("annas.async_helper")
 local logger = require("logger")
 local Ota = require("annas.ota")
+local Cache = require("annas.cache")
 local Device = require("device")
 local DialogManager = require("annas.dialog_manager")
 
@@ -308,6 +309,10 @@ function Annas:downloadBook(book)
             end ]]
 
             Ui.closeMessage(loading_msg)
+            if api_result == "Download cancelled" then
+                Ui.showInfoMessage(T("Download cancelled."))
+                return
+            end
             if not string.find(api_result, 'Failed,', 1, true)  then
                 local has_wifi_toggle = Device:hasWifiToggle()
                 local default_turn_off_wifi = Config.getTurnOffWifiAfterDownload()

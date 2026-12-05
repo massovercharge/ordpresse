@@ -6,6 +6,7 @@ from pathlib import Path
 import uvicorn
 
 from ordpresse.config import (
+    DATASETS_DB_PATH,
     DEFAULT_BOOKNAME,
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -51,6 +52,7 @@ def build_cmd(args: argparse.Namespace) -> int:
         full_dictionary=args.full,
         allow_network=not args.no_network,
         progress_cb=on_progress,
+        scrape_mode=getattr(args, "scrape_mode", "server"),
     )
     
     print("\n" + "=" * 50)
@@ -80,8 +82,11 @@ def triage_cmd(args: argparse.Namespace) -> int:
     """Execute triage on cache.sqlite3."""
     from ordpresse.triage import run_triage
     print(f"=== Kører Ordpresse Cache Triage på {args.db} ===")
+    datasets_arg = getattr(args, "datasets_db", None)
+    datasets_path = Path(datasets_arg) if datasets_arg else None
     res = run_triage(
         cache_db_path=Path(args.db),
+        datasets_db_path=datasets_path,
         purged_output_path=Path(args.purged_file) if args.purged_file else None,
         dry_run=args.dry_run,
     )
@@ -108,6 +113,7 @@ def main() -> None:
     # triage
     sub_triage = subparsers.add_parser("triage", help="Kør cache triage (keep, salvage, purge)")
     sub_triage.add_argument("--db", default="data/cache.sqlite3", help="Sti til cache.sqlite3")
+    sub_triage.add_argument("--datasets-db", default=str(DATASETS_DB_PATH), help="Sti til datasets.sqlite3")
     sub_triage.add_argument("--purged-file", default="data/purged_words.txt", help="Sti til output for slettede ord")
     sub_triage.add_argument("--dry-run", action="store_true", help="Analysér uden at ændre databasen")
     sub_triage.set_defaults(func=triage_cmd)
@@ -124,6 +130,12 @@ def main() -> None:
     sub_build.add_argument("--output", help="Output mappe", default=str(OUTPUT_DIR))
     sub_build.add_argument("--bookname", help="Ordbogens titel i KOReader", default=DEFAULT_BOOKNAME)
     sub_build.add_argument("--no-network", action="store_true", help="Kør offline uden ekstern scraping")
+    sub_build.add_argument(
+        "--scrape-mode",
+        choices=["server", "bookmarklet", "skip"],
+        default="server",
+        help="Skrapetilstand ved manglende ord (standard: server)",
+    )
     sub_build.set_defaults(func=build_cmd)
 
     # serve

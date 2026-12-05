@@ -27,6 +27,56 @@ function OrdpresseUdklip:init()
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
     end
+    self:onDispatcherRegisterActions()
+end
+
+function OrdpresseUdklip:onDispatcherRegisterActions()
+    if self._dispatcher_registered then return end
+    local ok_disp, Dispatcher = pcall(require, "dispatcher")
+    if not ok_disp or not Dispatcher or not Dispatcher.registerAction then return end
+    self._dispatcher_registered = true
+    pcall(Dispatcher.registerAction, Dispatcher, "ordpresse_udklip_sync", {
+        category = "none",
+        event = "OrdpresseUdklipSync",
+        title = _("Ordpresse: Synkroniser Højdepunkter & Glosebog"),
+        general = true,
+    })
+end
+
+function OrdpresseUdklip:onOrdpresseUdklipSync()
+    NetworkMgr:runWhenConnected(function()
+        self:syncAllToServer(true)
+    end)
+    return true
+end
+
+function OrdpresseUdklip:getPendingMarkerPath()
+    local settings_dir = (DataStorage and DataStorage.getSettingsDir) and DataStorage:getSettingsDir() or "./settings"
+    return settings_dir .. "/ordpresse_udklip_pending.json"
+end
+
+function OrdpresseUdklip:hasPendingSync()
+    return lfs.attributes(self:getPendingMarkerPath(), "mode") == "file"
+end
+
+function OrdpresseUdklip:markPendingSync()
+    local path = self:getPendingMarkerPath()
+    local f = io.open(path, "wb")
+    if f then
+        f:write(json.encode({ pending = true, ts = os.time() }))
+        f:close()
+    end
+end
+
+function OrdpresseUdklip:clearPendingSync()
+    pcall(os.remove, self:getPendingMarkerPath())
+end
+
+function OrdpresseUdklip:maybeDisableWifi()
+    local ok_bridge, bridge = pcall(require, "ordpresse_bridge")
+    if ok_bridge and type(bridge) == "table" and bridge.maybeDisableWifi then
+        pcall(bridge.maybeDisableWifi, bridge)
+    end
 end
 
 function OrdpresseUdklip:loadConfig()
@@ -66,8 +116,19 @@ function OrdpresseUdklip:addToMainMenu(menu_items)
 end
 
 function OrdpresseUdklip:onCloseDocument()
-    -- Lydløs baggrunds-synk af bogens markeringer hvis Wi-Fi allerede er tændt
-    if NetworkMgr and NetworkMgr:isConnected() then
+    -- Lydløs baggrunds-synk af bogens markeringer hvis Wi-Fi er tændt; ellers gem ventemarkør
+    if NetworkMgr and NetworkMgr.isConnected and NetworkMgr:isConnected() then
+        local ok_call, ok_sync = pcall(function() return self:syncAllToServer(false) end)
+        if not ok_call or not ok_sync then
+            self:markPendingSync()
+        end
+    else
+        self:markPendingSync()
+    end
+end
+
+function OrdpresseUdklip:onNetworkConnected()
+    if self:hasPendingSync() then
         pcall(function() self:syncAllToServer(false) end)
     end
 end
@@ -89,17 +150,19 @@ function OrdpresseUdklip:readVocabBuilderWords()
         ]])
     end)
     if ok_q and stmt then
-        for row in stmt:rows() do
-            table.insert(words, {
-                word = row[1],
-                context = (row[2] or "") .. " [" .. (row[1] or "") .. "] " .. (row[3] or ""),
-                created_at = tonumber(row[4]) or 0,
-                book_title = row[5] or "",
-            })
-        end
-        stmt:close()
+        pcall(function()
+            for row in stmt:rows() do
+                table.insert(words, {
+                    word = row[1],
+                    context = (row[2] or "") .. " [" .. (row[1] or "") .. "] " .. (row[3] or ""),
+                    created_at = tonumber(row[4]) or 0,
+                    book_title = row[5] or "",
+                })
+            end
+        end)
+        pcall(stmt.close, stmt)
     end
-    conn:close()
+    pcall(conn.close, conn)
     return words
 end
 
@@ -116,53 +179,98 @@ function OrdpresseUdklip:syncAllToServer(interactive)
     if self.ui and self.ui.doc_settings and self.ui.doc_settings.data then
         annotations = self.ui.doc_settings.data.annotations or {}
     end
+    local vocab_words = self:readVocabBuilderWords()
 
     local payload = {
         book_title = self.ui and self.ui.doc_props and (self.ui.doc_props.display_title or self.ui.doc_props.title) or nil,
         book_author = self.ui and self.ui.doc_props and self.ui.doc_props.authors or nil,
-        annotations = annotations,
-        vocab_words = self:readVocabBuilderWords(),
+        annotations = (#annotations > 0) and annotations or nil,
+        vocab_words = (#vocab_words > 0) and vocab_words or nil,
     }
 
-    local body = json.encode(payload)
+    local ok_enc, body = pcall(json.encode, payload)
+    if not ok_enc or type(body) ~= "string" then
+        if interactive then
+            UIManager:show(InfoMessage:new{ text = _("Kunne ikke serialisere udklip til JSON.") })
+        end
+        return
+    end
+
     local req_url = cfg.server_url .. "/api/v1/koreader/udklip/sync"
+    local is_https = req_url:sub(1, 8) == "https://"
     local req_fn = http.request
-    if req_url:sub(1, 8) == "https://" and ok_https and https then
+    if is_https then
+        if not ok_https or not https then
+            if interactive then
+                UIManager:show(InfoMessage:new{ text = _("TLS/HTTPS er ikke tilgængelig på enheden.") })
+            end
+            return
+        end
         https.TIMEOUT = 20
         req_fn = https.request
     else
         http.TIMEOUT = 20
     end
 
-    local resp_chunks = {}
-    local ok_req, _res, code = pcall(function()
-        return req_fn({
-            url = req_url,
-            method = "POST",
-            headers = {
-                ["X-API-Key"] = cfg.api_key,
-                ["Content-Type"] = "application/json",
-                ["Content-Length"] = tostring(#body),
-                ["Connection"] = "close",
-            },
-            source = ltn12.source.string(body),
-            sink = ltn12.sink.table(resp_chunks),
-        })
-    end)
+    local function executeSync(loading)
+        local resp_chunks = {}
+        local ok_req, _res, code = pcall(function()
+            local req_tbl = {
+                url = req_url,
+                method = "POST",
+                headers = {
+                    ["X-API-Key"] = cfg.api_key,
+                    ["Content-Type"] = "application/json",
+                    ["Content-Length"] = tostring(#body),
+                    ["Connection"] = "close",
+                },
+                source = ltn12.source.string(body),
+                sink = ltn12.sink.table(resp_chunks),
+            }
+            if is_https then
+                req_tbl.verify = "peer"
+            end
+            return req_fn(req_tbl)
+        end)
+
+        if loading then
+            pcall(function() UIManager:close(loading) end)
+        end
+
+        local succeeded = (ok_req and code == 200)
+        if succeeded then
+            self:clearPendingSync()
+        else
+            self:markPendingSync()
+        end
+
+        if interactive then
+            if succeeded then
+                UIManager:show(InfoMessage:new{
+                    text = string.format(
+                        _("[✓] Synkroniseret til Ordpresse Web UI!\n\n• Bogens citater: %d\n• Ord i glosebog: %d"),
+                        #(payload.annotations or {}),
+                        #(payload.vocab_words or {})
+                    ),
+                })
+                self:maybeDisableWifi()
+            else
+                UIManager:show(InfoMessage:new{ text = _("Synkronisering fejlede (HTTP ") .. tostring(code or "fejl") .. ")." })
+            end
+        end
+        return succeeded
+    end
 
     if interactive then
-        if ok_req and code == 200 then
-            UIManager:show(InfoMessage:new{
-                text = string.format(
-                    _("[✓] Synkroniseret til Ordpresse Web UI!\n\n• Bogens citater: %d\n• Ord i glosebog: %d"),
-                    #(payload.annotations or {}),
-                    #(payload.vocab_words or {})
-                ),
-            })
-        else
-            UIManager:show(InfoMessage:new{ text = _("Synkronisering fejlede (HTTP ") .. tostring(code or "fejl") .. ")." })
-        end
+        local loading = InfoMessage:new{ text = _("[Noter] Synkroniserer højdepunkter og glosebog...") }
+        UIManager:show(loading)
+        UIManager:scheduleIn(0.05, function()
+            executeSync(loading)
+        end)
+        return true
     end
+
+    return executeSync(nil)
 end
 
 return OrdpresseUdklip

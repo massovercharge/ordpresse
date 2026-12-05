@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -9,7 +10,7 @@ import io
 import json
 import logging
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from typing import Any, Callable, Optional
 from urllib.parse import quote_plus, urljoin, urlparse
@@ -19,6 +20,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 from ordpresse.db import Database
+from ordpresse.net_security import validate_outbound_url
 from ordpresse.services.opds_service import get_books_dir
 
 logger = logging.getLogger(__name__)
@@ -97,27 +99,48 @@ def normalize_isbn(raw: str) -> tuple[str, str]:
     return "", ""
 
 
-def extract_isbn_from_epub(epub_bytes: bytes) -> str:
-    """Extract a validated ISBN-13 from an EPUB's OPF metadata, or '' if none found."""
-    if not epub_bytes:
+MAX_ISBN_ENTRY_BYTES = 2 * 1024 * 1024
+
+
+def _read_epub_zip_limited(zf: zipfile.ZipFile, name: str, max_bytes: int = MAX_ISBN_ENTRY_BYTES) -> bytes:
+    """Safely read an OPF/container XML entry from an EPUB ZIP with a strict byte limit."""
+    if not name or "\x00" in name or "\\" in name or name.startswith("/") or ".." in PurePosixPath(name).parts:
+        return b""
+    info = zf.getinfo(name)
+    if info.file_size > max_bytes:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as fp:
+        while True:
+            chunk = fp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return b""
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _extract_isbn_from_zip(zf: zipfile.ZipFile) -> str:
+    """Extract a validated ISBN-13 from an open EPUB ZipFile's OPF metadata."""
+    names = zf.namelist()
+    opf_path = None
+    if "META-INF/container.xml" in names:
+        container = _read_epub_zip_limited(zf, "META-INF/container.xml").decode("utf-8", errors="ignore")
+        m = re.search(r'full-path=["\']([^"\']+\.opf)["\']', container, re.I)
+        if m:
+            opf_path = m.group(1).strip()
+    if not opf_path:
+        for name in names:
+            if name.lower().endswith(".opf"):
+                opf_path = name
+                break
+    if not opf_path or opf_path not in names:
         return ""
-    try:
-        with zipfile.ZipFile(io.BytesIO(epub_bytes), "r") as zf:
-            opf_path = None
-            if "META-INF/container.xml" in zf.namelist():
-                container = zf.read("META-INF/container.xml").decode("utf-8", errors="ignore")
-                m = re.search(r'full-path=["\']([^"\']+\.opf)["\']', container, re.I)
-                if m:
-                    opf_path = m.group(1).strip()
-            if not opf_path:
-                for name in zf.namelist():
-                    if name.lower().endswith(".opf"):
-                        opf_path = name
-                        break
-            if not opf_path or opf_path not in zf.namelist():
-                return ""
-            opf_xml = zf.read(opf_path).decode("utf-8", errors="ignore")
-    except Exception:
+    opf_xml = _read_epub_zip_limited(zf, opf_path).decode("utf-8", errors="ignore")
+    if not opf_xml:
         return ""
 
     try:
@@ -133,7 +156,6 @@ def extract_isbn_from_epub(epub_bytes: bytes) -> str:
         ident_id = (ident.get("id") or "").lower()
         isbn13, _ = normalize_isbn(text)
         if not isbn13:
-            # Also try extracting embedded ISBN token after 'isbn:'
             m = re.search(r"(?:isbn[:\s-]*)([0-9X\-]{10,17})", text, re.I)
             if m:
                 isbn13, _ = normalize_isbn(m.group(1))
@@ -145,17 +167,31 @@ def extract_isbn_from_epub(epub_bytes: bytes) -> str:
     return fallback_isbn
 
 
+def extract_isbn_from_epub(epub_bytes: bytes) -> str:
+    """Extract a validated ISBN-13 from an EPUB's OPF metadata, or '' if none found."""
+    if not epub_bytes:
+        return ""
+    try:
+        with zipfile.ZipFile(io.BytesIO(epub_bytes), "r") as zf:
+            return _extract_isbn_from_zip(zf)
+    except Exception:
+        return ""
+
+
 def find_local_epub_isbn(db: Database, partial_md5: str = "", title: str = "", author: str = "") -> str:
     """Attempt to locate the EPUB in data/books/ and extract its ISBN-13."""
     books_dir = get_books_dir()
     if not books_dir.is_dir():
         return ""
+    resolved_books_dir = books_dir.resolve()
 
     candidates: list[Path] = []
     if partial_md5:
         rec = db.get_downloaded_book(partial_md5.strip().lower())
-        if rec and (books_dir / rec["filename"]).is_file():
-            candidates.append(books_dir / rec["filename"])
+        if rec and rec.get("filename"):
+            p = (resolved_books_dir / Path(str(rec["filename"]).replace("\\", "/")).name).resolve()
+            if p.is_relative_to(resolved_books_dir) and p.is_file():
+                candidates.append(p)
 
     if not candidates and title:
         norm_target = db.normalize_book_key(title, author)
@@ -164,14 +200,15 @@ def find_local_epub_isbn(db: Database, partial_md5: str = "", title: str = "", a
             rec_norm = db.normalize_book_key(rec.get("title", ""), rec.get("author", ""))
             rec_title_only = db.normalize_book_key(rec.get("title", ""), "")
             if (norm_target and rec_norm == norm_target) or (norm_title_only and rec_title_only == norm_title_only):
-                p = books_dir / rec["filename"]
-                if p.is_file():
+                p = (resolved_books_dir / Path(str(rec.get("filename") or "").replace("\\", "/")).name).resolve()
+                if p.is_relative_to(resolved_books_dir) and p.is_file():
                     candidates.append(p)
                     break
 
     for path in candidates:
         try:
-            isbn13 = extract_isbn_from_epub(path.read_bytes())
+            with zipfile.ZipFile(path, "r") as zf:
+                isbn13 = _extract_isbn_from_zip(zf)
             if isbn13:
                 return isbn13
         except Exception:
@@ -310,9 +347,14 @@ def parse_cookie_header_to_dict(cookie_header: str) -> dict[str, str]:
 
 
 def merge_cookies_into_header(existing_header: str, client_cookies: httpx.Cookies) -> str:
-    """Merge updated cookies from an httpx.Cookies jar back into a Cookie header string."""
+    """Merge updated non-expired Goodreads cookies from an httpx.Cookies jar into a Cookie header."""
     merged = parse_cookie_header_to_dict(existing_header)
     for cookie_obj in client_cookies.jar:
+        if cookie_obj.is_expired():
+            continue
+        domain = str(getattr(cookie_obj, "domain", "") or "").lstrip(".").lower()
+        if domain and not domain.endswith("goodreads.com"):
+            continue
         if cookie_obj.name and cookie_obj.value is not None:
             merged[cookie_obj.name] = cookie_obj.value
     return "; ".join(f"{k}={v}" for k, v in merged.items())
@@ -335,20 +377,26 @@ def extract_user_identity(html: str, final_url: str = "") -> tuple[str, str]:
 
     soup = BeautifulSoup(html, "html.parser")
 
-    # 1. Profile link /user/show/<id>-<slug> or /review/list/<id> in header or page
-    for a in soup.find_all("a", href=re.compile(r"/(?:user/show|review/list)/(\d+)")):
-        href = a.get("href", "")
-        m = re.search(r"/(?:user/show|review/list)/(\d+)(?:-([^/?#]+))?", href)
-        if m:
-            if not user_id:
-                user_id = m.group(1)
-            txt = a.get_text(" ", strip=True)
-            if not user_name and txt and txt.lower() not in ("profile", "view profile", "my books"):
-                user_name = txt
-            elif not user_name and m.group(2):
-                user_name = m.group(2).replace("-", " ").title()
-            if user_id and user_name:
-                break
+    # 1. Search header/nav profile links first so another reader's link in page body isn't picked
+    search_scopes = list(soup.select("header, nav, .siteHeader")) or []
+    search_scopes.append(soup)
+    profile_href_re = re.compile(r"/(?:user/show|review/list)/(\d+)")
+    for scope in search_scopes:
+        for a in scope.find_all("a", href=profile_href_re):
+            href = a.get("href", "")
+            m = re.search(r"/(?:user/show|review/list)/(\d+)(?:-([^/?#]+))?", href)
+            if m:
+                if not user_id:
+                    user_id = m.group(1)
+                txt = a.get_text(" ", strip=True)
+                if not user_name and txt and txt.lower() not in ("profile", "view profile", "my books"):
+                    user_name = txt
+                elif not user_name and m.group(2):
+                    user_name = m.group(2).replace("-", " ").title()
+                if user_id and user_name:
+                    break
+        if user_id:
+            break
 
     # 2. Fallback JSON/data attributes in Goodreads header script
     if not user_id:
@@ -552,10 +600,10 @@ def parse_book_page_html(html: str, fallback_book_id: str = "") -> dict:
         if m_w:
             info["work_id"] = m_w.group(1) or m_w.group(2)
 
-    # 3. Extract existing user review / shelf state if present (never treat /review/edit/<book_id> as review_id)
-    m_rev = re.search(r'/review/update/(\d+)|"userReviewId"\s*:\s*"?(\d+)"?|id=["\']review_(\d+)["\']', html)
+    # 3. Extract existing user review / shelf state ONLY from viewer-scoped markup or __NEXT_DATA__
+    m_rev = re.search(r'/review/update/(\d+)|"userReviewId"\s*:\s*"?(\d+)"?', html)
     if m_rev:
-        cand_rid = m_rev.group(1) or m_rev.group(2) or m_rev.group(3)
+        cand_rid = m_rev.group(1) or m_rev.group(2)
         if cand_rid and cand_rid != info["goodreads_book_id"]:
             info["review_id"] = cand_rid
 
@@ -569,14 +617,42 @@ def parse_book_page_html(html: str, fallback_book_id: str = "") -> dict:
         elif "read" in txt:
             info["shelf"] = "read"
 
-    # Extract JSON shelf state if embedded in Next.js or Goodreads script
-    m_shelf_json = re.search(r'"shelfName"\s*:\s*"(read|currently-reading|to-read)"', html)
-    if m_shelf_json:
-        info["shelf"] = m_shelf_json.group(1)
+    next_data_script = soup.find("script", id="__NEXT_DATA__")
+    if next_data_script and next_data_script.string:
+        try:
+            next_data = json.loads(next_data_script.string)
 
-    m_fin = re.search(r'"finishedAt"\s*:\s*"(\d{4}-\d{2}-\d{2})', html)
-    if m_fin:
-        info["finished_at"] = m_fin.group(1)
+            def _scan_viewer_state(obj: Any) -> None:
+                if isinstance(obj, dict):
+                    for vk in ("viewerReview", "userReview", "shelfStatus", "readingStatus"):
+                        sub = obj.get(vk)
+                        if isinstance(sub, dict):
+                            rid_val = sub.get("id") or sub.get("reviewId") or sub.get("legacyId")
+                            if rid_val and not info["review_id"]:
+                                s_rid = re.sub(r"\D", "", str(rid_val))
+                                if s_rid and s_rid != info["goodreads_book_id"]:
+                                    info["review_id"] = s_rid
+                            sh_val = sub.get("shelfName") or sub.get("name") or sub.get("shelf")
+                            if isinstance(sh_val, dict):
+                                sh_val = sh_val.get("name")
+                            if sh_val in ("read", "currently-reading", "to-read") and not info["shelf"]:
+                                info["shelf"] = sh_val
+                            fin_val = sub.get("finishedAt") or sub.get("readAt")
+                            if isinstance(fin_val, str) and not info["finished_at"]:
+                                m_d = re.match(r"^(\d{4}-\d{2}-\d{2})", fin_val.strip())
+                                if m_d:
+                                    info["finished_at"] = m_d.group(1)
+                    for v in obj.values():
+                        if isinstance(v, (dict, list)):
+                            _scan_viewer_state(v)
+                elif isinstance(obj, list):
+                    for v in obj:
+                        if isinstance(v, (dict, list)):
+                            _scan_viewer_state(v)
+
+            _scan_viewer_state(next_data)
+        except Exception:
+            pass
 
     return info
 
@@ -832,13 +908,26 @@ class GoodreadsSyncService:
         date_provider: Optional[Callable[[], str]] = None,
     ):
         self._explicit_db = db
+        self._default_db: Optional[Database] = None
+        self._queue_lock = asyncio.Lock()
         self.base_url = base_url.rstrip("/")
         self.transport = transport
         self._date_provider = date_provider or (lambda: datetime.now().strftime("%Y-%m-%d"))
 
     @property
     def db(self) -> Database:
-        return self._explicit_db if self._explicit_db is not None else Database()
+        if self._explicit_db is not None:
+            return self._explicit_db
+        from ordpresse import config as _cfg
+        if (
+            self._default_db is None
+            or self._default_db.cache_path != _cfg.CACHE_DB_PATH
+            or self._default_db.datasets_path != _cfg.DATASETS_DB_PATH
+        ):
+            if self._default_db is not None:
+                self._default_db.close()
+            self._default_db = Database()
+        return self._default_db
 
     def today_str(self) -> str:
         return self._date_provider()
@@ -879,12 +968,13 @@ class GoodreadsSyncService:
         if not webhook_url:
             return
         try:
-            kwargs: dict[str, Any] = {"timeout": httpx.Timeout(8.0)}
+            safe_url = validate_outbound_url(webhook_url, resolve_dns=(self.transport is None))
+            kwargs: dict[str, Any] = {"timeout": httpx.Timeout(8.0), "follow_redirects": False}
             if self.transport is not None:
                 kwargs["transport"] = self.transport
             async with httpx.AsyncClient(**kwargs) as client:
                 await client.post(
-                    webhook_url,
+                    safe_url,
                     json={
                         "event": "goodreads_session_expired",
                         "source": "ordpresse",
@@ -1110,7 +1200,9 @@ class GoodreadsSyncService:
         clean_author = (author or "").strip()
         isbn13, _ = normalize_isbn(isbn)
         if not isbn13:
-            isbn13 = find_local_epub_isbn(self.db, clean_md5, clean_title, clean_author)
+            isbn13 = await asyncio.to_thread(
+                find_local_epub_isbn, self.db, clean_md5, clean_title, clean_author
+            )
 
         # 0. Check local cache ("Bind én gang")
         existing = self.db.get_goodreads_mapping(partial_md5=clean_md5, title=clean_title, author=clean_author)
@@ -1499,7 +1591,7 @@ class GoodreadsSyncService:
     ) -> dict:
         """Bind a book permanently to a user-chosen Goodreads book ID and flush queued events."""
         raw_bid = str(goodreads_book_id or "").strip()
-        m = re.search(r"(\d+)", raw_bid)
+        m = re.search(r"/book/show/(\d+)", raw_bid) or re.fullmatch(r"(\d+)", raw_bid)
         if not m:
             raise ValueError("Ugyldigt Goodreads book ID eller URL.")
         bid = m.group(1)
@@ -1761,7 +1853,7 @@ class GoodreadsSyncService:
             if 'id="books"' not in resp.text and 'id="booksBody"' not in resp.text:
                 return None
             rid, _ = extract_review_and_session_from_shelf_html(resp.text, book_id)
-            if rid or f"/book/show/{book_id}" in resp.text:
+            if rid or re.search(rf"/book/show/{re.escape(str(book_id))}(?:\D|$)", resp.text):
                 return False
             return True
         except Exception:
@@ -1881,7 +1973,7 @@ class GoodreadsSyncService:
                 review_id = ""
             is_reread = bool(mapping.get("is_reread"))
 
-            # Detect reread if book is already marked 'read' on Goodreads with an existing finished_at
+            # Detect reread if book is already marked 'read' on Goodreads or reopened after finish
             if (
                 not mapping.get("last_synced_shelf")
                 and (remote.get("shelf") == "read" or bool(remote.get("finished_at")))
@@ -1892,6 +1984,18 @@ class GoodreadsSyncService:
             finished_at = mapping.get("finished_at") or ""
             current_shelf = mapping.get("last_synced_shelf") or ""
             saved_rating = int(rating if rating is not None else (mapping.get("rating") or 0))
+
+            if (
+                current_shelf == "read"
+                and bool(finished_at)
+                and not should_finish
+                and start_thresh < pct < 50.0
+                and last_pct >= finish_thresh
+            ):
+                is_reread = True
+                should_start = True
+                started_at = today
+                finished_at = ""
 
             # Self-heal if local DB thinks the book is already on currently-reading,
             # but Goodreads actually still has it on to-read or missing from currently-reading.
@@ -1942,6 +2046,9 @@ class GoodreadsSyncService:
                             "read_status[started_at]": started_at,
                         },
                         csrf,
+                        user_id=user_id,
+                        book_id=book_id,
+                        started_at=started_at,
                     )
                     actions_taken.append("started")
                 else:
@@ -2031,6 +2138,24 @@ class GoodreadsSyncService:
 
                 current_shelf = "read"
                 last_pct = 100.0 if pct >= finish_thresh or finished else pct
+            elif rating in (1, 2, 3, 4, 5):
+                if review_id:
+                    await self._post_optional_review_update(
+                        client,
+                        f"/review/update/{review_id}",
+                        {"_method": "put", "book_id": book_id, "review[rating]": str(rating)},
+                        csrf,
+                        fallback_rate_book_id=book_id,
+                        fallback_rating=int(rating),
+                    )
+                else:
+                    await self._gr_post(
+                        client,
+                        f"/review/rate/{book_id}",
+                        {"rating": str(rating)},
+                        csrf_token=csrf,
+                    )
+                actions_taken.append("rated")
 
             self._persist_client_cookies(client, cookie)
 
@@ -2198,50 +2323,65 @@ class GoodreadsSyncService:
 
     async def flush_queue(self, book_key: Optional[str] = None) -> dict:
         """Replay pending / needs_auth / needs_match items from the sync queue."""
-        items = self.db.list_goodreads_queue(statuses=["pending", "needs_auth", "needs_match"], limit=100)
-        if book_key:
-            items = [it for it in items if it["book_key"] == book_key]
+        async with self._queue_lock:
+            items = self.db.list_goodreads_queue(statuses=["pending", "needs_auth", "needs_match"], limit=100)
+            if book_key:
+                items = [it for it in items if it["book_key"] == book_key]
 
-        sent = 0
-        deferred = 0
-        failed = 0
+            cfg = self.db.get_goodreads_config()
+            if not cfg.get("enabled"):
+                return {"sent": 0, "deferred": 0, "failed": 0, "remaining": len(items)}
 
-        for item in items:
-            payload = item.get("payload") or {}
-            res = await self.sync_reading_event(
-                partial_md5=payload.get("partial_md5", ""),
-                title=payload.get("title", ""),
-                author=payload.get("author", ""),
-                isbn=payload.get("isbn", ""),
-                percentage=float(payload.get("percentage", 0.0)),
-                session_seconds=int(payload.get("session_seconds", 0)),
-                is_close=bool(payload.get("is_close", False)),
-                finished=bool(payload.get("finished", False)),
-                rating=payload.get("rating"),
-                force=True,
-                event_date=payload.get("event_date"),
-            )
-            st = res.get("status")
-            if st in ("synced", "ignored", "disabled"):
-                self.db.update_goodreads_queue_item(item["id"], "sent", increment_attempts=True)
-                sent += 1
-            elif st in ("needs_auth", "needs_review"):
-                self.db.update_goodreads_queue_item(
-                    item["id"],
-                    "needs_auth" if st == "needs_auth" else "needs_match",
-                    last_error=res.get("detail", ""),
-                    increment_attempts=True,
+            sent = 0
+            deferred = 0
+            failed = 0
+
+            for item in items:
+                payload = item.get("payload") or {}
+                res = await self.sync_reading_event(
+                    partial_md5=payload.get("partial_md5", ""),
+                    title=payload.get("title", ""),
+                    author=payload.get("author", ""),
+                    isbn=payload.get("isbn", ""),
+                    percentage=float(payload.get("percentage", 0.0)),
+                    session_seconds=int(payload.get("session_seconds", 0)),
+                    is_close=bool(payload.get("is_close", False)),
+                    finished=bool(payload.get("finished", False)),
+                    rating=payload.get("rating"),
+                    force=True,
+                    event_date=payload.get("event_date"),
                 )
-                deferred += 1
-                if st == "needs_auth":
+                st = res.get("status")
+                if st in ("synced", "ignored"):
+                    self.db.update_goodreads_queue_item(item["id"], "sent", increment_attempts=True)
+                    sent += 1
+                elif st in ("needs_auth", "needs_review"):
+                    self.db.update_goodreads_queue_item(
+                        item["id"],
+                        "needs_auth" if st == "needs_auth" else "needs_match",
+                        last_error=res.get("detail", ""),
+                        increment_attempts=True,
+                    )
+                    deferred += 1
+                    if st == "needs_auth":
+                        break
+                elif st == "disabled":
                     break
-            else:
-                self.db.update_goodreads_queue_item(
-                    item["id"],
-                    "failed",
-                    last_error=res.get("detail", ""),
-                    increment_attempts=True,
-                )
-                failed += 1
+                elif st == "queued" and (int(item.get("attempts") or 0) + 1) < 10:
+                    self.db.update_goodreads_queue_item(
+                        item["id"],
+                        "pending",
+                        last_error=res.get("detail", ""),
+                        increment_attempts=True,
+                    )
+                    deferred += 1
+                else:
+                    self.db.update_goodreads_queue_item(
+                        item["id"],
+                        "failed",
+                        last_error=res.get("detail", ""),
+                        increment_attempts=True,
+                    )
+                    failed += 1
 
-        return {"sent": sent, "deferred": deferred, "failed": failed}
+            return {"sent": sent, "deferred": deferred, "failed": failed}

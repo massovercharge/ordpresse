@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -48,9 +49,11 @@ def _run_background_build(
         if telemetry:
             payload["telemetry"] = telemetry
         data = json.dumps(payload)
-        main_loop.call_soon_threadsafe(job.events.put_nowait, data)
+        main_loop.call_soon_threadsafe(job.publish, data)
 
     try:
+        if job.cancelled:
+            raise RuntimeError("Byggeprocessen blev afbrudt af brugeren.")
         job.status = "building"
         pipeline = Pipeline(
             output_dir=OUTPUT_DIR,
@@ -70,6 +73,8 @@ def _run_background_build(
             compact_mode=compact_mode,
             plain_eink=plain_eink,
         )
+        if job.cancelled:
+            raise RuntimeError("Byggeprocessen blev afbrudt af brugeren.")
         job.status = "done"
         job.result = result
         data = json.dumps(
@@ -83,7 +88,7 @@ def _run_background_build(
                 "download_url": f"/api/download/{job.build_id}",
             }
         )
-        main_loop.call_soon_threadsafe(job.events.put_nowait, data)
+        main_loop.call_soon_threadsafe(job.publish, data)
     except Exception as exc:
         if job.cancelled:
             logger.info(f"Build {job.build_id} was cancelled by user")
@@ -94,19 +99,21 @@ def _run_background_build(
                 "percent": job.progress,
                 "message": "Byggeprocessen blev afbrudt af brugeren.",
             })
-            main_loop.call_soon_threadsafe(job.events.put_nowait, data)
+            main_loop.call_soon_threadsafe(job.publish, data)
         else:
             logger.exception("Build failed")
             job.status = "error"
             job.error = str(exc)
             data = json.dumps({"status": "error", "error": str(exc)})
-            main_loop.call_soon_threadsafe(job.events.put_nowait, data)
+            main_loop.call_soon_threadsafe(job.publish, data)
     finally:
         # Cleanup temporary uploaded files
         try:
             shutil.rmtree(temp_dir, ignore_errors=True)
         except Exception:
             pass
+        if "pipeline" in locals():
+            pipeline.close()
 
 
 @router.post("/api/build")
@@ -122,22 +129,44 @@ async def start_build(
     plain_eink: bool = Form(False),
 ):
     """Trigger an async build job."""
+    if len(ACTIVE_BUILDS) > 50:
+        finished = sorted(
+            (j for j in ACTIVE_BUILDS.values() if j.status in ("done", "error", "cancelled")),
+            key=lambda j: j.created_at,
+        )
+        for old_job in finished[: max(0, len(ACTIVE_BUILDS) - 50)]:
+            ACTIVE_BUILDS.pop(old_job.build_id, None)
+
     build_id = uuid.uuid4().hex[:8]
     job = BuildJob(build_id=build_id)
     ACTIVE_BUILDS[build_id] = job
 
     # Save uploaded files into a temp directory
     temp_upload_dir = Path(tempfile.mkdtemp(prefix=f"ordpresse_upload_{build_id}_"))
+    temp_upload_resolved = temp_upload_dir.resolve()
     saved_paths: List[Path] = []
     seen_paths: set[str] = set()
 
-    for upload in epub_files:
-        if upload.filename and upload.filename.lower().endswith(".epub"):
-            dest = temp_upload_dir / upload.filename
+    try:
+        for idx, upload in enumerate(epub_files):
+            if not upload.filename:
+                continue
+            raw_name = Path(upload.filename.replace("\\", "/")).name
+            if not raw_name or raw_name in (".", "..") or not raw_name.lower().endswith(".epub"):
+                continue
+            safe_tail = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
+            safe_name = f"{idx:03d}_{uuid.uuid4().hex[:8]}_{safe_tail}"
+            dest = (temp_upload_dir / safe_name).resolve()
+            if not dest.is_relative_to(temp_upload_resolved):
+                raise HTTPException(status_code=400, detail="Ugyldigt filnavn.")
             content = await upload.read()
             dest.write_bytes(content)
             saved_paths.append(dest)
-            seen_paths.add(str(dest.resolve()))
+            seen_paths.add(str(dest))
+    except Exception:
+        shutil.rmtree(temp_upload_dir, ignore_errors=True)
+        ACTIVE_BUILDS.pop(build_id, None)
+        raise
 
     # Include selected books from the local archive without copying/deleting originals
     md5_list = [m.strip().lower() for m in archive_book_md5s.replace("\n", ",").split(",") if m.strip()]
@@ -190,38 +219,42 @@ async def build_events(build_id: str):
     job = ACTIVE_BUILDS[build_id]
 
     async def event_generator():
-        # Send initial status
-        initial_payload = {
-            "status": job.status,
-            "percent": job.progress,
-            "message": job.message,
-        }
-        if job.status == "done":
-            initial_payload["download_url"] = f"/api/download/{job.build_id}"
-            if job.result:
-                initial_payload["entry_count"] = job.result.entry_count
-                initial_payload["synonym_count"] = job.result.synonym_count
-                initial_payload["coverage_report"] = job.result.coverage_report
-        elif job.status == "error":
-            initial_payload["error"] = job.error or "Byggefejl"
+        q = job.subscribe()
+        try:
+            # Send initial status
+            initial_payload = {
+                "status": job.status,
+                "percent": job.progress,
+                "message": job.message,
+            }
+            if job.status == "done":
+                initial_payload["download_url"] = f"/api/download/{job.build_id}"
+                if job.result:
+                    initial_payload["entry_count"] = job.result.entry_count
+                    initial_payload["synonym_count"] = job.result.synonym_count
+                    initial_payload["coverage_report"] = job.result.coverage_report
+            elif job.status == "error":
+                initial_payload["error"] = job.error or "Byggefejl"
 
-        yield f"data: {json.dumps(initial_payload)}\n\n"
+            yield f"data: {json.dumps(initial_payload)}\n\n"
 
-        # If job already completed, finish stream immediately
-        if job.status in ("done", "error", "cancelled"):
-            return
+            # If job already completed, finish stream immediately
+            if job.status in ("done", "error", "cancelled"):
+                return
 
-        while True:
-            try:
-                # Wait for next event with a 15-second heartbeat ping to keep Cloudflare happy
-                msg = await asyncio.wait_for(job.events.get(), timeout=15.0)
-                yield f"data: {msg}\n\n"
-                parsed = json.loads(msg)
-                if parsed.get("status") in ("done", "error", "cancelled"):
-                    break
-            except asyncio.TimeoutError:
-                # Cloudflare tunnel keepalive comment
-                yield ": keepalive-ping\n\n"
+            while True:
+                try:
+                    # Wait for next event with a 15-second heartbeat ping to keep Cloudflare happy
+                    msg = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield f"data: {msg}\n\n"
+                    parsed = json.loads(msg)
+                    if parsed.get("status") in ("done", "error", "cancelled"):
+                        break
+                except asyncio.TimeoutError:
+                    # Cloudflare tunnel keepalive comment
+                    yield ": keepalive-ping\n\n"
+        finally:
+            job.unsubscribe(q)
 
     return StreamingResponse(
         event_generator(),
@@ -247,12 +280,13 @@ async def cancel_build(build_id: str):
     job.cancelled = True
     job.status = "cancelled"
     job.message = "Afbrudt af brugeren"
+    coordinator.trigger_skip_remaining(build_id)
     data = json.dumps({
         "status": "cancelled",
         "percent": job.progress,
         "message": "Byggeprocessen blev afbrudt af brugeren.",
     })
-    job.events.put_nowait(data)
+    job.publish(data)
     return {"status": "cancelled", "build_id": build_id}
 
 
@@ -418,119 +452,6 @@ async def skip_queue(build_id: str):
         "status": "skipping",
         "build_id": build_id,
     }
-
-
-@router.get("/static/worker.js")
-async def get_worker_js():
-    """Serve worker.js directly."""
-    worker_path = Path(__file__).parent.parent / "static" / "worker.js"
-    if worker_path.exists():
-        return FileResponse(worker_path, media_type="application/javascript")
-    fallback = r'''// Ordpresse Lyn-Henter (Userscript / Bookmarklet worker)
-(async function() {
-  const m = location.hash.match(/ordpresse_id=([^&]+)/);
-  const o = location.hash.match(/ordpresse_origin=([^&]+)/);
-  const l = location.hash.match(/limit=(\d+)/);
-  const bid = m ? m[1] : prompt("Indtast Ordpresse Build-ID:");
-  const host = o ? decodeURIComponent(o[1]) : (window.location.origin || "https://ordpresse.seame.click");
-  if (!bid) return;
-  if (!location.hostname.includes("ordnet.dk")) {
-    location.href = "https://ordnet.dk/ods/ordbog?query=ordbog#ordpresse_id=" + bid + "&ordpresse_origin=" + encodeURIComponent(location.origin) + (l ? "&limit=" + l[1] : "");
-    return;
-  }
-  const box = document.createElement("div");
-  box.style = "position:fixed;bottom:20px;right:20px;z-index:999999;background:#111827;color:#fef3c7;padding:16px 20px;border:2px solid #f59e0b;border-radius:12px;font-family:sans-serif;box-shadow:0 10px 25px rgba(0,0,0,0.5);min-width:300px;max-width:400px;";
-  document.body.appendChild(box);
-
-  let stopped = false;
-  const stopBtn = document.createElement("button");
-  stopBtn.innerText = "⏹ Stop & afslut ordbog nu";
-  stopBtn.style = "margin-top:10px;padding:6px 12px;background:#b91c1c;color:#fff;border:none;border-radius:6px;font-weight:bold;cursor:pointer;font-size:12px;display:block;width:100%;";
-  stopBtn.onclick = async () => {
-    stopped = true;
-    box.innerHTML = "<b>⏹ Stopper...</b> Sender afslutning til serveren...";
-    try {
-      await fetch(host + "/api/build/" + bid + "/skip-queue", { method: "POST" });
-    } catch(e) {}
-    box.innerHTML = "<b>✅ Stoppet!</b> Ordbogen færdiggøres nu med de hentede ord.<br>Du kan lukke denne fane.";
-  };
-
-  const url = host + "/api/build/" + bid + "/missing-words" + (l ? "?limit=" + l[1] : "");
-  const res = await fetch(url);
-  const data = await res.json();
-  const items = data.items || (data.words || []).map(w => ({word: w, target: "ods", priority: 1}));
-
-  if (items.length === 0) {
-    box.innerHTML = "<b>✅ Ingen ord mangler!</b> Alle ord er allerede fundet.";
-    return;
-  }
-
-  const contentDiv = document.createElement("div");
-  box.appendChild(contentDiv);
-  box.appendChild(stopBtn);
-
-  let baseDelay = 350;
-  let jitterRange = 150;
-  if (items.length > 500) {
-    baseDelay = 1100;
-    jitterRange = 700;
-  } else if (items.length > 250) {
-    baseDelay = 650;
-    jitterRange = 450;
-  } else if (items.length > 100) {
-    baseDelay = 450;
-    jitterRange = 250;
-  }
-
-  for (let i = 0; i < items.length; i++) {
-    if (stopped) break;
-    const it = items[i];
-    const w = typeof it === "string" ? it : it.word;
-    const target = (it && it.target === "ddo") ? "ddo" : "ods";
-    const prioLabel = (it && it.priority === 2) ? " [Prio 2: DDO]" : " [Prio 1: ODS]";
-    contentDiv.innerHTML = "<b>⚡ Ordpresse Lyn-Henter</b><br>Henter <b>" + (i+1) + " / " + items.length + "</b>" + prioLabel + ": <code style='color:#f59e0b;font-size:14px;'>" + w + "</code>";
-
-    try {
-      const endpoint = target === "ddo" ? "https://ordnet.dk/ddo/ordbog?query=" : "https://ordnet.dk/ods/ordbog?query=";
-      const r = await fetch(endpoint + encodeURIComponent(w));
-
-      if (r.status === 429) {
-        contentDiv.innerHTML = "<b>⚠️ ordnet.dk bad om en pause (HTTP 429).</b><br>Venter 20 sekunder før automatisk genoptagelse...";
-        baseDelay += 400;
-        jitterRange += 300;
-        await new Promise(res => setTimeout(res, 20000));
-        i--;
-        continue;
-      }
-
-      if (r.ok) {
-        const html = await r.text();
-        await fetch(host + "/api/cache/submit", {
-          method: "POST",
-          headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({word: w, html: html, build_id: bid})
-        });
-      } else {
-        console.warn("Uventet HTTP status for " + w + ": " + r.status);
-      }
-    } catch (e) {
-      console.error("Fejl under hentning af " + w + ":", e);
-    }
-
-    const progressiveExtra = (i > 500) ? Math.min(500, Math.floor((i - 500) / 100) * 50) : 0;
-    const actualDelay = baseDelay + progressiveExtra + Math.floor(Math.random() * jitterRange);
-    await new Promise(r => setTimeout(r, actualDelay));
-  }
-
-  if (!stopped) {
-    try {
-      await fetch(host + "/api/build/" + bid + "/skip-queue", { method: "POST" });
-    } catch(e) {}
-    box.innerHTML = "<b>✅ Færdig!</b> Alle " + items.length + " ord er sendt til Ordpresse.<br>Serveren kompilerer nu din ordbog færdig.";
-  }
-})();
-'''
-    return Response(content=fallback, media_type="application/javascript")
 
 
 @router.post("/api/build/{build_id}/start-server-scrape")

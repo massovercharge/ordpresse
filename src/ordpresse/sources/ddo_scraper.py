@@ -47,12 +47,29 @@ class DDOScraper:
         session: Optional[requests.Session] = None,
         request_delay: Optional[float] = None,
     ):
+        self._owns_session = False
         if session is not None:
             self.session = session
         else:
             self.session = requests.Session()
             self.session.headers.update({"User-Agent": USER_AGENT})
+            self._owns_session = True
         self.request_delay = REQUEST_DELAY_SECONDS if request_delay is None else request_delay
+
+    def close(self) -> None:
+        if self._owns_session and self.session is not None:
+            try:
+                self.session.close()
+            except Exception:
+                pass
+            self.session = None
+            self._owns_session = False
+
+    def __enter__(self) -> "DDOScraper":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def scrape_ddo(self, word: str, max_senses: int = 8) -> Optional[dict]:
         """Fetch and parse untruncated DDO definition for word."""
@@ -211,7 +228,7 @@ class DDOScraper:
             def_text = dn_copy.get_text(" ", strip=True)
             def_text = re.sub(r"\s+", " ", def_text).strip()
             def_text = re.sub(r"\s+([,.;:!)])", r"\1", def_text)
-            def_text = re.sub(r"^(?:\s*·\s*)+|(?:\s*·\s*)+$", "", def_text).strip()
+            def_text = def_text.strip(" ·\t\r\n")
 
             if not def_text or len(def_text) < 4:
                 continue

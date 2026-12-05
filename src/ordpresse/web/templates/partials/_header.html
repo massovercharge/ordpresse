@@ -31,12 +31,14 @@
                 <span class="hidden sm:inline">Hent ordbog</span>
                 <span class="sm:hidden">.zip</span>
             </a>
-            <a href="/logout"
-                class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700/60 rounded-lg text-xs font-semibold transition-all shadow-sm active:scale-95 whitespace-nowrap"
-                title="Log ud af Ordpresse">
-                <span>🔒</span>
-                <span class="hidden sm:inline">Log ud</span>
-            </a>
+            <form method="post" action="/logout" class="inline">
+                <button type="submit"
+                    class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700/60 rounded-lg text-xs font-semibold transition-all shadow-sm active:scale-95 whitespace-nowrap cursor-pointer"
+                    title="Log ud af Ordpresse">
+                    <span>🔒</span>
+                    <span class="hidden sm:inline">Log ud</span>
+                </button>
+            </form>
         </div>
     </div>
 </div>

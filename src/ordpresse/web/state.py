@@ -4,7 +4,8 @@ import asyncio
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
-from typing import Dict, Optional
+import time
+from typing import Dict, List, Optional
 
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
@@ -46,6 +47,24 @@ class BuildJob:
     error: Optional[str] = None
     cancelled: bool = False
     events: asyncio.Queue = field(default_factory=asyncio.Queue)
+    created_at: float = field(default_factory=time.monotonic)
+    subscribers: List[asyncio.Queue] = field(default_factory=list)
+
+    def subscribe(self) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue()
+        self.subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue) -> None:
+        try:
+            self.subscribers.remove(q)
+        except ValueError:
+            pass
+
+    def publish(self, data: str) -> None:
+        self.events.put_nowait(data)
+        for q in list(self.subscribers):
+            q.put_nowait(data)
 
 
 ACTIVE_BUILDS: Dict[str, BuildJob] = {}
@@ -59,12 +78,12 @@ class CacheSubmitPayload(BaseModel):
 
 class ProvisionKeyPayload(BaseModel):
     device_name: str = Field(..., min_length=1, max_length=100)
-    endpoint_url: Optional[str] = "https://ordpresse.seame.click/api/v1/koreader/lookup"
+    endpoint_url: Optional[str] = None
     custom_key: Optional[str] = None
 
 
 class ChangePasswordPayload(BaseModel):
     current_password: str = Field(..., min_length=1)
-    new_password: str = Field(..., min_length=4, max_length=128)
-    confirm_password: str = Field(..., min_length=4, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
+    confirm_password: str = Field(..., min_length=8, max_length=128)
 

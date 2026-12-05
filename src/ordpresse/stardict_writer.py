@@ -73,7 +73,7 @@ class StarDictWriter:
         # Safety guard: Strictly forbid empty skeleton entries from being written to .idx / .dict.dz
         merged: Dict[str, StarDictEntry] = {}
         for e in entries:
-            raw_hw = e.headword.strip()
+            raw_hw = e.headword.replace("\x00", "").strip()
             if not raw_hw:
                 continue
 
@@ -134,6 +134,8 @@ class StarDictWriter:
             content_bytes = html_out.encode("utf-8")
             offset = len(dict_data)
             size = len(content_bytes)
+            if offset >= 2**32 or size >= 2**32 or (offset + size) >= 2**32:
+                raise ValueError(f"StarDict .dict offset/size overflow for headword '{entry.headword}'")
             dict_data.extend(content_bytes)
 
             # Record in .idx: <headword>\0 + offset (uint32_be) + size (uint32_be)
@@ -158,13 +160,14 @@ class StarDictWriter:
                     if inf not in raw_forms:
                         raw_forms.append(inf)
 
+            hw_bytes_low = entry.headword.encode("utf-8").lower()
             kept_forms: List[str] = []
             for s in raw_forms:
-                s_clean = s.strip()
+                s_clean = s.replace("\x00", "").strip()
                 if not s_clean:
                     continue
-                # Invariant #2: Intet headword må optræde i sit eget .syn-sæt
-                if s_clean.lower() == hw_low:
+                # Invariant #2: Intet headword må optræde i sit eget .syn-sæt (GLib ASCII-folding)
+                if s_clean.encode("utf-8").lower() == hw_bytes_low:
                     continue
                 if s_clean.startswith("-") or s_clean.endswith("-"):
                     continue
@@ -227,7 +230,7 @@ class StarDictWriter:
                                         kept_forms.append(ao_form)
 
             for s_clean in kept_forms:
-                if s_clean in seen_syns or s_clean.lower() == hw_low:
+                if s_clean in seen_syns or s_clean.encode("utf-8").lower() == hw_bytes_low:
                     continue
                 seen_syns.add(s_clean)
                 syn_records_list.append((s_clean, i))
@@ -243,6 +246,7 @@ class StarDictWriter:
 
         # 5. Write .dict
         dict_path = output_dir / f"{base_filename}.dict"
+        dz_path = output_dir / f"{base_filename}.dict.dz"
         dict_path.write_bytes(dict_data)
 
         # Compress to .dict.dz if dictzip is available
@@ -250,11 +254,13 @@ class StarDictWriter:
         if compress_dict and shutil.which("dictzip"):
             try:
                 subprocess.run(["dictzip", "-f", str(dict_path)], check=True, capture_output=True)
-                dz_path = output_dir / f"{base_filename}.dict.dz"
                 if dz_path.exists():
                     final_dict_path = dz_path
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(f"dictzip compression failed, keeping uncompressed .dict: {exc}")
+
+        if final_dict_path == dict_path and dz_path.exists():
+            dz_path.unlink(missing_ok=True)
 
         # 6. Write .idx
         idx_path = output_dir / f"{base_filename}.idx"
@@ -264,7 +270,10 @@ class StarDictWriter:
         syn_path = output_dir / f"{base_filename}.syn"
         syn_path.write_bytes(syn_records)
 
-        # 8. Write .ifo
+        # 8. Write .ifo (strip newlines to prevent .ifo header corruption)
+        def _ifo_clean(val: str) -> str:
+            return str(val or "").replace("\r", " ").replace("\n", " ").replace("\x00", "").strip()
+
         self.last_wordcount = len(sorted_entries)
         self.last_synwordcount = len(syn_records_list)
         ifo_path = output_dir / f"{base_filename}.ifo"
@@ -274,10 +283,10 @@ class StarDictWriter:
             f"wordcount={len(sorted_entries)}\n"
             f"synwordcount={len(syn_records_list)}\n"
             f"idxfilesize={len(idx_records)}\n"
-            f"bookname={self.bookname}\n"
-            f"author={self.author}\n"
-            f"description={self.description}\n"
-            f"date={self.date_str}\n"
+            f"bookname={_ifo_clean(self.bookname)}\n"
+            f"author={_ifo_clean(self.author)}\n"
+            f"description={_ifo_clean(self.description)}\n"
+            f"date={_ifo_clean(self.date_str)}\n"
             "sametypesequence=h\n"
         )
         ifo_path.write_text(ifo_content, encoding="utf-8")

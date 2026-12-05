@@ -61,4 +61,8 @@ data/ordpresse-moberg-eksempel/
 DEPLOYMENT_LOCAL.md
 *deployment.local*
 *.local.md
-.env.local
+.env
+.env.*
+!.env.example
+data/books/
+data/plugin_cache/

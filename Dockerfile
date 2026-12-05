@@ -9,18 +9,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 # Copy project files and source code
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md MANIFEST.in ./
 COPY src/ ./src/
 
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir .
 
-# Create persistent data directories
-RUN mkdir -p /app/data/raw /app/data/output
+# Create non-root user and persistent data directories
+RUN groupadd -r ordpresse && \
+    useradd -r -g ordpresse -d /app -s /usr/sbin/nologin ordpresse && \
+    mkdir -p /app/data/raw /app/data/output && \
+    chown -R ordpresse:ordpresse /app
 
 ENV ORDPRESSE_DATA_DIR=/app/data
 ENV PORT=8088
 ENV HOST=0.0.0.0
+
+USER ordpresse
 
 EXPOSE 8088
 

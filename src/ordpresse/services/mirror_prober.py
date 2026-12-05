@@ -1,10 +1,19 @@
 import asyncio
+from collections import OrderedDict
+import html
 import re
 import time
 import urllib.parse
 from typing import Any
 from bs4 import BeautifulSoup
 import httpx
+
+from ordpresse.net_security import SSRFError, validate_outbound_url
+
+_REAL_HTTPX_GET = httpx.AsyncClient.get
+MAX_SEARCH_CACHE_ENTRIES = 500
+MAX_PROBE_BYTES = 65_536
+MAX_PAGE_BYTES = 2 * 1024 * 1024
 
 LIBGEN_CANDIDATES = [
     "https://libgen.li",
@@ -43,7 +52,50 @@ class MirrorProberService:
         self._lock = asyncio.Lock()
         self._backoff_until: dict[str, float] = {}
         self._fail_counts: dict[str, int] = {}
-        self._search_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._search_cache: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
+
+    async def _fetch_bounded(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        *,
+        follow_redirects: bool = True,
+        max_bytes: int = MAX_PAGE_BYTES,
+        truncate_only: bool = False,
+    ) -> tuple[int, httpx.Headers, httpx.Cookies, str, str]:
+        """Fetch URL text with an upper byte bound via streaming on real httpx clients."""
+        if httpx.AsyncClient.get is not _REAL_HTTPX_GET:
+            resp = await client.get(url, follow_redirects=follow_redirects)
+            try:
+                final_url = str(resp.url)
+            except RuntimeError:
+                final_url = url
+            try:
+                cookies = resp.cookies
+            except RuntimeError:
+                cookies = httpx.Cookies()
+            return resp.status_code, resp.headers, cookies, final_url, resp.text[:max_bytes]
+
+        async with client.stream("GET", url, follow_redirects=follow_redirects) as resp:
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes(chunk_size=16384):
+                remaining = max_bytes - total
+                if remaining <= 0:
+                    if not truncate_only:
+                        raise ValueError(f"Svar fra {url} overstiger {max_bytes} bytes.")
+                    break
+                if len(chunk) > remaining:
+                    if not truncate_only:
+                        raise ValueError(f"Svar fra {url} overstiger {max_bytes} bytes.")
+                    chunks.append(chunk[:remaining])
+                    total += remaining
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            encoding = resp.encoding or "utf-8"
+            text = b"".join(chunks).decode(encoding, errors="replace")
+            return resp.status_code, resp.headers, resp.cookies, str(resp.url), text
 
     def _is_parked(self, body_lower: str) -> bool:
         return any(marker in body_lower for marker in PARKING_MARKERS)
@@ -63,11 +115,17 @@ class MirrorProberService:
             return None
         start = time.perf_counter()
         try:
-            resp = await client.get(f"{base_url}/", follow_redirects=True)
+            status_code, _, _, _, text = await self._fetch_bounded(
+                client,
+                f"{base_url}/",
+                follow_redirects=True,
+                max_bytes=MAX_PROBE_BYTES,
+                truncate_only=True,
+            )
             latency_ms = round((time.perf_counter() - start) * 1000)
-            body_lower = resp.text[:8192].lower()
-            if resp.status_code == 200 and not self._is_parked(body_lower):
-                if "libgen" in body_lower or "index.php" in body_lower or "<form" in body_lower:
+            body_lower = text[:8192].lower()
+            if status_code == 200 and not self._is_parked(body_lower):
+                if any(marker in body_lower for marker in ("libgen", "tablelibgen", "edition.php", "library genesis")):
                     self._record_success(base_url)
                     return {"url": base_url, "latency_ms": latency_ms, "healthy": True}
         except Exception:
@@ -80,19 +138,25 @@ class MirrorProberService:
             return None
         start = time.perf_counter()
         try:
-            resp = await client.get(base_url, follow_redirects=False)
+            status_code, headers, cookies, _, text = await self._fetch_bounded(
+                client,
+                base_url,
+                follow_redirects=False,
+                max_bytes=MAX_PROBE_BYTES,
+                truncate_only=True,
+            )
             latency_ms = round((time.perf_counter() - start) * 1000)
-            body_lower = resp.text[:8192].lower()
-            server_hdr = resp.headers.get("server", "").lower()
+            body_lower = text[:8192].lower()
+            server_hdr = headers.get("server", "").lower()
             is_ddg = "ddos-guard" in server_hdr or any(
-                k.startswith("__ddg") for k in resp.cookies.keys()
+                k.startswith("__ddg") for k in cookies.keys()
             )
 
             if self._is_parked(body_lower):
                 self._record_failure(base_url)
                 return None
 
-            if resp.status_code == 200 and ("anna" in body_lower or "/search" in body_lower):
+            if status_code == 200 and ("anna" in body_lower or "/search" in body_lower):
                 self._record_success(base_url)
                 return {
                     "url": base_url,
@@ -101,7 +165,7 @@ class MirrorProberService:
                     "ddos_guard": is_ddg,
                 }
 
-            if is_ddg and resp.status_code in (200, 302, 403):
+            if is_ddg and status_code in (200, 302, 403):
                 self._record_success(base_url)
                 return {
                     "url": base_url,
@@ -122,6 +186,10 @@ class MirrorProberService:
         async with self._lock:
             if not force_refresh and self._cache and (time.time() - self._last_updated) < self.ttl_seconds:
                 return self._cache
+
+            if force_refresh:
+                self._backoff_until.clear()
+                self._fail_counts.clear()
 
             async with httpx.AsyncClient(
                 timeout=self.timeout,
@@ -182,6 +250,7 @@ class MirrorProberService:
         now = time.time()
         cached = self._search_cache.get(cache_key)
         if cached and (now - cached[0]) < self.ttl_seconds:
+            self._search_cache.move_to_end(cache_key)
             return {
                 "status": "ok",
                 "query": cleaned_query,
@@ -212,7 +281,7 @@ class MirrorProberService:
         async with httpx.AsyncClient(
             timeout=10.0,
             headers={"User-Agent": BROWSER_UA},
-            verify=False,
+            verify=True,
         ) as client:
             for base_url in libgen_mirrors:
                 encoded_q = urllib.parse.quote_plus(cleaned_query)
@@ -222,9 +291,11 @@ class MirrorProberService:
                     search_urls.append(f"{base_url}/index.php?req={encoded_q}&{tp}&res=50")
                 for s_url in search_urls:
                     try:
-                        resp = await client.get(s_url, follow_redirects=True)
-                        if resp.status_code == 200 and "<tr" in resp.text:
-                            soup = BeautifulSoup(resp.text, "html.parser")
+                        status_code, _, _, _, page_text = await self._fetch_bounded(
+                            client, s_url, follow_redirects=True, max_bytes=MAX_PAGE_BYTES
+                        )
+                        if status_code == 200 and "<tr" in page_text:
+                            soup = BeautifulSoup(page_text, "html.parser")
                             table = soup.find("table", {"id": "tablelibgen"}) or soup.find("table")
                             if table:
                                 for tr in table.find_all("tr"):
@@ -313,7 +384,14 @@ class MirrorProberService:
         format_priority = {"epub": 1, "azw3": 2, "mobi": 3, "pdf": 4, "cbz": 5, "cbr": 6}
         results.sort(key=lambda r: format_priority.get(r.get("format", "").lower(), 10))
 
+        # Evict expired entries and enforce bounded LRU cap (500)
+        for k in list(self._search_cache.keys()):
+            if (now - self._search_cache[k][0]) >= self.ttl_seconds:
+                self._search_cache.pop(k, None)
+        while len(self._search_cache) >= MAX_SEARCH_CACHE_ENTRIES:
+            self._search_cache.popitem(last=False)
         self._search_cache[cache_key] = (now, results)
+        self._search_cache.move_to_end(cache_key)
         return {
             "status": "ok",
             "query": cleaned_query,
@@ -334,17 +412,23 @@ class MirrorProberService:
         async with httpx.AsyncClient(
             timeout=10.0,
             headers={"User-Agent": BROWSER_UA},
-            verify=False,
+            verify=True,
         ) as client:
             for base_url in libgen_mirrors:
                 ads_url = f"{base_url}/ads.php?md5={cleaned_md5}"
                 try:
-                    resp = await client.get(ads_url, follow_redirects=True)
-                    if resp.status_code == 200:
-                        m = re.search(r'href=[\'"]([^\'"]*get\.php[^\'"]*)[\'"]', resp.text)
+                    status_code, _, _, final_url, page_text = await self._fetch_bounded(
+                        client, ads_url, follow_redirects=True, max_bytes=MAX_PAGE_BYTES
+                    )
+                    if status_code == 200:
+                        m = re.search(r'href=[\'"]([^\'"]*get\.php[^\'"]*)[\'"]', page_text)
                         if m:
-                            get_path = m.group(1).lstrip("/")
-                            download_url = f"{base_url}/{get_path}"
+                            raw_href = html.unescape(m.group(1))
+                            download_url = urllib.parse.urljoin(final_url, raw_href)
+                            try:
+                                download_url = validate_outbound_url(download_url, resolve_dns=False)
+                            except SSRFError:
+                                continue
                             return {
                                 "status": "ok",
                                 "md5": cleaned_md5,

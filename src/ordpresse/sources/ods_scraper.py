@@ -12,7 +12,7 @@ import logging
 import re
 import time
 from typing import Dict, List, Optional, Set
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 from bs4 import BeautifulSoup
 import requests
 
@@ -24,6 +24,7 @@ from ordpresse.config import (
 )
 from ordpresse.formatter import normalize_pos, render_canonical_html
 from ordpresse.models import CanonicalEntry, SenseItem
+from ordpresse.net_security import SSRFError, validate_outbound_url
 from ordpresse.synthesizer import truncate_summary_hook
 
 logger = logging.getLogger(__name__)
@@ -172,11 +173,11 @@ def clean_ods_definition_text(text: str) -> str:
     # Strip leading '(jf. ...)'
     t = re.sub(r"^\(\s*(?:jf\.|se)\b[^)]*\)\s*", "", t, flags=re.IGNORECASE)
 
-    # Strip trailing cross-reference parentheses like (jf. ...) or (jf.
+    # Strip inline/trailing cross-reference parentheses like (jf. ...) or (se ...) without eating following text
+    t = re.sub(r"[,;]?\s*\(\s*(?:jf\.|se\b)[^)]*\)", "", t, flags=re.IGNORECASE).strip()
     while True:
         prev = t
         t = re.sub(r"[,;]?\s*\(\s*(?:jf\.|se\b)[^)]*\)?\s*$", "", t, flags=re.IGNORECASE).strip()
-        t = re.sub(r"[,;]?\s*\(\s*(?:jf\.|se\b).*$", "", t, flags=re.IGNORECASE).strip()
         t = re.sub(r"[,;]?\s*jf\.\s*$", "", t, flags=re.IGNORECASE).strip()
         if t == prev:
             break
@@ -256,13 +257,33 @@ class ODSScraper:
         self,
         session: Optional[requests.Session] = None,
         request_delay: Optional[float] = None,
+        create_session: bool = True,
     ):
+        self._owns_session = False
         if session is not None:
             self.session = session
-        else:
+        elif create_session:
             self.session = requests.Session()
             self.session.headers.update({"User-Agent": USER_AGENT})
+            self._owns_session = True
+        else:
+            self.session = None
         self.request_delay = REQUEST_DELAY_SECONDS if request_delay is None else request_delay
+
+    def close(self) -> None:
+        if self._owns_session and self.session is not None:
+            try:
+                self.session.close()
+            except Exception:
+                pass
+            self.session = None
+            self._owns_session = False
+
+    def __enter__(self) -> "ODSScraper":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def scrape_ods(self, word: str, max_senses: int = 8) -> Optional[dict]:
         """Scrape ODS articles, aggregating all homographs and following cross-references."""
@@ -274,7 +295,7 @@ class ODSScraper:
         if not soup:
             return None
 
-        return self._parse_soup_into_entry(w_clean, soup, max_senses=max_senses)
+        return self._parse_soup_into_entry(w_clean, soup, max_senses=max_senses, allow_network=True)
 
     def parse_ods_html(self, word: str, html: str, max_senses: int = 8) -> Optional[dict]:
         """Parse raw ODS HTML (e.g. from bookmarklet or external submission) into a canonical entry."""
@@ -283,7 +304,7 @@ class ODSScraper:
             return None
 
         soup = BeautifulSoup(html, "html.parser")
-        return self._parse_soup_into_entry(w_clean, soup, max_senses=max_senses)
+        return self._parse_soup_into_entry(w_clean, soup, max_senses=max_senses, allow_network=False)
 
     @staticmethod
     def _extract_raw_art_hw(art) -> str:
@@ -296,7 +317,13 @@ class ODSScraper:
         hw = re.sub(r"[,\s\d]+$", "", hw).strip().lower()
         return hw
 
-    def _parse_soup_into_entry(self, w_clean: str, soup: BeautifulSoup, max_senses: int = 8) -> Optional[dict]:
+    def _parse_soup_into_entry(
+        self,
+        w_clean: str,
+        soup: BeautifulSoup,
+        max_senses: int = 8,
+        allow_network: bool = False,
+    ) -> Optional[dict]:
         articles = soup.find_all("div", class_="artikel")
         if not articles:
             if soup.name == "div" and "artikel" in soup.get("class", []):
@@ -306,18 +333,22 @@ class ODSScraper:
                 if art:
                     articles = [art]
 
-        if not articles:
+        if not articles and allow_network and self.session is not None:
             # Check searchResultBox for redirection link
             res_box = soup.find("div", class_="searchResultBox")
             if res_box:
                 first_link = res_box.find("a")
                 if first_link and first_link.get("href"):
-                    target_url = first_link["href"]
-                    if not target_url.startswith("http"):
-                        target_url = f"https://ordnet.dk/ods/{target_url.lstrip('/')}"
-                    if self.request_delay > 0:
-                        time.sleep(self.request_delay)
+                    target_url = urljoin("https://ordnet.dk/ods/", first_link["href"])
                     try:
+                        target_url = validate_outbound_url(
+                            target_url,
+                            require_https=True,
+                            allowed_hosts={"ordnet.dk", "www.ordnet.dk"},
+                            resolve_dns=False,
+                        )
+                        if self.request_delay > 0:
+                            time.sleep(self.request_delay)
                         r2 = self.session.get(target_url, timeout=REQUEST_TIMEOUT)
                         if r2.status_code == 200:
                             soup = BeautifulSoup(r2.text, "html.parser")
@@ -401,7 +432,7 @@ class ODSScraper:
         # Collect homograph soups from search result box (capped for fast interactive latency)
         all_soups = [soup]
         res_box = soup.find("div", class_="searchResultBox")
-        if res_box:
+        if res_box and allow_network and self.session is not None:
             sibling_fetches = 0
             seen_hrefs: Set[str] = set()
             for link in res_box.find_all("a"):
@@ -418,9 +449,14 @@ class ODSScraper:
                     if "fejlrapport" in href.lower() or href in seen_hrefs:
                         continue
                     seen_hrefs.add(href)
-                    if not href.startswith("http"):
-                        href = f"https://ordnet.dk/ods/{href.lstrip('/')}"
+                    href = urljoin("https://ordnet.dk/ods/", href)
                     try:
+                        href = validate_outbound_url(
+                            href,
+                            require_https=True,
+                            allowed_hosts={"ordnet.dk", "www.ordnet.dk"},
+                            resolve_dns=False,
+                        )
                         if self.request_delay > 0:
                             time.sleep(self.request_delay)
                         sub_r = self.session.get(href, timeout=REQUEST_TIMEOUT)
@@ -457,7 +493,7 @@ class ODSScraper:
                     ):
                         continue
                 parsed_senses, art_pos, spellings = self._parse_article(
-                    art, visited_refs, max_senses=max_senses
+                    art, visited_refs, max_senses=max_senses, allow_network=allow_network
                 )
                 if not detected_pos and art_pos:
                     detected_pos = art_pos
@@ -615,6 +651,7 @@ class ODSScraper:
         visited_refs: Set[str],
         depth: int = 0,
         max_senses: int = 8,
+        allow_network: bool = False,
     ) -> tuple[List[SenseItem], str, List[str]]:
         """Parse an ODS .artikel node, extracting senses, POS, and following cross-references."""
         senses: List[SenseItem] = []
@@ -852,7 +889,7 @@ class ODSScraper:
         is_pure_ref = (not senses) or (
             len(senses) == 1 and re.match(r"^(?:se\s+|[IVXLCDM]+\.\s*se\s+|\d+\.\s*se\s+)", senses[0].definition, re.IGNORECASE)
         )
-        if is_pure_ref and depth < 1 and len(visited_refs) < 5 and ref_target:
+        if allow_network and self.session is not None and is_pure_ref and depth < 1 and len(visited_refs) < 5 and ref_target:
             if ref_target.lower() not in visited_refs:
                 visited_refs.add(ref_target.lower())
                 ref_soup = self._fetch_ods_soup(ref_target)
@@ -862,7 +899,7 @@ class ODSScraper:
                         if sub_hw.endswith("-"):
                             continue
                         sub_senses, sub_pos, sub_spellings = self._parse_article(
-                            sub_art, visited_refs, depth=depth + 1, max_senses=max_senses
+                            sub_art, visited_refs, depth=depth + 1, max_senses=max_senses, allow_network=allow_network
                         )
                         if sub_senses:
                             senses = sub_senses
@@ -887,5 +924,5 @@ class ODSScraper:
 
 def parse_ods_html(word: str, html: str) -> Optional[dict]:
     """Top-level helper to parse ODS HTML identically to the live scraper."""
-    scraper = ODSScraper()
+    scraper = ODSScraper(create_session=False)
     return scraper.parse_ods_html(word, html)

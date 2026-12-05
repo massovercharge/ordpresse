@@ -22,6 +22,8 @@ Config.SETTINGS_TIMEOUT_SEARCH_KEY = "annas_timeout_search"
 Config.SETTINGS_TIMEOUT_BOOK_DETAILS_KEY = "annas_timeout_book_details"
 Config.SETTINGS_TIMEOUT_DOWNLOAD_KEY = "annas_timeout_download"
 Config.SETTINGS_TIMEOUT_COVER_KEY = "annas_timeout_cover"
+Config.SETTINGS_TIMEOUT_RECOMMENDED_KEY = "annas_timeout_recommended"
+Config.SETTINGS_TIMEOUT_POPULAR_KEY = "annas_timeout_popular"
 Config.CREDENTIALS_FILENAME = "annas_credentials.lua"
 
 Config.DEFAULT_DOWNLOAD_DIR_FALLBACK = G_reader_settings:readSetting("home_dir")
@@ -358,6 +360,14 @@ end
 
 function Config.getCoverTimeout()
     return Config.getTimeoutConfig(Config.SETTINGS_TIMEOUT_COVER_KEY, Config.TIMEOUT_COVER)
+end
+
+function Config.getRecommendedTimeout()
+    return Config.getTimeoutConfig(Config.SETTINGS_TIMEOUT_RECOMMENDED_KEY, Config.TIMEOUT_SEARCH)
+end
+
+function Config.getPopularTimeout()
+    return Config.getTimeoutConfig(Config.SETTINGS_TIMEOUT_POPULAR_KEY, Config.TIMEOUT_SEARCH)
 end
 
 function Config.formatTimeoutForDisplay(timeout_pair)

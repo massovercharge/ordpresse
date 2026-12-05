@@ -1,0 +1,12 @@
+.git
+.venv
+venv
+data
+tests
+**/__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.mypy_cache
+*.local*
+specifikation_*.md

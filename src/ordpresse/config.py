@@ -50,3 +50,8 @@ DEFAULT_DESCRIPTION = (
 # Web server settings
 DEFAULT_PORT = int(os.getenv("PORT", "8088"))
 DEFAULT_HOST = os.getenv("HOST", "0.0.0.0")
+
+
+def get_public_url() -> str:
+    """Return configured external public base URL from ORDPRESSE_PUBLIC_URL (without trailing slash)."""
+    return os.getenv("ORDPRESSE_PUBLIC_URL", "").strip().rstrip("/")

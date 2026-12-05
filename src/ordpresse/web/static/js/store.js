@@ -26,12 +26,15 @@ async function loadStoreMirrors(forceRefresh = false) {
                 <span class="text-[10px] text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/20">Rå HTML</span>
             </div>
             <div class="space-y-1.5 pt-1">
-                ${(data.sources && data.sources.libgen || []).map(m => `
+                ${(data.sources && data.sources.libgen || []).map(m => {
+                    const safeUrl = safeHttpUrl(m.url);
+                    return `
                     <div class="flex items-center justify-between text-[11px]">
-                        <a href="${m.url}" target="_blank" rel="noopener" class="text-purple-300 hover:underline font-mono">${escapeHtml(m.url)}</a>
-                        <span class="text-slate-400 font-mono">${m.latency_ms} ms</span>
+                        ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="text-purple-300 hover:underline font-mono">${escapeHtml(m.url)}</a>` : `<span class="text-slate-300 font-mono">${escapeHtml(m.url)}</span>`}
+                        <span class="text-slate-400 font-mono">${escapeHtml(m.latency_ms)} ms</span>
                     </div>
-                `).join('') || '<div class="text-slate-500 italic">Ingen aktive spejle fundet</div>'}
+                `;
+                }).join('') || '<div class="text-slate-500 italic">Ingen aktive spejle fundet</div>'}
             </div>
         `;
         mirrorsContainer.appendChild(libgenDiv);
@@ -45,15 +48,18 @@ async function loadStoreMirrors(forceRefresh = false) {
                 <span class="text-[10px] text-blue-400 bg-blue-500/10 px-1.5 py-0.5 rounded border border-blue-500/20">Fallback</span>
             </div>
             <div class="space-y-1.5 pt-1">
-                ${(data.sources && data.sources.annas || []).map(m => `
+                ${(data.sources && data.sources.annas || []).map(m => {
+                    const safeUrl = safeHttpUrl(m.url);
+                    return `
                     <div class="flex items-center justify-between text-[11px]">
-                        <a href="${m.url}" target="_blank" rel="noopener" class="text-purple-300 hover:underline font-mono">${escapeHtml(m.url)}</a>
+                        ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="text-purple-300 hover:underline font-mono">${escapeHtml(m.url)}</a>` : `<span class="text-slate-300 font-mono">${escapeHtml(m.url)}</span>`}
                         <div class="flex items-center gap-1.5">
                             ${m.ddos_guard ? '<span class="text-[9px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-1 rounded">DDG</span>' : ''}
-                            <span class="text-slate-400 font-mono">${m.latency_ms} ms</span>
+                            <span class="text-slate-400 font-mono">${escapeHtml(m.latency_ms)} ms</span>
                         </div>
                     </div>
-                `).join('') || '<div class="text-slate-500 italic">Ingen aktive spejle fundet</div>'}
+                `;
+                }).join('') || '<div class="text-slate-500 italic">Ingen aktive spejle fundet</div>'}
             </div>
         `;
         mirrorsContainer.appendChild(annasDiv);
@@ -97,7 +103,7 @@ window.runBookSearch = async function (query) {
         const latency = Math.round(performance.now() - t0);
 
         const count = (data.results || []).length;
-        if (bookSearchCount) bookSearchCount.textContent = `Fundet ${count} ${count === 1 ? 'bog' : 'bøger'} for "${escapeHtml(data.query)}"`;
+        if (bookSearchCount) bookSearchCount.textContent = `Fundet ${count} ${count === 1 ? 'bog' : 'bøger'} for "${data.query || ''}"`;
         if (bookSearchLatency) bookSearchLatency.textContent = `⚡ ${latency} ms`;
 
         if (count === 0) {
@@ -106,7 +112,9 @@ window.runBookSearch = async function (query) {
         }
 
         if (bookSearchResultsList) {
-            bookSearchResultsList.innerHTML = data.results.map(b => `
+            bookSearchResultsList.innerHTML = data.results.map(b => {
+                const safeDlPage = safeHttpUrl(b.download_page);
+                return `
                 <div class="p-3.5 hover:bg-slate-800/50 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div class="space-y-1 max-w-2xl">
                         <div class="flex items-center gap-2">
@@ -120,11 +128,12 @@ window.runBookSearch = async function (query) {
                         </div>
                     </div>
                     <div class="flex items-center gap-2 self-start sm:self-center shrink-0">
-                        <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${b.format === 'epub' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${(b.format || 'epub').toUpperCase()}</span>
-                        ${b.download_page ? `<a href="${b.download_page}" target="_blank" rel="noopener" class="px-2.5 py-1 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded text-[11px] font-medium transition-colors">Hent</a>` : ''}
+                        <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${b.format === 'epub' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${escapeHtml((b.format || 'epub').toUpperCase())}</span>
+                        ${safeDlPage ? `<a href="${escapeHtml(safeDlPage)}" target="_blank" rel="noopener" class="px-2.5 py-1 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded text-[11px] font-medium transition-colors">Hent</a>` : ''}
                     </div>
                 </div>
-            `).join('');
+            `;
+            }).join('');
         }
     } catch (err) {
         if (bookSearchCount) bookSearchCount.textContent = 'Fejl under søgning';
@@ -140,7 +149,7 @@ function updateOpdsUrl() {
     if (!opdsFeedUrlInput) return;
 
     const hostRadio = document.querySelector('input[name="opds-host-mode"]:checked');
-    const baseHost = (hostRadio ? hostRadio.value : null) || 'https://ordpresse.seame.click';
+    const baseHost = (hostRadio ? hostRadio.value : null) || window.location.origin;
     const keyVal = opdsApiKeyInput ? opdsApiKeyInput.value.trim() : '';
 
     if (keyVal) {
@@ -206,17 +215,17 @@ async function loadBooksArchive() {
                         ${escapeHtml(b.filename)}
                     </td>
                     <td class="py-3 px-4">
-                        <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${fmt === 'EPUB' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${fmt}</span>
+                        <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${fmt === 'EPUB' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${escapeHtml(fmt)}</span>
                     </td>
-                    <td class="py-3 px-4 text-slate-300 font-mono text-[11px]">${sizeStr}</td>
-                    <td class="py-3 px-4 text-slate-400 text-[11px]">${dateStr}</td>
+                    <td class="py-3 px-4 text-slate-300 font-mono text-[11px]">${escapeHtml(sizeStr)}</td>
+                    <td class="py-3 px-4 text-slate-400 text-[11px]">${escapeHtml(dateStr)}</td>
                     <td class="py-3 px-4 text-right">
                         <div class="flex items-center justify-end gap-2">
-                            ${fmt === 'EPUB' ? `<button type="button" onclick="showLibrarianMetadata('${escapeHtml(b.md5)}')" class="px-2.5 py-1 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95 cursor-pointer" title="Udtræk EPUB-metadata til Goodreads Librarian"><span>📚</span><span>Librarian</span></button>` : ''}
-                            <a href="/opds/download/${escapeHtml(b.md5)}" class="px-2.5 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95" title="Hent fil">
+                            ${fmt === 'EPUB' ? `<button type="button" data-action="librarian" data-md5="${escapeHtml(b.md5)}" class="px-2.5 py-1 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95 cursor-pointer" title="Udtræk EPUB-metadata til Goodreads Librarian"><span>📚</span><span>Librarian</span></button>` : ''}
+                            <a href="/opds/download/${encodeURIComponent(String(b.md5 || ''))}" class="px-2.5 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95" title="Hent fil">
                                 <span>⬇</span> <span>Hent</span>
                             </a>
-                            <button type="button" onclick="deleteArchivedBook('${escapeHtml(b.md5)}', '${escapeHtml(b.title)}')" class="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 hover:border-red-500/30 rounded-lg text-[11px] font-medium transition-colors active:scale-95 cursor-pointer" title="Slet fra arkiv">
+                            <button type="button" data-action="delete-book" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" class="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 hover:border-red-500/30 rounded-lg text-[11px] font-medium transition-colors active:scale-95 cursor-pointer" title="Slet fra arkiv">
                                 <span>🗑️</span>
                             </button>
                         </div>
@@ -224,6 +233,19 @@ async function loadBooksArchive() {
                 </tr>
             `;
         }).join('');
+        if (!booksTbody.dataset.bound) {
+            booksTbody.dataset.bound = '1';
+            booksTbody.addEventListener('click', (ev) => {
+                const btn = ev.target.closest('button[data-action]');
+                if (!btn) return;
+                const action = btn.dataset.action;
+                if (action === 'librarian') {
+                    window.showLibrarianMetadata(btn.dataset.md5 || '');
+                } else if (action === 'delete-book') {
+                    window.deleteArchivedBook(btn.dataset.md5 || '', btn.dataset.title || '');
+                }
+            });
+        }
     } catch (err) {
         console.error("Fejl ved hentning af bøger:", err);
         booksTbody.innerHTML = `<tr><td colspan="6" class="py-6 text-center text-red-400">Kunne ikke hente bogarkiv: ${escapeHtml(err.message)}</td></tr>`;
@@ -277,7 +299,7 @@ function initStore() {
     if (downloadOpdsJsonBtn) {
         downloadOpdsJsonBtn.addEventListener('click', () => {
             const hostRadio = document.querySelector('input[name="opds-host-mode"]:checked');
-            const baseHost = (hostRadio ? hostRadio.value : null) || 'https://ordpresse.seame.click';
+            const baseHost = (hostRadio ? hostRadio.value : null) || window.location.origin;
             const keyVal = opdsApiKeyInput ? opdsApiKeyInput.value.trim() : '';
             const url = keyVal ? `${baseHost}/opds?api_key=${encodeURIComponent(keyVal)}` : `${baseHost}/opds`;
 
@@ -367,19 +389,33 @@ async function loadSavedArticles() {
                     <div class="text-[11px] text-slate-400">${escapeHtml(a.author)} · ${Math.max(1, Math.round((a.size_bytes || 0) / 1024))} KB</div>
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
-                    <a href="/opds/articles/download/${escapeHtml(a.md5)}" class="px-2 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded text-[11px]">EPUB</a>
-                    <button type="button" onclick="deleteSavedArticle('${escapeHtml(a.md5)}')" class="px-2 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 rounded text-[11px] cursor-pointer">×</button>
+                    <a href="/opds/articles/download/${encodeURIComponent(String(a.md5 || ''))}" class="px-2 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded text-[11px]">EPUB</a>
+                    <button type="button" data-action="delete-article" data-md5="${escapeHtml(a.md5)}" class="px-2 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 rounded text-[11px] cursor-pointer">×</button>
                 </div>
             </div>
         `).join('');
+        if (!listEl.dataset.bound) {
+            listEl.dataset.bound = '1';
+            listEl.addEventListener('click', (ev) => {
+                const btn = ev.target.closest('button[data-action="delete-article"]');
+                if (!btn) return;
+                window.deleteSavedArticle(btn.dataset.md5 || '');
+            });
+        }
     } catch (e) { }
 }
 
 window.deleteSavedArticle = async function (md5) {
     try {
-        await fetch(`/api/v1/articles/${encodeURIComponent(md5)}`, { method: 'DELETE' });
+        const res = await fetch(`/api/v1/articles/${encodeURIComponent(md5)}`, { method: 'DELETE' });
+        if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            throw new Error(data.detail || `HTTP ${res.status}`);
+        }
         loadSavedArticles();
-    } catch (e) { }
+    } catch (e) {
+        alert(`Kunne ikke slette artikel: ${e.message}`);
+    }
 };
 
 async function loadUdklipData() {
@@ -769,44 +805,47 @@ function renderGoodreadsPendingReviews(pending) {
     box.classList.remove('hidden');
     list.innerHTML = pending.map(m => {
         const cands = m.candidates || [];
-        const candHtml = cands.map(c => `
+        const candHtml = cands.map(c => {
+            const safeCover = safeHttpUrl(c.cover_url);
+            return `
             <div class="p-3 rounded-lg bg-slate-900/90 border border-slate-800 flex items-center justify-between gap-3">
                 <div class="flex items-center gap-3 min-w-0">
-                    ${c.cover_url ? `<img src="${escapeHtml(c.cover_url)}" alt="" class="w-9 h-12 object-cover rounded border border-slate-700 shrink-0">` : ''}
+                    ${safeCover ? `<img src="${escapeHtml(safeCover)}" alt="" class="w-9 h-12 object-cover rounded border border-slate-700 shrink-0">` : ''}
                     <div class="min-w-0">
                         <div class="font-semibold text-white truncate">
                             ${escapeHtml(c.title || m.title)}
                             ${c.in_want_to_read ? '<span class="ml-1 text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-1.5 py-0.5 rounded">Want to Read</span>' : ''}
                         </div>
                         <div class="text-[11px] text-slate-400">
-                            ${escapeHtml(c.author || m.author)} · ${escapeHtml(c.edition_format || 'Udgave')} · ${c.num_pages || '?'} s.${c.pub_year ? ' · ' + escapeHtml(c.pub_year) : ''}${c.ratings_count ? ' · ' + Number(c.ratings_count).toLocaleString('da-DK') + ' ratings' : ''}
+                            ${escapeHtml(c.author || m.author)} · ${escapeHtml(c.edition_format || 'Udgave')} · ${escapeHtml(c.num_pages || '?')} s.${c.pub_year ? ' · ' + escapeHtml(c.pub_year) : ''}${c.ratings_count ? ' · ' + Number(c.ratings_count).toLocaleString('da-DK') + ' ratings' : ''}
                         </div>
                     </div>
                 </div>
-                <button type="button" onclick="resolveGoodreadsCandidate('${escapeHtml(m.book_key)}', '${escapeHtml(String(c.goodreads_book_id || ''))}')"
+                <button type="button" data-action="gr-resolve" data-book-key="${escapeHtml(m.book_key)}" data-book-id="${escapeHtml(String(c.goodreads_book_id || ''))}"
                     class="px-3 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer">
                     Vælg udgave
                 </button>
             </div>
-        `).join('');
+        `;
+        }).join('');
 
         return `
-            <div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
+            <div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3" data-gr-pending-card="1">
                 <div class="flex items-center justify-between gap-2">
                     <div>
                         <div class="text-sm font-bold text-white">${escapeHtml(m.title || m.book_key)}</div>
                         <div class="text-[11px] text-slate-400">${escapeHtml(m.author || 'Ukendt forfatter')}</div>
                     </div>
-                    <button type="button" onclick="ignoreGoodreadsMapping('${escapeHtml(m.book_key)}')"
+                    <button type="button" data-action="gr-ignore" data-book-key="${escapeHtml(m.book_key)}"
                         class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-400 rounded text-[11px] cursor-pointer">
                         Ignorer
                     </button>
                 </div>
                 <div class="space-y-2">${candHtml || '<div class="text-xs text-slate-500 italic">Ingen automatiske kandidater fundet.</div>'}</div>
                 <div class="flex items-center gap-2 pt-1">
-                    <input type="text" id="gr-manual-id-${escapeHtml(m.book_key)}" placeholder="Eller indsæt Goodreads URL / book ID..."
-                        class="flex-1 px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200">
-                    <button type="button" onclick="resolveGoodreadsManualInput('${escapeHtml(m.book_key)}')"
+                    <input type="text" placeholder="Eller indsæt Goodreads URL / book ID..."
+                        class="gr-manual-id-input flex-1 px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200">
+                    <button type="button" data-action="gr-manual" data-book-key="${escapeHtml(m.book_key)}"
                         class="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-lg text-xs font-semibold cursor-pointer">
                         Bind ID
                     </button>
@@ -814,6 +853,24 @@ function renderGoodreadsPendingReviews(pending) {
             </div>
         `;
     }).join('');
+    if (!list.dataset.bound) {
+        list.dataset.bound = '1';
+        list.addEventListener('click', (ev) => {
+            const btn = ev.target.closest('button[data-action]');
+            if (!btn) return;
+            const bookKey = btn.dataset.bookKey || '';
+            const action = btn.dataset.action;
+            if (action === 'gr-resolve') {
+                window.resolveGoodreadsCandidate(bookKey, btn.dataset.bookId || '');
+            } else if (action === 'gr-ignore') {
+                window.ignoreGoodreadsMapping(bookKey);
+            } else if (action === 'gr-manual') {
+                const card = btn.closest('[data-gr-pending-card]');
+                const input = card ? card.querySelector('.gr-manual-id-input') : null;
+                window.resolveGoodreadsManualInput(bookKey, input ? input.value : undefined);
+            }
+        });
+    }
 }
 
 function renderGoodreadsMappings(mappings) {
@@ -841,17 +898,30 @@ function renderGoodreadsMappings(mappings) {
                 </div>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
-                <button type="button" onclick="reopenGoodreadsEditionPicker('${escapeHtml(m.book_key)}')"
+                <button type="button" data-action="gr-reopen" data-book-key="${escapeHtml(m.book_key)}"
                     class="px-2 py-1 bg-slate-800 hover:bg-amber-500/20 text-slate-300 hover:text-amber-300 border border-slate-700 rounded text-[11px] cursor-pointer" title="Skift Goodreads-udgave">
                     Skift udgave
                 </button>
-                <button type="button" onclick="deleteGoodreadsMapping('${escapeHtml(m.book_key)}')"
+                <button type="button" data-action="gr-delete" data-book-key="${escapeHtml(m.book_key)}"
                     class="px-2 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 rounded text-[11px] cursor-pointer" title="Nulstil binding">
                     ×
                 </button>
             </div>
         </div>
     `).join('');
+    if (!list.dataset.bound) {
+        list.dataset.bound = '1';
+        list.addEventListener('click', (ev) => {
+            const btn = ev.target.closest('button[data-action]');
+            if (!btn) return;
+            const bookKey = btn.dataset.bookKey || '';
+            if (btn.dataset.action === 'gr-reopen') {
+                window.reopenGoodreadsEditionPicker(bookKey);
+            } else if (btn.dataset.action === 'gr-delete') {
+                window.deleteGoodreadsMapping(bookKey);
+            }
+        });
+    }
 }
 
 function renderCrossPointBooks(books) {
@@ -869,48 +939,84 @@ function renderCrossPointBooks(books) {
                     ${escapeHtml(b.authors || 'Ukendt')} · ${Math.round(b.percentage || 0)}% · ${escapeHtml(b.status || 'reading')} (${escapeHtml(b.device || 'CrossPoint')})
                 </div>
             </div>
-            <button type="button" onclick="syncCrossPointBook('${escapeHtml(b.document)}')"
+            <button type="button" data-action="sync-cp" data-doc="${escapeHtml(b.document)}"
                 class="px-2.5 py-1 bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border border-blue-500/30 rounded text-[11px] shrink-0 cursor-pointer">
                 Synk
             </button>
         </div>
     `).join('');
+    if (!list.dataset.bound) {
+        list.dataset.bound = '1';
+        list.addEventListener('click', (ev) => {
+            const btn = ev.target.closest('button[data-action="sync-cp"]');
+            if (!btn) return;
+            window.syncCrossPointBook(btn.dataset.doc || '');
+        });
+    }
 }
 
 window.resolveGoodreadsCandidate = async function (bookKey, bookId) {
     if (!bookId) return;
-    await fetch('/api/v1/goodreads/mappings/resolve', {
+    const res = await fetch('/api/v1/goodreads/mappings/resolve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ book_key: bookKey, goodreads_book_id: bookId }),
     });
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || `Kunne ikke gemme Goodreads-udgave (HTTP ${res.status})`);
+        return;
+    }
     loadGoodreadsStatus();
 };
 
-window.resolveGoodreadsManualInput = async function (bookKey) {
-    const input = document.getElementById(`gr-manual-id-${bookKey}`);
-    const val = (input?.value || '').trim();
+window.resolveGoodreadsManualInput = async function (bookKey, explicitVal) {
+    let val = (explicitVal !== undefined ? String(explicitVal) : '').trim();
+    if (!val) {
+        const input = document.getElementById(`gr-manual-id-${bookKey}`);
+        val = (input?.value || '').trim();
+    }
     if (!val) return;
-    await fetch('/api/v1/goodreads/mappings/resolve', {
+    const res = await fetch('/api/v1/goodreads/mappings/resolve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ book_key: bookKey, goodreads_book_id: val }),
     });
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || `Kunne ikke binde Goodreads-bog (HTTP ${res.status})`);
+        return;
+    }
     loadGoodreadsStatus();
 };
 
 window.ignoreGoodreadsMapping = async function (bookKey) {
-    await fetch(`/api/v1/goodreads/mappings/${encodeURIComponent(bookKey)}/ignore`, { method: 'POST' });
+    const res = await fetch(`/api/v1/goodreads/mappings/${encodeURIComponent(bookKey)}/ignore`, { method: 'POST' });
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || `Kunne ikke ignorere bog (HTTP ${res.status})`);
+        return;
+    }
     loadGoodreadsStatus();
 };
 
 window.deleteGoodreadsMapping = async function (bookKey) {
-    await fetch(`/api/v1/goodreads/mappings/${encodeURIComponent(bookKey)}`, { method: 'DELETE' });
+    const res = await fetch(`/api/v1/goodreads/mappings/${encodeURIComponent(bookKey)}`, { method: 'DELETE' });
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || `Kunne ikke slette mapping (HTTP ${res.status})`);
+        return;
+    }
     loadGoodreadsStatus();
 };
 
 window.syncCrossPointBook = async function (docHash) {
-    await fetch(`/api/v1/goodreads/crosspoint/books/${encodeURIComponent(docHash)}/sync`, { method: 'POST' });
+    const res = await fetch(`/api/v1/goodreads/crosspoint/books/${encodeURIComponent(docHash)}/sync`, { method: 'POST' });
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || `CrossPoint-synk fejlede (HTTP ${res.status})`);
+        return;
+    }
     loadGoodreadsStatus();
 };
 
@@ -1011,11 +1117,19 @@ function initGoodreadsPanel() {
     if (grEnableCheckbox) {
         grEnableCheckbox.addEventListener('change', async () => {
             const stEl = document.getElementById('gr-config-status');
-            await fetch('/api/v1/goodreads/config', {
+            const res = await fetch('/api/v1/goodreads/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ enabled: !!grEnableCheckbox.checked, verify: false }),
             });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                if (stEl) {
+                    stEl.className = 'text-[11px] text-red-400';
+                    stEl.textContent = `⚠️ ${err.detail || `HTTP ${res.status}`}`;
+                }
+                return;
+            }
             if (stEl) {
                 stEl.className = 'text-[11px] text-emerald-400';
                 stEl.textContent = grEnableCheckbox.checked ? '✓ Goodreads-synk aktiveret' : 'Goodreads-synk sat på pause';
@@ -1027,11 +1141,19 @@ function initGoodreadsPanel() {
     if (cpEnableCheckbox) {
         cpEnableCheckbox.addEventListener('change', async () => {
             const stEl = document.getElementById('cp-config-status');
-            await fetch('/api/v1/goodreads/crosspoint/config', {
+            const res = await fetch('/api/v1/goodreads/crosspoint/config', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ crosspoint_enabled: !!cpEnableCheckbox.checked, verify: false }),
             });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                if (stEl) {
+                    stEl.className = 'text-[11px] text-red-400';
+                    stEl.textContent = `⚠️ ${err.detail || `HTTP ${res.status}`}`;
+                }
+                return;
+            }
             if (stEl) {
                 stEl.className = 'text-[11px] text-blue-300';
                 stEl.textContent = cpEnableCheckbox.checked ? '✓ CrossPoint-poller aktiveret' : 'CrossPoint-poller sat på pause';
@@ -1106,7 +1228,16 @@ function initGoodreadsPanel() {
 
     if (flushBtn) {
         flushBtn.addEventListener('click', async () => {
-            await fetch('/api/v1/goodreads/queue/flush', { method: 'POST' });
+            const stEl = document.getElementById('gr-config-status');
+            const res = await fetch('/api/v1/goodreads/queue/flush', { method: 'POST' });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                if (stEl) {
+                    stEl.className = 'text-[11px] text-red-400';
+                    stEl.textContent = `⚠️ ${err.detail || `HTTP ${res.status}`}`;
+                }
+                return;
+            }
             loadGoodreadsStatus();
         });
     }

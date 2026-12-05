@@ -83,20 +83,20 @@
                     </h4>
                     <p class="text-[11px] text-slate-400 mt-0.5">
                         Brug din Ordpresse API-nøgle til at forbinde dine e-læsere over internettet (<code
-                            class="text-emerald-400 font-mono">https://ordpresse.seame.click</code>) &mdash; også
+                            class="text-emerald-400 font-mono">{{ public_url }}</code>) &mdash; også
                         når du er på farten.
                     </p>
                 </div>
 
-                <!-- Host Selector: Force seame.click by default -->
+                <!-- Host Selector: Public URL by default -->
                 <div
                     class="flex items-center gap-3 bg-slate-900/90 px-3 py-1.5 rounded-xl border border-slate-800 text-[11px]">
                     <span class="text-slate-400 font-medium">Adresse:</span>
                     <label class="inline-flex items-center gap-1.5 cursor-pointer">
                         <input type="radio" name="opds-host-mode" id="host-mode-public"
-                            value="https://ordpresse.seame.click" checked
+                            value="{{ public_url }}" checked
                             class="text-emerald-500 focus:ring-emerald-500">
-                        <span class="text-emerald-300 font-semibold">🌐 seame.click</span>
+                        <span class="text-emerald-300 font-semibold">🌐 Offentlig</span>
                         <span class="text-slate-500 text-[10px] hidden sm:inline">(Overalt)</span>
                     </label>
                     <label class="inline-flex items-center gap-1.5 cursor-pointer">
@@ -119,7 +119,7 @@
                         OPDS Katalog-URL:</label>
                     <div class="flex flex-wrap sm:flex-nowrap gap-2">
                         <input type="text" id="opds-feed-url-input" readonly
-                            value="https://ordpresse.seame.click/opds"
+                            value="{{ public_url }}/opds"
                             class="flex-1 px-3.5 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs font-mono text-emerald-300 select-all focus:outline-none">
                         <button type="button" id="copy-opds-url-btn"
                             class="px-3.5 py-2 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold text-xs rounded-xl transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 shrink-0"
@@ -202,8 +202,8 @@
                         </p>
                         <ul class="list-disc list-inside text-[11px] text-slate-300 space-y-1">
                             <li><strong>URL:</strong> <code
-                                    class="text-emerald-300 font-mono">https://ordpresse.seame.click/opds</code>
-                                (kun 32 tegn!)</li>
+                                    class="text-emerald-300 font-mono">{{ public_url }}/opds</code>
+                                (kort adresse)</li>
                             <li><strong>Username:</strong> Din nøgle (eller opret en nem nøgle som <code
                                     class="text-amber-300 font-mono">ord_x4</code>).</li>
                             <li><strong>Password:</strong> Efterlades tomt.</li>
