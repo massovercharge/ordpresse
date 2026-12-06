@@ -281,3 +281,146 @@ def test_api_upload_book_with_laundry():
         saved_file.unlink(missing_ok=True)
         db.delete_downloaded_book(md5)
 
+
+def _build_test_epub_with_optional_cover(*, cover_mode: str = "none", isbn: str = "") -> bytes:
+    import io
+    import zipfile
+    from PIL import Image
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            "</container>",
+        )
+        meta_cover_tag = '<meta name="cover" content="cover-img"/>' if cover_mode == "meta" else ""
+        props_attr = ' properties="cover-image"' if cover_mode == "epub3" else ""
+        cover_item = (
+            f'<item id="cover-img" href="images/cover.png" media-type="image/png"{props_attr}/>'
+            if cover_mode != "none"
+            else ""
+        )
+        isbn_tag = f'<dc:identifier id="isbn">{isbn}</dc:identifier>' if isbn else ""
+        opf = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            "<dc:title>Cover Test Bog</dc:title>"
+            "<dc:creator>Test Forfatter</dc:creator>"
+            f"{isbn_tag}{meta_cover_tag}"
+            "</metadata>"
+            f"<manifest>{cover_item}</manifest>"
+            "<spine/>"
+            "</package>"
+        )
+        zf.writestr("OEBPS/content.opf", opf)
+        if cover_mode != "none":
+            img_buf = io.BytesIO()
+            Image.new("RGB", (120, 180), (30, 90, 160)).save(img_buf, format="PNG")
+            zf.writestr("OEBPS/images/cover.png", img_buf.getvalue())
+    return buf.getvalue()
+
+
+def test_extract_epub_cover_bytes_supports_epub2_and_epub3():
+    from ordpresse.web.routers.books import extract_epub_cover_bytes
+
+    epub_meta = _build_test_epub_with_optional_cover(cover_mode="meta")
+    raw_meta = extract_epub_cover_bytes(epub_meta)
+    assert raw_meta is not None and raw_meta.startswith(b"\x89PNG")
+
+    epub_v3 = _build_test_epub_with_optional_cover(cover_mode="epub3")
+    raw_v3 = extract_epub_cover_bytes(epub_v3)
+    assert raw_v3 is not None and raw_v3.startswith(b"\x89PNG")
+
+    epub_none = _build_test_epub_with_optional_cover(cover_mode="none")
+    assert extract_epub_cover_bytes(epub_none) is None
+
+
+def test_api_book_cover_embedded_and_isbn_fallback_and_cleanup(monkeypatch):
+    import hashlib
+    import io
+    import httpx
+    from PIL import Image
+    from ordpresse.services.metadata_enrichment import _get_cover_cache_dir
+
+    client = TestClient(app)
+    db = Database()
+    session_token = create_session_token()
+    books_dir = get_books_dir()
+
+    # 1. Archived EPUB with embedded cover -> 0 external HTTP calls
+    epub_embedded = _build_test_epub_with_optional_cover(cover_mode="epub3")
+    md5_emb = hashlib.md5(epub_embedded).hexdigest().lower()
+    fn_emb = f"embedded_{md5_emb[:8]}.epub"
+    (books_dir / fn_emb).write_bytes(epub_embedded)
+    db.save_downloaded_book(
+        md5=md5_emb,
+        title="Embedded Cover Book",
+        author="Forfatter A",
+        filename=fn_emb,
+        size_bytes=len(epub_embedded),
+    )
+
+    ext_calls: list[str] = []
+
+    async def fail_if_called_get(self, url: str, **kwargs):
+        ext_calls.append(url)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fail_if_called_get)
+
+    res_emb = client.get(f"/api/books/{md5_emb}/cover", cookies={"ordpresse_session": session_token})
+    assert res_emb.status_code == 200
+    assert res_emb.headers["content-type"] == "image/jpeg"
+    assert res_emb.content[:3] == b"\xff\xd8\xff"
+    assert ext_calls == []
+    assert (_get_cover_cache_dir() / f"book_{md5_emb}.jpg").is_file()
+
+    # Deleting the book also cleans up cached cover file
+    res_del = client.delete(f"/api/books/{md5_emb}", cookies={"ordpresse_session": session_token})
+    assert res_del.status_code == 200
+    assert not (_get_cover_cache_dir() / f"book_{md5_emb}.jpg").exists()
+
+    # 2. Archived EPUB without embedded cover -> falls back to OPF ISBN via Open Library
+    epub_no_cov = _build_test_epub_with_optional_cover(cover_mode="none", isbn="9780451524935")
+    md5_isbn = hashlib.md5(epub_no_cov).hexdigest().lower()
+    fn_isbn = f"nocov_{md5_isbn[:8]}.epub"
+    (books_dir / fn_isbn).write_bytes(epub_no_cov)
+    db.save_downloaded_book(
+        md5=md5_isbn,
+        title="ISBN Fallback Book",
+        author="Forfatter B",
+        filename=fn_isbn,
+        size_bytes=len(epub_no_cov),
+    )
+
+    # Clear ISBN disk cache file if present from earlier tests so mock_get is exercised
+    (_get_cover_cache_dir() / "9780451524935.jpg").unlink(missing_ok=True)
+    (_get_cover_cache_dir() / f"book_{md5_isbn}.jpg").unlink(missing_ok=True)
+
+    fallback_png_buf = io.BytesIO()
+    Image.new("RGB", (100, 150), (150, 40, 40)).save(fallback_png_buf, format="PNG")
+    fallback_png = fallback_png_buf.getvalue()
+
+    async def mock_ol_get(self, url: str, **kwargs):
+        if "covers.openlibrary.org/b/isbn/9780451524935-L.jpg" in url:
+            return httpx.Response(200, content=fallback_png)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_ol_get)
+
+    try:
+        res_isbn = client.get(f"/api/books/{md5_isbn}/cover", cookies={"ordpresse_session": session_token})
+        assert res_isbn.status_code == 200
+        assert res_isbn.headers["content-type"] == "image/jpeg"
+        assert res_isbn.content[:3] == b"\xff\xd8\xff"
+    finally:
+        (books_dir / fn_isbn).unlink(missing_ok=True)
+        (_get_cover_cache_dir() / "9780451524935.jpg").unlink(missing_ok=True)
+        (_get_cover_cache_dir() / f"book_{md5_isbn}.jpg").unlink(missing_ok=True)
+        db.delete_downloaded_book(md5_isbn)
+
+

@@ -4,16 +4,24 @@ import hashlib
 import io
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
 import re
+import time
+from typing import Optional
+import urllib.parse
 import uuid
 import zipfile
 
 from bs4 import BeautifulSoup
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 
 from ordpresse.db import Database
 from ordpresse.services.epub_laundry import LaundryOptions
 from ordpresse.services.goodreads_sync import normalize_isbn
+from ordpresse.services.metadata_enrichment import (
+    COVER_CACHE_TTL_SECONDS,
+    _get_cover_cache_dir,
+)
 from ordpresse.services.opds_service import canonical_filename, get_books_dir
 from ordpresse.web.auth import (
     extract_request_api_key,
@@ -22,7 +30,7 @@ from ordpresse.web.auth import (
     verify_api_key,
     verify_session_token,
 )
-from ordpresse.web.state import laundry_service
+from ordpresse.web.state import laundry_service, metadata_enricher
 
 router = APIRouter()
 
@@ -185,6 +193,97 @@ def extract_full_epub_librarian_metadata(epub_bytes: bytes, fallback_filename: s
     return meta
 
 
+MAX_COVER_MEMBER_BYTES = 10 * 1024 * 1024
+
+
+def extract_epub_cover_bytes(epub_bytes: bytes) -> Optional[bytes]:
+    """Extract the embedded cover image bytes from an EPUB archive, if present."""
+    if not epub_bytes:
+        return None
+    try:
+        with zipfile.ZipFile(io.BytesIO(epub_bytes), "r") as zf:
+            names = zf.namelist()
+            name_set = set(names)
+            lower_map = {n.lower(): n for n in names}
+
+            opf_path = None
+            if "META-INF/container.xml" in name_set:
+                container = _read_zip_member_limited(zf, "META-INF/container.xml").decode("utf-8", errors="ignore")
+                m = re.search(r'full-path=["\']([^"\']+\.opf)["\']', container, re.I)
+                if m:
+                    opf_path = m.group(1).strip()
+            if not opf_path:
+                for name in names:
+                    if name.lower().endswith(".opf"):
+                        opf_path = name
+                        break
+
+            candidate_targets: list[str] = []
+            if opf_path and opf_path in name_set:
+                opf_dir = PurePosixPath(opf_path).parent.as_posix()
+                opf_data = _read_zip_member_limited(zf, opf_path).decode("utf-8", errors="ignore")
+                try:
+                    soup = BeautifulSoup(opf_data, "xml")
+                except Exception:
+                    soup = BeautifulSoup(opf_data, "html.parser")
+
+                def _resolve_href(href: str) -> Optional[str]:
+                    clean_href = urllib.parse.unquote(str(href or "").strip()).split("#", 1)[0]
+                    if not clean_href or clean_href.startswith("/") or "\\" in clean_href or "\x00" in clean_href:
+                        return None
+                    joined = posixpath.normpath(
+                        clean_href if opf_dir in ("", ".") else f"{opf_dir}/{clean_href}"
+                    )
+                    if joined.startswith("..") or joined.startswith("/"):
+                        return None
+                    if joined in name_set:
+                        return joined
+                    return lower_map.get(joined.lower())
+
+                items = soup.find_all("item")
+                # 1. EPUB 3 properties="cover-image"
+                for it in items:
+                    props = str(it.get("properties") or "")
+                    if re.search(r"\bcover-image\b", props, re.I) and it.get("href"):
+                        resolved = _resolve_href(str(it["href"]))
+                        if resolved and resolved not in candidate_targets:
+                            candidate_targets.append(resolved)
+
+                # 2. EPUB 2 <meta name="cover" content="<id>">
+                meta_cover = soup.find("meta", attrs={"name": re.compile(r"^cover$", re.I)})
+                cover_id = str(meta_cover.get("content") or "").strip() if meta_cover else ""
+                if cover_id:
+                    for it in items:
+                        if str(it.get("id") or "").strip() == cover_id and it.get("href"):
+                            resolved = _resolve_href(str(it["href"]))
+                            if resolved and resolved not in candidate_targets:
+                                candidate_targets.append(resolved)
+
+                # 3. Manifest item with id="cover" or "cover-image" and image/* media-type
+                for it in items:
+                    it_id = str(it.get("id") or "").strip().lower()
+                    mtype = str(it.get("media-type") or "").strip().lower()
+                    if it_id in ("cover", "cover-image") and mtype.startswith("image/") and it.get("href"):
+                        resolved = _resolve_href(str(it["href"]))
+                        if resolved and resolved not in candidate_targets:
+                            candidate_targets.append(resolved)
+
+            # 4. Fallback ZIP member matching "cover" + image extension
+            for name in names:
+                low = name.lower()
+                if "cover" in low and low.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")):
+                    if name not in candidate_targets:
+                        candidate_targets.append(name)
+
+            for target in candidate_targets:
+                raw = _read_zip_member_limited(zf, target, max_bytes=MAX_COVER_MEMBER_BYTES)
+                if raw:
+                    return raw
+    except Exception:
+        return None
+    return None
+
+
 def _authorize_books_request(request: Request, db: Database, missing_detail: str) -> None:
     if is_lan_auth_bypassed(request):
         return
@@ -214,6 +313,98 @@ def api_get_book_librarian_metadata(md5: str, request: Request):
         raise HTTPException(status_code=404, detail="EPUB-filen blev ikke fundet på disken.")
 
     return extract_full_epub_librarian_metadata(book_path.read_bytes(), fallback_filename=match["filename"])
+
+
+@router.get("/api/books/{md5}/cover")
+async def api_get_book_cover(md5: str, request: Request):
+    """Serve normalized JPEG cover for an archived book (EPUB embedded first, then ISBN/metadata fallback)."""
+    db = Database()
+    _authorize_books_request(request, db, "Log venligst ind for at se bogforsider.")
+
+    clean_md5 = md5.strip().lower()
+    if not re.match(r"^[0-9a-f]{32}$", clean_md5):
+        raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
+
+    match = db.get_downloaded_book(clean_md5)
+    if not match:
+        raise HTTPException(status_code=404, detail="Bog ikke fundet i arkivet.")
+
+    cache_dir = _get_cover_cache_dir()
+    cache_path = cache_dir / f"book_{clean_md5}.jpg"
+    try:
+        if cache_path.is_file():
+            st = cache_path.stat()
+            if st.st_size > 0 and (time.time() - st.st_mtime) < COVER_CACHE_TTL_SECONDS:
+                return Response(
+                    content=cache_path.read_bytes(),
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "public, max-age=604800"},
+                )
+    except Exception:
+        pass
+
+    def _save_and_respond(jpeg_bytes: bytes) -> Response:
+        tmp_path = cache_dir / f".book_{clean_md5}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp_path.write_bytes(jpeg_bytes)
+            os.replace(tmp_path, cache_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+        return Response(
+            content=jpeg_bytes,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=604800"},
+        )
+
+    books_dir = get_books_dir().resolve()
+    safe_name = Path(str(match.get("filename") or "").replace("\\", "/")).name
+    book_path = (books_dir / safe_name).resolve() if safe_name else None
+
+    isbn13 = ""
+    if book_path and book_path.is_relative_to(books_dir) and book_path.is_file():
+        raw_bytes = book_path.read_bytes()
+        embedded = extract_epub_cover_bytes(raw_bytes)
+        if embedded:
+            jpeg = metadata_enricher._normalize_cover_to_jpeg(embedded)
+            if jpeg:
+                return _save_and_respond(jpeg)
+        epub_meta = extract_full_epub_librarian_metadata(raw_bytes, fallback_filename=safe_name)
+        isbn13 = str(epub_meta.get("isbn13") or "").strip()
+
+    cover_hint = str(match.get("cover_url") or "").strip()
+    jpeg = await metadata_enricher.fetch_cover_jpeg(
+        md5=clean_md5,
+        isbn=isbn13,
+        cover_url=cover_hint,
+        db=db,
+    )
+    if jpeg:
+        return _save_and_respond(jpeg)
+
+    title = str(match.get("title") or "").strip()
+    author = str(match.get("author") or "").strip()
+    if title:
+        enriched = await metadata_enricher.enrich_book(
+            md5=clean_md5,
+            title=title,
+            author=author,
+            isbn=isbn13,
+            db=db,
+        )
+        enr_meta = enriched.get("metadata") or {}
+        enr_isbn = str(enr_meta.get("isbn") or isbn13 or "").strip()
+        enr_cover = str(enr_meta.get("cover") or "").strip()
+        if enr_isbn or enr_cover:
+            jpeg = await metadata_enricher.fetch_cover_jpeg(
+                md5=clean_md5,
+                isbn=enr_isbn,
+                cover_url=enr_cover,
+                db=db,
+            )
+            if jpeg:
+                return _save_and_respond(jpeg)
+
+    raise HTTPException(status_code=404, detail="Ingen forside fundet for bogen.")
 
 
 @router.get("/api/books")
@@ -358,5 +549,9 @@ def api_delete_book(md5: str, request: Request):
         db.delete_downloaded_book(cleaned_md5)
         if not still_referenced and target_file.is_relative_to(books_dir.resolve()):
             target_file.unlink(missing_ok=True)
+        try:
+            (_get_cover_cache_dir() / f"book_{cleaned_md5}.jpg").unlink(missing_ok=True)
+        except Exception:
+            pass
         return {"status": "ok", "message": f"Bogen '{book['title']}' blev slettet fra arkivet."}
     return {"status": "ok", "message": "Bogen fandtes ikke i arkivet."}

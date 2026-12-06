@@ -133,6 +133,14 @@ window.loadBookSearchDetails = async function (idx, forceRefresh = false) {
         }
 
         const safeCover = safeHttpUrl(b.cover);
+        let coverProxySrc = '';
+        if (safeCover || b.isbn) {
+            const coverParams = new URLSearchParams();
+            if (b.md5) coverParams.set('md5', b.md5);
+            if (b.isbn) coverParams.set('isbn', b.isbn);
+            if (safeCover) coverParams.set('url', safeCover);
+            coverProxySrc = `/api/v1/store/book-cover?${coverParams.toString()}`;
+        }
         const pagesTxt = _formatBookPagesText(b.pages, b.pages_estimated);
         const sources = Array.isArray(data.sources) && data.sources.length ? data.sources : (Array.isArray(b.metadata_sources) ? b.metadata_sources : []);
         const subjects = Array.isArray(b.subjects) ? b.subjects : [];
@@ -140,7 +148,7 @@ window.loadBookSearchDetails = async function (idx, forceRefresh = false) {
         panel.dataset.loaded = '1';
         panel.innerHTML = `
             <div class="flex flex-col sm:flex-row gap-3.5 text-[11px] bg-slate-950/60 border border-slate-800 rounded-xl p-3">
-                ${safeCover ? `<img src="${escapeHtml(safeCover)}" alt="" class="w-16 h-24 object-cover rounded-lg border border-slate-700 shrink-0 self-start">` : ''}
+                ${coverProxySrc ? `<img src="${escapeHtml(coverProxySrc)}" alt="" onerror="this.style.display='none'" class="w-16 h-24 object-cover rounded-lg border border-slate-700 shrink-0 self-start">` : ''}
                 <div class="flex-1 space-y-2 min-w-0">
                     ${b.description ? `<p class="text-slate-300 leading-relaxed">${escapeHtml(b.description)}</p>` : '<p class="text-slate-500 italic">Ingen beskrivelse fundet for denne udgave.</p>'}
                     <div class="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1.5 text-[11px] text-slate-400">
@@ -332,11 +340,22 @@ async function loadBooksArchive() {
                 }
             }
 
+            const coverSrc = `/api/books/${encodeURIComponent(String(b.md5 || ''))}/cover`;
             return `
                 <tr class="hover:bg-slate-900/40 transition-colors">
                     <td class="py-3 px-4">
-                        <div class="font-bold text-white">${escapeHtml(b.title)}</div>
-                        <div class="text-[11px] text-slate-400">${escapeHtml(b.author)}</div>
+                        <div class="flex items-center gap-3">
+                            <div class="w-9 h-12 rounded-md border border-slate-700/80 bg-slate-900 overflow-hidden shrink-0 flex items-center justify-center">
+                                <img src="${escapeHtml(coverSrc)}" alt="" loading="lazy"
+                                    onerror="this.style.display='none'; if(this.nextElementSibling) this.nextElementSibling.classList.remove('hidden');"
+                                    class="w-full h-full object-cover">
+                                <span class="hidden text-slate-600 text-sm select-none">📖</span>
+                            </div>
+                            <div class="min-w-0">
+                                <div class="font-bold text-white">${escapeHtml(b.title)}</div>
+                                <div class="text-[11px] text-slate-400">${escapeHtml(b.author)}</div>
+                            </div>
+                        </div>
                     </td>
                     <td class="py-3 px-4 font-mono text-[11px] text-amber-300/90 break-all max-w-xs">
                         ${escapeHtml(b.filename)}
@@ -1204,7 +1223,23 @@ window.showLibrarianMetadata = async function (md5) {
             ['Forside i EPUB', m.has_cover ? 'Ja' : 'Nej'],
             ['Beskrivelse', m.description],
         ];
-        body.innerHTML = rows.map(([label, val], idx) => `
+        const coverUrl = `/api/books/${encodeURIComponent(md5)}/cover`;
+        const coverCardHtml = `
+            <div class="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 flex items-center gap-3.5" data-librarian-cover-box="1">
+                <img src="${escapeHtml(coverUrl)}" alt=""
+                    onerror="const box = this.closest('[data-librarian-cover-box]'); if(box) box.style.display='none';"
+                    class="w-14 h-20 object-cover rounded border border-slate-700 shrink-0">
+                <div class="min-w-0 space-y-1">
+                    <div class="text-[10px] uppercase tracking-wider text-slate-500">Bogforside</div>
+                    <div class="text-xs text-slate-300 truncate">${escapeHtml(m.title || '')}</div>
+                    <a href="${escapeHtml(coverUrl)}" download="${escapeHtml((m.title || 'cover').replace(/[^a-zA-Z0-9_-]+/g, '_'))}.jpg"
+                        class="inline-flex items-center gap-1 px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded text-[10px] transition-colors">
+                        <span>⬇</span><span>Hent forside (.jpg)</span>
+                    </a>
+                </div>
+            </div>
+        `;
+        body.innerHTML = coverCardHtml + rows.map(([label, val], idx) => `
             <div class="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 flex items-start justify-between gap-3">
                 <div class="min-w-0">
                     <div class="text-[10px] uppercase tracking-wider text-slate-500">${escapeHtml(label)}</div>

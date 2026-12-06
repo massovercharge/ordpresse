@@ -20,7 +20,7 @@ local Cache = require("annas.cache")
 local Device = require("device")
 local DialogManager = require("annas.dialog_manager")
 
-require('src.scraper')
+local Scraper = require('src.scraper')
 
 local Annas = WidgetContainer:extend{
     name = T("Annas Fetch"),
@@ -388,37 +388,93 @@ function Annas:downloadBook(book)
 end
 
 function Annas:downloadAndShowCover(book)
+    if type(book) ~= "table" then
+        return
+    end
     local cover_url = book.cover
-    local book_id = book.id or book.md5
-    local book_hash = book.hash or book.md5
-    local book_title = book.title
+    local book_isbn = book.isbn
+    local book_id = book.id or book.md5 or book_isbn
+    local book_hash = book.hash or book.md5 or book_isbn
+    local book_title = book.title or T("Cover")
 
-    if not (cover_url and book_id and book_hash) then
+    local has_cover_source = (type(cover_url) == "string" and cover_url ~= "")
+        or (type(book_isbn) == "string" and book_isbn ~= "")
+    if not (has_cover_source and book_id and book_hash) then
         logger.warn("Annas:downloadAndShowCover - parameter error")
         return
     end
 
     local function getImgExtension(url)
-       local clean_url = url:match("^([^%?]+)") or url
-       return clean_url:match("[%.]([^%.]+)$") or "jpg"
+        if type(url) ~= "string" or url == "" then
+            return "jpg"
+        end
+        local clean_url = url:match("^([^%?]+)") or url
+        local last_seg = clean_url:match("([^/]+)$") or ""
+        local ext = last_seg:match("%.([%a%d]+)$")
+        if ext then
+            ext = ext:lower()
+            if ext == "jpg" or ext == "jpeg" or ext == "png" or ext == "webp" or ext == "gif" then
+                return ext
+            end
+        end
+        return "jpg"
     end
 
-    local cover_ext = getImgExtension(cover_url)
+    local has_ordpresse = Scraper and Scraper.getOrdpresseConfig and Scraper.getOrdpresseConfig() ~= nil
+    local cover_ext = has_ordpresse and "jpg" or getImgExtension(cover_url)
     local cache_path = Cache:makePath(book_id, book_hash)
     local cover_cache_path = string.format("%s.%s", cache_path, cover_ext)
 
-    if not util.fileExists(cover_cache_path) then
-        local download_result = Api.downloadBookCover(cover_url, cover_cache_path)
-        if download_result.error or not download_result.success then
-            if util.fileExists(cover_cache_path) then
-                    pcall(os.remove, cover_cache_path)
+    local cache_dir = util.splitFilePathName(cover_cache_path)
+    if cache_dir and cache_dir ~= "" and not util.directoryExists(cache_dir) then
+        util.makePath(cache_dir)
+    end
+
+    if util.fileExists(cover_cache_path) then
+        Ui.showCoverDialog(book_title, cover_cache_path)
+        return
+    end
+
+    if not NetworkMgr:isOnline() then
+        Ui.showErrorMessage(T("No internet connection detected."))
+        return
+    end
+
+    local loading_msg = Ui.showLoadingMessage(T("Loading cover..."))
+    local task = function()
+        if type(download_cover) == "function" then
+            local ok_proxy = download_cover(book, cover_cache_path)
+            if ok_proxy and util.fileExists(cover_cache_path) then
+                return { success = true, path = cover_cache_path }
             end
-            Ui.showErrorMessage(tostring(download_result.error))
-            return
+        end
+        if type(cover_url) == "string" and cover_url ~= "" then
+            local download_result = Api.downloadBookCover(cover_url, cover_cache_path)
+            if download_result and download_result.success and not download_result.error and util.fileExists(cover_cache_path) then
+                return { success = true, path = cover_cache_path }
+            end
+        end
+        pcall(os.remove, cover_cache_path)
+        return { success = false }
+    end
+
+    local on_success = function(res)
+        Ui.closeMessage(loading_msg)
+        if type(res) == "table" and res.success and res.path then
+            Ui.showCoverDialog(book_title, res.path)
+        else
+            pcall(os.remove, cover_cache_path)
+            Ui.showInfoMessage(T("No cover available for this book."))
         end
     end
 
-    Ui.showCoverDialog(book_title, cover_cache_path)
+    local on_error = function()
+        Ui.closeMessage(loading_msg)
+        pcall(os.remove, cover_cache_path)
+        Ui.showInfoMessage(T("No cover available for this book."))
+    end
+
+    AsyncHelper.run(task, on_success, on_error, loading_msg)
 end
 
 function Annas:onExit()

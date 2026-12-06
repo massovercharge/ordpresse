@@ -111,6 +111,23 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
             db=db,
         )
         return JSONResponse(content=payload)
+    elif action == "annas_cover":
+        md5 = request.query_params.get("md5", "").strip()
+        isbn = request.query_params.get("isbn", "").strip()
+        cover_url = request.query_params.get("url", "").strip()
+        jpeg = await metadata_enricher.fetch_cover_jpeg(
+            md5=md5,
+            isbn=isbn,
+            cover_url=cover_url,
+            db=db,
+        )
+        if not jpeg:
+            raise HTTPException(status_code=404, detail="Ingen forside fundet.")
+        return Response(
+            content=jpeg,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=604800"},
+        )
     elif action == "annas_download_ticket":
         md5 = request.query_params.get("md5", "").strip()
         payload = await mirror_prober.resolve_download_ticket(md5)

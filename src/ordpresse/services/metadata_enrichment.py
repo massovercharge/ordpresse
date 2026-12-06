@@ -4,17 +4,39 @@ from __future__ import annotations
 
 import asyncio
 from difflib import SequenceMatcher
+import hashlib
+import io
 import os
+from pathlib import Path
 import re
+import time
 from typing import Any, Optional
 import urllib.parse
+import uuid
 
 from bs4 import BeautifulSoup
 import httpx
+from PIL import Image
 
+import ordpresse.config as ordpresse_config
 from ordpresse.db import Database
 from ordpresse.net_security import SSRFError, validate_outbound_url
 from ordpresse.services.goodreads_sync import normalize_isbn
+
+MAX_COVER_BYTES = 5 * 1024 * 1024
+COVER_CACHE_TTL_SECONDS = 30 * 86400
+
+_ALLOWED_COVER_HOSTS = {
+    "books.google.com",
+    "books.googleusercontent.com",
+    "covers.openlibrary.org",
+    "archive.org",
+    "images-na.ssl-images-amazon.com",
+    "m.media-amazon.com",
+    "i.gr-assets.com",
+    "images.gr-assets.com",
+    "s.gr-assets.com",
+}
 
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -207,12 +229,43 @@ def _is_empty_val(val: Any) -> bool:
     return False
 
 
-def _sanitize_cover_url(raw_url: str) -> str:
+def _get_cover_cache_dir() -> Path:
+    base = Path(os.getenv("ORDPRESSE_DATA_DIR", str(ordpresse_config.DATA_DIR)))
+    d = base / "cover_cache"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _clean_google_cover_url(raw_url: str) -> str:
     u = str(raw_url or "").strip()
     if not u:
         return ""
     if u.startswith("http://"):
         u = "https://" + u[len("http://"):]
+    u = re.sub(r"([?&])edge=curl(&|$)", lambda m: m.group(1) if m.group(2) else "", u)
+    return u.rstrip("?&")
+
+
+def _is_allowed_cover_url(raw_url: str, extra_hosts: Optional[set[str]] = None) -> str:
+    u = _clean_google_cover_url(raw_url)
+    if not u:
+        return ""
+    try:
+        validated = validate_outbound_url(u, require_https=True, resolve_dns=False)
+    except SSRFError:
+        return ""
+    host = (urllib.parse.urlsplit(validated).hostname or "").rstrip(".").lower()
+    if host in _ALLOWED_COVER_HOSTS or host.endswith(".archive.org"):
+        return validated
+    if extra_hosts and host in extra_hosts:
+        return validated
+    return ""
+
+
+def _sanitize_cover_url(raw_url: str) -> str:
+    u = _clean_google_cover_url(raw_url)
+    if not u:
+        return ""
     try:
         return validate_outbound_url(u, require_https=True, resolve_dns=False)
     except SSRFError:
@@ -637,7 +690,14 @@ class BookMetadataEnricher:
             out["subjects"] = cats
         image_links = best_info.get("imageLinks") or {}
         if isinstance(image_links, dict):
-            raw_cover = image_links.get("thumbnail") or image_links.get("smallThumbnail") or ""
+            raw_cover = (
+                image_links.get("large")
+                or image_links.get("medium")
+                or image_links.get("small")
+                or image_links.get("thumbnail")
+                or image_links.get("smallThumbnail")
+                or ""
+            )
             safe_cover = _sanitize_cover_url(raw_cover)
             if safe_cover:
                 out["cover"] = safe_cover
@@ -1028,3 +1088,162 @@ class BookMetadataEnricher:
                     db.close()
                 except Exception:
                     pass
+
+    def _normalize_cover_to_jpeg(self, raw_bytes: bytes) -> Optional[bytes]:
+        """Validate image bytes (rejecting < 40x40 placeholders) and encode as clean RGB JPEG."""
+        if not raw_bytes or len(raw_bytes) > MAX_COVER_BYTES:
+            return None
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                width, height = img.size
+                if width < 40 or height < 40:
+                    return None
+                if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                    rgba = img.convert("RGBA")
+                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[3])
+                    rgb = bg
+                elif img.mode != "RGB":
+                    rgb = img.convert("RGB")
+                else:
+                    rgb = img.copy()
+                if rgb.width > 800 or rgb.height > 1200:
+                    rgb.thumbnail((800, 1200), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=85, optimize=True)
+                return buf.getvalue()
+        except Exception:
+            return None
+
+    async def fetch_cover_jpeg(
+        self,
+        *,
+        md5: str = "",
+        isbn: str = "",
+        cover_url: str = "",
+        db: Optional[Database] = None,
+    ) -> Optional[bytes]:
+        """Resolve, validate, normalize, and cache a book cover as JPEG bytes."""
+        clean_md5 = (md5 or "").strip().lower()
+        if not re.match(r"^[0-9a-f]{32}$", clean_md5):
+            clean_md5 = ""
+
+        isbn13, isbn10 = normalize_isbn(isbn)
+        if not isbn13:
+            extracted = extract_isbn_from_text(isbn)
+            if extracted:
+                isbn13, isbn10 = normalize_isbn(extracted)
+
+        cached_cover = ""
+        own_db = False
+        if db is None:
+            db = Database()
+            own_db = True
+
+        try:
+            cached = db.get_cached_book_metadata(md5=clean_md5, isbn13=isbn13)
+            if cached and isinstance(cached.get("metadata"), dict):
+                meta = cached["metadata"]
+                cached_cover = str(meta.get("cover") or "").strip()
+                if not isbn13 and meta.get("isbn"):
+                    isbn13, isbn10 = normalize_isbn(str(meta["isbn"]))
+        except Exception:
+            pass
+        finally:
+            if own_db and db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+
+        extra_hosts: set[str] = set()
+        if self.mirror_prober is not None:
+            try:
+                cached_mirrors = getattr(self.mirror_prober, "_cache", None) or {}
+                for m_url in cached_mirrors.get("flat_mirrors", {}).get("libgen", []):
+                    host = (urllib.parse.urlsplit(str(m_url)).hostname or "").rstrip(".").lower()
+                    if host:
+                        extra_hosts.add(host)
+            except Exception:
+                pass
+
+        safe_passed = _is_allowed_cover_url(cover_url, extra_hosts=extra_hosts)
+        safe_cached = _is_allowed_cover_url(cached_cover, extra_hosts=extra_hosts)
+
+        cache_id = isbn13 or clean_md5 or (
+            hashlib.sha256(safe_passed.encode("utf-8")).hexdigest()[:16] if safe_passed else ""
+        )
+        if not cache_id:
+            return None
+
+        cache_dir = _get_cover_cache_dir()
+        cache_path = cache_dir / f"{cache_id}.jpg"
+        try:
+            if cache_path.is_file():
+                st = cache_path.stat()
+                if st.st_size > 0 and (time.time() - st.st_mtime) < COVER_CACHE_TTL_SECONDS:
+                    return cache_path.read_bytes()
+        except Exception:
+            pass
+
+        candidates: list[str] = []
+
+        def _add_candidate(u: str) -> None:
+            allowed = _is_allowed_cover_url(u, extra_hosts=extra_hosts)
+            if allowed and allowed not in candidates:
+                candidates.append(allowed)
+
+        if safe_passed:
+            _add_candidate(safe_passed)
+        if safe_cached:
+            _add_candidate(safe_cached)
+        if isbn13:
+            _add_candidate(f"https://covers.openlibrary.org/b/isbn/{isbn13}-L.jpg?default=false")
+        if isbn10 and isbn13.startswith("978"):
+            _add_candidate(f"https://covers.openlibrary.org/b/isbn/{isbn10}-L.jpg?default=false")
+
+        has_google_cand = any("books.google" in c for c in candidates)
+
+        async with httpx.AsyncClient(
+            timeout=self.timeout,
+            headers={"User-Agent": BROWSER_UA},
+            verify=True,
+        ) as client:
+            async def _try_candidate(cand_url: str) -> Optional[bytes]:
+                try:
+                    resp = await client.get(cand_url, follow_redirects=True)
+                    if resp.status_code != 200 or not resp.content:
+                        return None
+                    jpeg_bytes = self._normalize_cover_to_jpeg(resp.content)
+                    if jpeg_bytes:
+                        tmp_path = cache_dir / f".{cache_id}.{uuid.uuid4().hex[:8]}.tmp"
+                        try:
+                            tmp_path.write_bytes(jpeg_bytes)
+                            os.replace(tmp_path, cache_path)
+                        except Exception:
+                            tmp_path.unlink(missing_ok=True)
+                        return jpeg_bytes
+                except Exception:
+                    return None
+                return None
+
+            for cand_url in candidates:
+                jpeg_bytes = await _try_candidate(cand_url)
+                if jpeg_bytes:
+                    return jpeg_bytes
+
+            if isbn13 and not has_google_cand:
+                gb_meta = await self._query_google_books(
+                    client,
+                    title="",
+                    author="",
+                    isbn13=isbn13,
+                    language="",
+                )
+                gb_cover = _is_allowed_cover_url(str(gb_meta.get("cover") or ""), extra_hosts=extra_hosts)
+                if gb_cover and gb_cover not in candidates:
+                    jpeg_bytes = await _try_candidate(gb_cover)
+                    if jpeg_bytes:
+                        return jpeg_bytes
+
+        return None

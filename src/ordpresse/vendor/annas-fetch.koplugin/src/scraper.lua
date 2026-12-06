@@ -682,6 +682,71 @@ function Scraper.enrichBook(book, force_refresh)
     return nil
 end
 
+function Scraper.downloadCover(book, target_path)
+    if type(book) ~= "table" or type(target_path) ~= "string" or target_path == "" then
+        return false, "Invalid cover parameters"
+    end
+    local cfg = Scraper.getOrdpresseConfig()
+    if not (cfg and cfg.endpoint_url and is_safe_http_url(cfg.endpoint_url)) then
+        return false, "Ordpresse endpoint unavailable"
+    end
+
+    local sep = string.find(cfg.endpoint_url, "?", 1, true) and "&" or "?"
+    local parts = {
+        cfg.endpoint_url .. sep .. "action=annas_cover",
+    }
+    local function add_param(k, v)
+        if v ~= nil and tostring(v) ~= "" and tostring(v) ~= "N/A" then
+            table.insert(parts, k .. "=" .. url_encode(tostring(v)))
+        end
+    end
+    add_param("md5", book.md5)
+    add_param("isbn", book.isbn)
+    add_param("url", book.cover)
+
+    local api_url = table.concat(parts, "&")
+    if not is_safe_http_url(api_url) then
+        return false, "Invalid cover URL"
+    end
+
+    local temp_path = target_path .. ".part"
+    pcall(os.remove, temp_path)
+
+    local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
+    local cmd = string.format(
+        "curl -L -sS --max-time 12 %s %s -A %s -o %s -- %s 2>&1",
+        curl_ca_flag(),
+        extra_header,
+        shell_quote(USER_AGENT),
+        shell_quote(temp_path),
+        shell_quote(api_url)
+    )
+    os.execute(cmd)
+
+    local f = io.open(temp_path, "rb")
+    if not f then
+        return false, "No cover available"
+    end
+    local head = f:read(16) or ""
+    local sz = f:seek("end") or 0
+    f:close()
+
+    local is_image = head:sub(1, 3) == "\255\216\255"
+        or head:sub(1, 4) == "\137PNG"
+        or head:sub(1, 4) == "GIF8"
+        or head:sub(1, 4) == "RIFF"
+    if sz > 200 and is_image then
+        pcall(os.remove, target_path)
+        local ok_ren = os.rename(temp_path, target_path)
+        if ok_ren then
+            return true, nil
+        end
+    end
+
+    pcall(os.remove, temp_path)
+    return false, "No cover available"
+end
+
 function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
     if not book or type(book.md5) ~= "string" or not book.md5:match("^[0-9a-fA-F]+$") or #book.md5 ~= 32 then
         return "Failed, invalid book metadata"
@@ -883,6 +948,10 @@ end
 
 function enrich_book(book, force_refresh)
     return Scraper.enrichBook(book, force_refresh)
+end
+
+function download_cover(book, target_path)
+    return Scraper.downloadCover(book, target_path)
 end
 
 function sanitize_name(name)

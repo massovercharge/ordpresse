@@ -152,7 +152,8 @@ function Ui.showCoverDialog(title, img_path)
     local dialog = ImageViewer:new{
         file = img_path,
         modal = true,
-        with_title_bar = false,
+        with_title_bar = true,
+        title_text = title or T("Cover"),
         buttons_visible = false,
         scale_factor = 0
     }
@@ -790,7 +791,7 @@ function Ui.showBookDetails(parent_annas, book, clear_cache_callback)
         })
     end
 
-    if book.cover and book.cover ~= "" and (book.hash or book.md5) then
+    if ((book.cover and book.cover ~= "") or (book.isbn and book.isbn ~= "")) and (book.hash or book.md5 or book.isbn) then
         table.insert(details_menu_items, {
             text = string.format("%s %s", T("Cover"), T("(tap to view)")),
             mandatory = "\u{25B7}",

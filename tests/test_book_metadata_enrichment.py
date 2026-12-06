@@ -1,9 +1,11 @@
 import asyncio
 import importlib.util
+import io
 from pathlib import Path
 import time
 
 import httpx
+from PIL import Image
 from starlette.testclient import TestClient
 
 from ordpresse.db import Database
@@ -519,5 +521,249 @@ def test_luajit21_annas_fetch_metadata_parsing_and_ui_details(tmp_path):
         for _, it in ipairs(_G._TEST_LAST_MENU.item_table) do
             assert(not it.text:find("^Pages:"), "Unexpected Pages row for empty pages")
         end
+
+        -- Book with ONLY ISBN (no book.cover URL yet) must still show Cover row
+        local book_isbn_only = {
+            title = "ISBN Cover Book",
+            author = "Someone",
+            format = "epub",
+            md5 = "11223344556677889900aabbccddeeff",
+            isbn = "9780451524935",
+        }
+        Ui.showBookDetails({ ui = {} }, book_isbn_only)
+        local has_cover_row = false
+        for _, it in ipairs(_G._TEST_LAST_MENU.item_table) do
+            if it.text:find("Cover (tap to view)", 1, true) then
+                has_cover_row = true
+                break
+            end
+        end
+        assert(has_cover_row, "Expected Cover row when isbn is present without cover URL")
+        """
+    )
+
+
+def _make_png_bytes(width: int, height: int, color=(40, 80, 160)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_fetch_cover_jpeg_resolves_isbn_normalizes_and_caches(monkeypatch):
+    from ordpresse.services.metadata_enrichment import _get_cover_cache_dir
+
+    (_get_cover_cache_dir() / "9780451524935.jpg").unlink(missing_ok=True)
+    valid_png = _make_png_bytes(120, 180)
+    calls: list[str] = []
+
+    async def mock_get(self, url: str, **kwargs):
+        calls.append(url)
+        if "covers.openlibrary.org/b/isbn/9780451524935-L.jpg" in url:
+            return httpx.Response(200, content=valid_png)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+
+    db = Database()
+    enricher = BookMetadataEnricher(timeout=2.0)
+    jpeg = asyncio.run(enricher.fetch_cover_jpeg(isbn="978-0-451-52493-5", db=db))
+    assert jpeg is not None
+    assert jpeg[:3] == b"\xff\xd8\xff"
+    assert len(calls) == 1
+
+    # Verify normalized JPEG dimensions via Pillow
+    with Image.open(io.BytesIO(jpeg)) as im:
+        assert im.format == "JPEG"
+        assert im.size == (120, 180)
+
+    # Second call hits disk cache with 0 HTTP calls
+    calls.clear()
+    jpeg_cached = asyncio.run(enricher.fetch_cover_jpeg(isbn="9780451524935", db=db))
+    assert jpeg_cached == jpeg
+    assert calls == []
+
+
+def test_fetch_cover_jpeg_rejects_tiny_placeholder_and_ssrf_url(monkeypatch):
+    tiny_png = _make_png_bytes(1, 1)
+    good_png = _make_png_bytes(200, 300, color=(120, 20, 40))
+    requested: list[str] = []
+
+    async def mock_get(self, url: str, **kwargs):
+        requested.append(url)
+        if "covers.openlibrary.org" in url:
+            return httpx.Response(200, content=tiny_png)
+        if "googleapis.com/books/v1/volumes" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "volumeInfo": {
+                                "title": "1984",
+                                "industryIdentifiers": [{"type": "ISBN_13", "identifier": "9780141036144"}],
+                                "imageLinks": {
+                                    "thumbnail": "http://books.google.com/books/content?id=1984&printsec=frontcover&edge=curl"
+                                },
+                            }
+                        }
+                    ]
+                },
+            )
+        if "books.google.com/books/content" in url:
+            return httpx.Response(200, content=good_png)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+
+    db = Database()
+    enricher = BookMetadataEnricher(timeout=2.0)
+    jpeg = asyncio.run(
+        enricher.fetch_cover_jpeg(
+            isbn="9780141036144",
+            cover_url="http://127.0.0.1:8080/internal.jpg",
+            db=db,
+        )
+    )
+    assert jpeg is not None
+    assert jpeg[:3] == b"\xff\xd8\xff"
+    assert not any("127.0.0.1" in u for u in requested)
+    assert any("books.google.com/books/content" in u and "edge=curl" not in u for u in requested)
+
+
+def test_api_cover_endpoints(monkeypatch):
+    client = TestClient(app)
+    db = Database()
+    raw_key, _ = db.create_api_key("Cover Tester")
+
+    sample_jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 300
+
+    async def mock_fetch_cover(self, *, md5="", isbn="", cover_url="", db=None):
+        if isbn == "9780451524935":
+            return sample_jpeg
+        return None
+
+    monkeypatch.setattr(BookMetadataEnricher, "fetch_cover_jpeg", mock_fetch_cover)
+
+    r_ok = client.get(
+        "/api/v1/koreader/lookup?action=annas_cover&isbn=9780451524935",
+        headers={"X-API-Key": raw_key},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.headers["content-type"] == "image/jpeg"
+    assert r_ok.content == sample_jpeg
+
+    r_miss = client.get(
+        "/api/v1/koreader/lookup?action=annas_cover&isbn=0000000000000",
+        headers={"X-API-Key": raw_key},
+    )
+    assert r_miss.status_code == 404
+
+    r_store = client.get("/api/v1/store/book-cover?isbn=9780451524935")
+    assert r_store.status_code == 200
+    assert r_store.headers["content-type"] == "image/jpeg"
+
+
+def test_luajit21_annas_download_and_show_cover_safe_path_and_isbn(tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        "test_lua_vm_v160", Path(__file__).parent / "test_lua_vm_v160.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    env = mod.KOReaderTestEnv(tmp_path)
+    lua = env.lua
+    cover_cache_dir = (tmp_path / "koreader" / "cache" / "annas_test").as_posix()
+    lua.execute(
+        rf"""
+        package.path = "src/ordpresse/vendor/annas-fetch.koplugin/?.lua;src/ordpresse/vendor/annas-fetch.koplugin/annas/?.lua;" .. package.path
+        _G._TEST_SHOWN_COVERS = {{}}
+        _G._TEST_DOWNLOADED_COVERS = {{}}
+
+        local u = require("util")
+        u.splitFilePathName = u.splitFilePathName or function(p)
+            local dir, file = tostring(p):match("^(.*/)([^/]*)$")
+            return dir or "", file or tostring(p)
+        end
+        u.directoryExists = u.directoryExists or function(d)
+            local ok = os.execute('test -d "' .. tostring(d) .. '"')
+            return ok == 0 or ok == true
+        end
+        u.makePath = u.makePath or function(d)
+            os.execute('mkdir -p "' .. tostring(d) .. '"')
+            return true
+        end
+        u.fileExists = u.fileExists or function(p)
+            local f = io.open(p, "rb")
+            if f then f:close(); return true end
+            return false
+        end
+
+        package.loaded["dispatcher"] = {{ registerAction = function() end }}
+        package.loaded["libs/libkoreader-lfs"] = package.loaded["lfs"] or {{ attributes = function() return nil end }}
+        package.loaded["ui/network/manager"] = {{ isOnline = function() return true end }}
+        package.loaded["apps/reader/readerui"] = {{}}
+        package.loaded["device"] = {{ hasWifiToggle = function() return false end }}
+        package.loaded["annas.gettext"] = function(s) return s end
+        package.loaded["annas.config"] = {{ loadCredentialsFromFile = function() end }}
+        package.loaded["annas.api"] = {{
+            downloadBookCover = function(url, path)
+                table.insert(_G._TEST_DOWNLOADED_COVERS, {{ url = url, path = path }})
+                local f = assert(io.open(path, "wb"))
+                f:write("\\255\\216\\255\\224" .. string.rep("x", 300))
+                f:close()
+                return {{ success = true }}
+            end,
+        }}
+        package.loaded["annas.ui"] = {{
+            setPluginInstance = function() end,
+            showLoadingMessage = function() return {{}} end,
+            closeMessage = function() end,
+            showInfoMessage = function(t) error("Unexpected info message: " .. tostring(t)) end,
+            showErrorMessage = function(t) error("Unexpected error message: " .. tostring(t)) end,
+            showCoverDialog = function(title, path)
+                table.insert(_G._TEST_SHOWN_COVERS, {{ title = title, path = path }})
+            end,
+        }}
+        package.loaded["annas.async_helper"] = {{
+            run = function(task, on_success, on_error)
+                local ok, res = pcall(task)
+                if ok then on_success(res) else on_error(res) end
+            end,
+        }}
+        package.loaded["annas.ota"] = {{ getCurrentPluginVersion = function() return "1.2.12-ordpresse" end }}
+        package.loaded["annas.cache"] = {{
+            makePath = function(_, a, b)
+                return "{cover_cache_dir}/" .. tostring(a) .. "_" .. tostring(b)
+            end,
+        }}
+        package.loaded["annas.dialog_manager"] = {{ new = function() return {{}} end }}
+
+        local Annas = dofile("src/ordpresse/vendor/annas-fetch.koplugin/main.lua")
+
+        -- 1. Google Books URL without file extension must produce .jpg and create missing cache dir
+        Annas:downloadAndShowCover({{
+            title = "Google Cover Book",
+            md5 = "11111111111111111111111111111111",
+            cover = "https://books.google.com/books/content?id=abc&printsec=frontcover",
+        }})
+        assert(#_G._TEST_SHOWN_COVERS == 1)
+        assert(_G._TEST_SHOWN_COVERS[1].path:match("%.jpg$") ~= nil, "Expected .jpg path, got " .. _G._TEST_SHOWN_COVERS[1].path)
+        assert(not _G._TEST_SHOWN_COVERS[1].path:find("books/content", 1, true))
+
+        -- 2. ISBN-only book (no book.cover) resolves via download_cover proxy
+        _G.download_cover = function(book, target_path)
+            local f = assert(io.open(target_path, "wb"))
+            f:write("\\255\\216\\255\\224" .. string.rep("y", 300))
+            f:close()
+            return true, nil
+        end
+        Annas:downloadAndShowCover({{
+            title = "ISBN Only Cover",
+            md5 = "22222222222222222222222222222222",
+            isbn = "9780451524935",
+        }})
+        assert(#_G._TEST_SHOWN_COVERS == 2)
+        assert(_G._TEST_SHOWN_COVERS[2].title == "ISBN Only Cover")
         """
     )

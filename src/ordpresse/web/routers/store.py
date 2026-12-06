@@ -78,11 +78,32 @@ async def get_store_book_details_admin(
     )
 
 
+@router.get("/api/v1/store/book-cover")
+async def get_store_book_cover_admin(
+    md5: str = "",
+    isbn: str = "",
+    url: str = "",
+):
+    """Fetch, normalize to JPEG, and cache book cover by ISBN/MD5/URL (LAN-Only)."""
+    jpeg = await metadata_enricher.fetch_cover_jpeg(
+        md5=md5,
+        isbn=isbn,
+        cover_url=url,
+    )
+    if not jpeg:
+        raise HTTPException(status_code=404, detail="Ingen forside fundet.")
+    return Response(
+        content=jpeg,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=604800"},
+    )
+
+
 @router.get("/api/v1/store/download/annas-fetch")
 def download_annas_fetch_admin():
     """Direct web browser download of curated annas-fetch.koplugin.zip."""
     plugin = get_plugin_by_id("annas-fetch")
-    plugin_version = plugin.version if plugin else "1.2.11-ordpresse"
+    plugin_version = plugin.version if plugin else "1.2.12-ordpresse"
     try:
         zip_bytes = build_annas_fetch_zip()
     except FileNotFoundError as exc:
