@@ -11,6 +11,7 @@ from starlette.testclient import TestClient
 from ordpresse.db import Database
 from ordpresse.services.metadata_enrichment import (
     BookMetadataEnricher,
+    _is_allowed_cover_url,
     build_norm_key,
     clean_book_author,
     clean_book_title,
@@ -641,8 +642,8 @@ def test_api_cover_endpoints(monkeypatch):
 
     sample_jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 300
 
-    async def mock_fetch_cover(self, *, md5="", isbn="", cover_url="", db=None):
-        if isbn == "9780451524935":
+    async def mock_fetch_cover(self, *, md5="", isbn="", cover_url="", title="", author="", db=None):
+        if isbn == "9780451524935" or title == "Test Titel":
             return sample_jpeg
         return None
 
@@ -771,3 +772,173 @@ def test_luajit21_annas_download_and_show_cover_safe_path_and_isbn(tmp_path):
         assert(_G._TEST_SHOWN_COVERS[2].title == "ISBN Only Cover")
         """
     )
+
+
+def test_enricher_google_books_falls_back_from_isbn_to_title_author(monkeypatch):
+    seen_urls: list[str] = []
+
+    async def mock_get(self, url: str, **kwargs):
+        seen_urls.append(url)
+        if "googleapis.com/books/v1/volumes" in url:
+            if "isbn%3A9788702123456" in url or "isbn:9788702123456" in url:
+                return httpx.Response(200, json={"items": []})
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "volumeInfo": {
+                                "title": "Meter i sekundet",
+                                "authors": ["Stine Pilgaard"],
+                                "language": "da",
+                                "imageLinks": {
+                                    "thumbnail": "http://books.google.com/books/content?id=mis1&printsec=frontcover&img=1&edge=curl"
+                                },
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404, json={})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+
+    db = Database()
+    enricher = BookMetadataEnricher()
+    res = asyncio.run(
+        enricher.enrich_book(
+            md5="aaaa1111aaaa1111aaaa1111aaaa1111",
+            title="Meter i sekundet",
+            author="Stine Pilgaard",
+            isbn="9788702123456",
+            language="Danish",
+            db=db,
+        )
+    )
+    meta = res["metadata"]
+    assert "google_books" in res["sources"]
+    assert meta["cover"] == "https://books.google.com/books/content?id=mis1&printsec=frontcover&img=1"
+    gb_urls = [u for u in seen_urls if "googleapis.com/books/v1/volumes" in u]
+    assert len(gb_urls) == 2
+
+
+def test_enricher_apple_books_danish_cover_and_upgrade_url(monkeypatch):
+    assert _is_allowed_cover_url("https://is1-ssl.mzstatic.com/image/thumb/Publication/v4/11/22/33/600x600bb.jpg")
+    assert not _is_allowed_cover_url("https://evil-tracker.example.com/cover.jpg")
+
+    async def mock_get(self, url: str, **kwargs):
+        if "itunes.apple.com/search" in url and "country=dk" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "trackName": "Pelle Erobreren",
+                            "artistName": "Martin Andersen Nexø",
+                            "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Publication/v4/aa/bb/cc/100x100bb.jpg",
+                            "description": "<p>En dansk klassiker om Pelle.</p>",
+                            "releaseDate": "2015-03-01T08:00:00Z",
+                            "averageUserRating": 4.5,
+                            "userRatingCount": 42,
+                            "genres": ["Bøger", "Skønlitteratur", "Klassikere"],
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404, json={})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+
+    db = Database()
+    enricher = BookMetadataEnricher()
+    res = asyncio.run(
+        enricher.enrich_book(
+            md5="bbbb2222bbbb2222bbbb2222bbbb2222",
+            title="Pelle Erobreren",
+            author="Martin Andersen Nexø",
+            language="Danish",
+            db=db,
+        )
+    )
+    assert "apple_books" in res["sources"]
+    meta = res["metadata"]
+    assert meta["cover"] == "https://is1-ssl.mzstatic.com/image/thumb/Publication/v4/aa/bb/cc/600x600bb.jpg"
+    assert meta["description"] == "En dansk klassiker om Pelle."
+    assert meta["year"] == "2015"
+    assert meta["subjects"] == ["Skønlitteratur", "Klassikere"]
+
+
+def test_enricher_fetches_libgen_detail_cover_even_when_isbn_present(monkeypatch):
+    class DummyProber:
+        _cache = {"flat_mirrors": {"libgen": ["https://libgen.li"]}}
+
+        async def get_mirrors(self):
+            return {"flat_mirrors": {"libgen": ["https://libgen.li"]}}
+
+    async def mock_get(self, url: str, **kwargs):
+        if "libgen.li/ads.php?md5=" in url:
+            return httpx.Response(
+                200,
+                text=(
+                    "<html><body>"
+                    "<img src='/covers/12345/abcdef.jpg' alt='cover'/>"
+                    "<table><tr><td>Publisher:</td><td>Gyldendal</td></tr></table>"
+                    "</body></html>"
+                ),
+            )
+        return httpx.Response(404, json={})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+
+    db = Database()
+    enricher = BookMetadataEnricher(mirror_prober=DummyProber())
+    res = asyncio.run(
+        enricher.enrich_book(
+            md5="cccc3333cccc3333cccc3333cccc3333",
+            title="Sjælden Dansk Bog",
+            author="Ukendt",
+            isbn="9788702999999",
+            language="Danish",
+            db=db,
+        )
+    )
+    assert "libgen_detail" in res["sources"]
+    assert res["metadata"]["cover"] == "https://libgen.li/covers/12345/abcdef.jpg"
+
+
+def test_fetch_cover_jpeg_falls_back_to_apple_books_by_title_author(monkeypatch):
+    buf = io.BytesIO()
+    Image.new("RGB", (300, 450), color=(40, 90, 140)).save(buf, format="PNG")
+    valid_png_bytes = buf.getvalue()
+
+    async def mock_get(self, url: str, **kwargs):
+        if "itunes.apple.com/search" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "trackName": "Tordenskjold",
+                            "artistName": "Sebastian Klein",
+                            "artworkUrl100": "https://is2-ssl.mzstatic.com/image/thumb/Pub/v4/12/34/56/100x100bb.jpg",
+                        }
+                    ]
+                },
+            )
+        if url == "https://is2-ssl.mzstatic.com/image/thumb/Pub/v4/12/34/56/600x600bb.jpg":
+            return httpx.Response(200, content=valid_png_bytes)
+        return httpx.Response(404, content=b"")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+
+    db = Database()
+    enricher = BookMetadataEnricher()
+    jpeg = asyncio.run(
+        enricher.fetch_cover_jpeg(
+            title="Tordenskjold [EPUB]",
+            author="Klein, Sebastian",
+            db=db,
+        )
+    )
+    assert jpeg is not None
+    assert jpeg.startswith(b"\xff\xd8\xff")

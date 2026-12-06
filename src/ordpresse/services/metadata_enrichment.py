@@ -255,7 +255,7 @@ def _is_allowed_cover_url(raw_url: str, extra_hosts: Optional[set[str]] = None) 
     except SSRFError:
         return ""
     host = (urllib.parse.urlsplit(validated).hostname or "").rstrip(".").lower()
-    if host in _ALLOWED_COVER_HOSTS or host.endswith(".archive.org"):
+    if host in _ALLOWED_COVER_HOSTS or host.endswith(".archive.org") or host.endswith(".mzstatic.com"):
         return validated
     if extra_hosts and host in extra_hosts:
         return validated
@@ -587,70 +587,74 @@ class BookMetadataEnricher:
         language: str,
     ) -> dict[str, Any]:
         """Query Google Books API and pick the best validated volume match."""
+        api_key = os.getenv("GOOGLE_BOOKS_API_KEY", "").strip()
+
+        async def _search_expr(q_expr: str, match_isbn: str) -> Optional[dict[str, Any]]:
+            params: dict[str, Any] = {"q": q_expr, "maxResults": 8, "printType": "books"}
+            if api_key:
+                params["key"] = api_key
+
+            url = f"https://www.googleapis.com/books/v1/volumes?{urllib.parse.urlencode(params)}"
+            try:
+                resp = await client.get(url, follow_redirects=True)
+            except Exception:
+                return None
+            if resp.status_code != 200:
+                return None
+
+            try:
+                payload = resp.json()
+            except Exception:
+                return None
+            items = payload.get("items") or []
+            if not isinstance(items, list) or not items:
+                return None
+
+            best_score = 0.0
+            best_match: Optional[dict[str, Any]] = None
+            for item in items:
+                info = item.get("volumeInfo") or {}
+                if not isinstance(info, dict):
+                    continue
+                cand_title = str(info.get("title") or "")
+                cand_authors = [str(a) for a in (info.get("authors") or []) if a]
+                cand_isbns: list[str] = []
+                for ident in info.get("industryIdentifiers") or []:
+                    if isinstance(ident, dict) and ident.get("identifier"):
+                        i13, _ = normalize_isbn(str(ident["identifier"]))
+                        if i13:
+                            cand_isbns.append(i13)
+                cand_lang = str(info.get("language") or "")
+                cand_pages = normalize_pages(info.get("pageCount"))
+
+                score = _score_candidate(
+                    query_title=title,
+                    query_author=author,
+                    query_isbn=match_isbn,
+                    query_lang=language,
+                    cand_title=cand_title,
+                    cand_authors=cand_authors,
+                    cand_isbns=cand_isbns,
+                    cand_lang=cand_lang,
+                    cand_pages=cand_pages,
+                )
+                if score > best_score:
+                    best_score = score
+                    best_match = info
+            return best_match
+
+        best_info: Optional[dict[str, Any]] = None
         if isbn13:
-            q_expr = f"isbn:{isbn13}"
-        else:
+            best_info = await _search_expr(f"isbn:{isbn13}", isbn13)
+
+        if best_info is None and (title or author):
             parts = []
             if title:
                 parts.append(f'intitle:"{title}"')
             if author:
                 parts.append(f'inauthor:"{author}"')
-            if not parts:
-                return {}
-            q_expr = " ".join(parts)
-
-        params: dict[str, Any] = {"q": q_expr, "maxResults": 8, "printType": "books"}
-        api_key = os.getenv("GOOGLE_BOOKS_API_KEY", "").strip()
-        if api_key:
-            params["key"] = api_key
-
-        url = f"https://www.googleapis.com/books/v1/volumes?{urllib.parse.urlencode(params)}"
-        try:
-            resp = await client.get(url, follow_redirects=True)
-        except Exception:
-            return {}
-        if resp.status_code != 200:
-            return {}
-
-        try:
-            payload = resp.json()
-        except Exception:
-            return {}
-        items = payload.get("items") or []
-        if not isinstance(items, list) or not items:
-            return {}
-
-        best_score = 0.0
-        best_info: Optional[dict[str, Any]] = None
-        for item in items:
-            info = item.get("volumeInfo") or {}
-            if not isinstance(info, dict):
-                continue
-            cand_title = str(info.get("title") or "")
-            cand_authors = [str(a) for a in (info.get("authors") or []) if a]
-            cand_isbns: list[str] = []
-            for ident in info.get("industryIdentifiers") or []:
-                if isinstance(ident, dict) and ident.get("identifier"):
-                    i13, _ = normalize_isbn(str(ident["identifier"]))
-                    if i13:
-                        cand_isbns.append(i13)
-            cand_lang = str(info.get("language") or "")
-            cand_pages = normalize_pages(info.get("pageCount"))
-
-            score = _score_candidate(
-                query_title=title,
-                query_author=author,
-                query_isbn=isbn13,
-                query_lang=language,
-                cand_title=cand_title,
-                cand_authors=cand_authors,
-                cand_isbns=cand_isbns,
-                cand_lang=cand_lang,
-                cand_pages=cand_pages,
-            )
-            if score > best_score:
-                best_score = score
-                best_info = info
+            if parts:
+                best_info = await _search_expr(" ".join(parts), "")
 
         if not best_info:
             return {}
@@ -750,30 +754,20 @@ class BookMetadataEnricher:
             except Exception:
                 pass
 
-        params: dict[str, Any] = {"limit": 8}
-        if isbn13:
-            params["isbn"] = isbn13
-        else:
-            if title:
-                params["title"] = title
-            if author:
-                params["author"] = author
-            if not params.get("title") and not params.get("author"):
-                return out
-
-        search_url = f"https://openlibrary.org/search.json?{urllib.parse.urlencode(params)}"
-        try:
-            resp = await client.get(search_url, follow_redirects=True)
-        except Exception:
-            resp = None
-
-        best_doc: Optional[dict[str, Any]] = None
-        if resp is not None and resp.status_code == 200:
+        async def _search_ol(search_params: dict[str, Any], match_isbn: str) -> Optional[dict[str, Any]]:
+            search_url = f"https://openlibrary.org/search.json?{urllib.parse.urlencode(search_params)}"
+            try:
+                resp = await client.get(search_url, follow_redirects=True)
+            except Exception:
+                return None
+            if resp.status_code != 200:
+                return None
             try:
                 docs = (resp.json() or {}).get("docs") or []
             except Exception:
-                docs = []
+                return None
             best_score = 0.0
+            matched_doc: Optional[dict[str, Any]] = None
             for doc in docs:
                 if not isinstance(doc, dict):
                     continue
@@ -791,7 +785,7 @@ class BookMetadataEnricher:
                 score = _score_candidate(
                     query_title=title,
                     query_author=author,
-                    query_isbn=isbn13,
+                    query_isbn=match_isbn,
                     query_lang=language,
                     cand_title=cand_title,
                     cand_authors=cand_authors,
@@ -801,7 +795,31 @@ class BookMetadataEnricher:
                 )
                 if score > best_score:
                     best_score = score
-                    best_doc = doc
+                    matched_doc = doc
+            return matched_doc
+
+        best_doc: Optional[dict[str, Any]] = None
+        if isbn13:
+            best_doc = await _search_ol({"limit": 8, "isbn": isbn13}, isbn13)
+
+        if (best_doc is None or (not out.get("cover") and not best_doc.get("cover_i"))) and (title or author):
+            ta_params: dict[str, Any] = {"limit": 8}
+            if title:
+                ta_params["title"] = title
+            if author:
+                ta_params["author"] = author
+            fallback_doc = await _search_ol(ta_params, "")
+            if best_doc is None:
+                best_doc = fallback_doc
+            elif fallback_doc and not out.get("cover") and fallback_doc.get("cover_i"):
+                safe_cover = _sanitize_cover_url(
+                    f"https://covers.openlibrary.org/b/id/{fallback_doc['cover_i']}-M.jpg"
+                )
+                if safe_cover:
+                    out["cover"] = safe_cover
+
+        if not isbn13 and not title and not author:
+            return out
 
         if best_doc:
             if not out.get("pages"):
@@ -859,6 +877,107 @@ class BookMetadataEnricher:
                             out["description"] = _strip_html_description(str(raw_desc))
             except Exception:
                 pass
+
+        return out
+
+    async def _query_apple_books(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        title: str,
+        author: str,
+        isbn13: str,
+        language: str,
+    ) -> dict[str, Any]:
+        """Query Apple Books / iTunes Search API for ebook covers and metadata (strong Nordic coverage)."""
+        term = f"{title} {author}".strip() if title else (isbn13 or author).strip()
+        if not term:
+            return {}
+
+        lang_norm = _normalize_language_label(language).lower()
+        countries = ("dk", "us") if lang_norm in ("", "danish") else ("us", "dk")
+
+        out: dict[str, Any] = {}
+        for country in countries:
+            params = {
+                "term": term,
+                "media": "ebook",
+                "country": country,
+                "limit": 8,
+            }
+            url = f"https://itunes.apple.com/search?{urllib.parse.urlencode(params)}"
+            try:
+                resp = await client.get(url, follow_redirects=True)
+            except Exception:
+                continue
+            if resp.status_code != 200:
+                continue
+            try:
+                payload = resp.json()
+            except Exception:
+                continue
+            results = payload.get("results") or []
+            if not isinstance(results, list) or not results:
+                continue
+
+            best_score = 0.0
+            best_item: Optional[dict[str, Any]] = None
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+                cand_title = str(item.get("trackName") or "")
+                cand_artist = str(item.get("artistName") or "").strip()
+                cand_authors = [cand_artist] if cand_artist else []
+                score = _score_candidate(
+                    query_title=title,
+                    query_author=author,
+                    query_isbn="",
+                    query_lang=language,
+                    cand_title=cand_title,
+                    cand_authors=cand_authors,
+                    cand_isbns=[],
+                    cand_lang="",
+                    cand_pages=0,
+                )
+                if score > best_score:
+                    best_score = score
+                    best_item = item
+
+            if best_item is None:
+                continue
+
+            raw_cover = str(best_item.get("artworkUrl100") or best_item.get("artworkUrl60") or "").strip()
+            if raw_cover:
+                upgraded = re.sub(r"/\d+x\d+bb(\.[a-z0-9]+)$", r"/600x600bb\1", raw_cover, flags=re.I)
+                safe_cover = _sanitize_cover_url(upgraded)
+                if safe_cover:
+                    out["cover"] = safe_cover
+
+            desc = _strip_html_description(best_item.get("description") or "")
+            if desc:
+                out["description"] = desc
+
+            rel_date = str(best_item.get("releaseDate") or "")
+            m_y = re.match(r"^(\d{4})", rel_date)
+            if m_y:
+                out["year"] = m_y.group(1)
+
+            rating_str, rating_val, rating_cnt = _format_rating(
+                best_item.get("averageUserRating"),
+                best_item.get("userRatingCount"),
+            )
+            if rating_str:
+                out["rating"] = rating_str
+                out["rating_value"] = rating_val
+                out["ratings_count"] = rating_cnt
+
+            genres = [str(g).strip() for g in (best_item.get("genres") or []) if str(g).strip()]
+            specific_genres = [g for g in genres if g.lower() not in ("books", "bøger")]
+            chosen_genres = (specific_genres or genres)[:5]
+            if chosen_genres:
+                out["subjects"] = chosen_genres
+
+            break
 
         return out
 
@@ -978,6 +1097,7 @@ class BookMetadataEnricher:
             libgen_detail: dict[str, Any] = {}
             gb_meta: dict[str, Any] = {}
             ol_meta: dict[str, Any] = {}
+            apple_meta: dict[str, Any] = {}
 
             async with httpx.AsyncClient(
                 timeout=self.timeout,
@@ -1003,11 +1123,35 @@ class BookMetadataEnricher:
                     isbn13=isbn13,
                     language=base["language"],
                 )
-                gb_res, ol_res = await asyncio.gather(gb_task, ol_task, return_exceptions=True)
+                apple_task = self._query_apple_books(
+                    client,
+                    title=clean_title,
+                    author=clean_author,
+                    isbn13=isbn13,
+                    language=base["language"],
+                )
+                gb_res, ol_res, apple_res = await asyncio.gather(
+                    gb_task, ol_task, apple_task, return_exceptions=True
+                )
                 if isinstance(gb_res, dict):
                     gb_meta = gb_res
                 if isinstance(ol_res, dict):
                     ol_meta = ol_res
+                if isinstance(apple_res, dict):
+                    apple_meta = apple_res
+
+                if (
+                    not libgen_detail
+                    and clean_md5
+                    and self.mirror_prober is not None
+                    and not (
+                        gb_meta.get("cover")
+                        or ol_meta.get("cover")
+                        or apple_meta.get("cover")
+                        or goodreads_meta.get("cover")
+                    )
+                ):
+                    libgen_detail = await self._fetch_libgen_detail(client, clean_md5)
 
             sources: list[str] = []
             combined: dict[str, Any] = {}
@@ -1054,6 +1198,7 @@ class BookMetadataEnricher:
 
             _apply_layer(gb_meta, "google_books", estimated_pages=True)
             _apply_layer(ol_meta, "open_library", estimated_pages=True)
+            _apply_layer(apple_meta, "apple_books", estimated_pages=True)
             _apply_layer(libgen_detail, "libgen_detail", estimated_pages=False)
             _apply_layer(goodreads_meta, "goodreads", estimated_pages=True)
 
@@ -1121,6 +1266,8 @@ class BookMetadataEnricher:
         md5: str = "",
         isbn: str = "",
         cover_url: str = "",
+        title: str = "",
+        author: str = "",
         db: Optional[Database] = None,
     ) -> Optional[bytes]:
         """Resolve, validate, normalize, and cache a book cover as JPEG bytes."""
@@ -1135,6 +1282,8 @@ class BookMetadataEnricher:
                 isbn13, isbn10 = normalize_isbn(extracted)
 
         cached_cover = ""
+        cached_title = ""
+        cached_author = ""
         own_db = False
         if db is None:
             db = Database()
@@ -1145,6 +1294,8 @@ class BookMetadataEnricher:
             if cached and isinstance(cached.get("metadata"), dict):
                 meta = cached["metadata"]
                 cached_cover = str(meta.get("cover") or "").strip()
+                cached_title = str(meta.get("title") or "").strip()
+                cached_author = str(meta.get("author") or "").strip()
                 if not isbn13 and meta.get("isbn"):
                     isbn13, isbn10 = normalize_isbn(str(meta["isbn"]))
         except Exception:
@@ -1156,7 +1307,19 @@ class BookMetadataEnricher:
                 except Exception:
                     pass
 
+        eff_title = (title or cached_title).strip()
+        eff_author = (author or cached_author).strip()
+
         extra_hosts: set[str] = set()
+        try:
+            from ordpresse.services.mirror_prober import LIBGEN_CANDIDATES
+
+            for m_url in LIBGEN_CANDIDATES:
+                host = (urllib.parse.urlsplit(str(m_url)).hostname or "").rstrip(".").lower()
+                if host:
+                    extra_hosts.add(host)
+        except Exception:
+            pass
         if self.mirror_prober is not None:
             try:
                 cached_mirrors = getattr(self.mirror_prober, "_cache", None) or {}
@@ -1170,8 +1333,15 @@ class BookMetadataEnricher:
         safe_passed = _is_allowed_cover_url(cover_url, extra_hosts=extra_hosts)
         safe_cached = _is_allowed_cover_url(cached_cover, extra_hosts=extra_hosts)
 
-        cache_id = isbn13 or clean_md5 or (
-            hashlib.sha256(safe_passed.encode("utf-8")).hexdigest()[:16] if safe_passed else ""
+        cache_id = (
+            isbn13
+            or clean_md5
+            or (hashlib.sha256(safe_passed.encode("utf-8")).hexdigest()[:16] if safe_passed else "")
+            or (
+                hashlib.sha256(build_norm_key(eff_title, eff_author).encode("utf-8")).hexdigest()[:16]
+                if eff_title
+                else ""
+            )
         )
         if not cache_id:
             return None
@@ -1203,6 +1373,7 @@ class BookMetadataEnricher:
             _add_candidate(f"https://covers.openlibrary.org/b/isbn/{isbn10}-L.jpg?default=false")
 
         has_google_cand = any("books.google" in c for c in candidates)
+        tried: set[str] = set()
 
         async with httpx.AsyncClient(
             timeout=self.timeout,
@@ -1210,6 +1381,9 @@ class BookMetadataEnricher:
             verify=True,
         ) as client:
             async def _try_candidate(cand_url: str) -> Optional[bytes]:
+                if not cand_url or cand_url in tried:
+                    return None
+                tried.add(cand_url)
                 try:
                     resp = await client.get(cand_url, follow_redirects=True)
                     if resp.status_code != 200 or not resp.content:
@@ -1241,8 +1415,30 @@ class BookMetadataEnricher:
                     language="",
                 )
                 gb_cover = _is_allowed_cover_url(str(gb_meta.get("cover") or ""), extra_hosts=extra_hosts)
-                if gb_cover and gb_cover not in candidates:
+                if gb_cover:
                     jpeg_bytes = await _try_candidate(gb_cover)
+                    if jpeg_bytes:
+                        return jpeg_bytes
+
+            if clean_md5 and self.mirror_prober is not None:
+                lg_detail = await self._fetch_libgen_detail(client, clean_md5)
+                lg_cover = _is_allowed_cover_url(str(lg_detail.get("cover") or ""), extra_hosts=extra_hosts)
+                if lg_cover:
+                    jpeg_bytes = await _try_candidate(lg_cover)
+                    if jpeg_bytes:
+                        return jpeg_bytes
+
+            if eff_title:
+                apple_meta = await self._query_apple_books(
+                    client,
+                    title=clean_book_title(eff_title),
+                    author=clean_book_author(eff_author),
+                    isbn13=isbn13,
+                    language="",
+                )
+                apple_cover = _is_allowed_cover_url(str(apple_meta.get("cover") or ""), extra_hosts=extra_hosts)
+                if apple_cover:
+                    jpeg_bytes = await _try_candidate(apple_cover)
                     if jpeg_bytes:
                         return jpeg_bytes
 

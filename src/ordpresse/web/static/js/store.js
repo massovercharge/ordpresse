@@ -134,11 +134,13 @@ window.loadBookSearchDetails = async function (idx, forceRefresh = false) {
 
         const safeCover = safeHttpUrl(b.cover);
         let coverProxySrc = '';
-        if (safeCover || b.isbn) {
+        if (safeCover || b.isbn || b.md5 || b.title) {
             const coverParams = new URLSearchParams();
             if (b.md5) coverParams.set('md5', b.md5);
             if (b.isbn) coverParams.set('isbn', b.isbn);
             if (safeCover) coverParams.set('url', safeCover);
+            if (b.title) coverParams.set('title', b.title);
+            if (b.author) coverParams.set('author', b.author);
             coverProxySrc = `/api/v1/store/book-cover?${coverParams.toString()}`;
         }
         const pagesTxt = _formatBookPagesText(b.pages, b.pages_estimated);

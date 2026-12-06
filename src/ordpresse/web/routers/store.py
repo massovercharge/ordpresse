@@ -83,12 +83,16 @@ async def get_store_book_cover_admin(
     md5: str = "",
     isbn: str = "",
     url: str = "",
+    title: str = "",
+    author: str = "",
 ):
     """Fetch, normalize to JPEG, and cache book cover by ISBN/MD5/URL (LAN-Only)."""
     jpeg = await metadata_enricher.fetch_cover_jpeg(
         md5=md5,
         isbn=isbn,
         cover_url=url,
+        title=title,
+        author=author,
     )
     if not jpeg:
         raise HTTPException(status_code=404, detail="Ingen forside fundet.")

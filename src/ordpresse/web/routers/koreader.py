@@ -121,10 +121,14 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
         md5 = request.query_params.get("md5", "").strip()
         isbn = request.query_params.get("isbn", "").strip()
         cover_url = request.query_params.get("url", "").strip()
+        title = request.query_params.get("title", "").strip()
+        author = request.query_params.get("author", "").strip()
         jpeg = await metadata_enricher.fetch_cover_jpeg(
             md5=md5,
             isbn=isbn,
             cover_url=cover_url,
+            title=title,
+            author=author,
             db=db,
         )
         if not jpeg:
