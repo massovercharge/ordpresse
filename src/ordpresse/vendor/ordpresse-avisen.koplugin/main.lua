@@ -1,5 +1,5 @@
 --[[
-    Ordpresse Avisen — Web-til-EPUB ('Læs Senere' & Artikel-Henter) (v1.7.0)
+    Ordpresse Avisen — Web-til-EPUB ('Læs Senere' & Artikel-Henter) (v1.7.1)
     Henter nye vaskede artikel-EPUB'er fra Ordpresse-serveren ned i Artikler/ og åbner den nyeste.
     Nul konfiguration: bruger automatisk ordpresse.koplugin/config.lua.
 --]]
@@ -20,6 +20,65 @@ local _ = require("gettext")
 
 local ok_https, https = pcall(require, "ssl.https")
 local ok_url, socket_url = pcall(require, "socket.url")
+
+local function isReadableCaFile(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local f = io.open(path, "rb")
+    if not f then return false end
+    local chunk = f:read(64)
+    f:close()
+    return chunk ~= nil and #chunk > 0
+end
+
+local function applyTlsOptions(req_tbl, cfg)
+    local bridge = package.loaded["ordpresse.bridge"] or package.loaded["ordpresse_bridge"]
+    if not bridge then
+        local ok_b, b = pcall(require, "ordpresse_bridge")
+        if ok_b and type(b) == "table" then bridge = b end
+    end
+    if type(bridge) == "table" and bridge.applyTlsOptions then
+        return bridge:applyTlsOptions(req_tbl, cfg or (bridge.getConfig and bridge:getConfig() or nil))
+    end
+    if type(cfg) == "table" and cfg.tls_verify == false then
+        req_tbl.verify = "none"
+        return req_tbl
+    end
+    local candidates = {}
+    if type(cfg) == "table" and type(cfg.cafile) == "string" and cfg.cafile ~= "" then
+        table.insert(candidates, cfg.cafile)
+    end
+    if DataStorage and DataStorage.getDataDir then
+        local ok_dd, data_dir = pcall(DataStorage.getDataDir, DataStorage)
+        if ok_dd and type(data_dir) == "string" and data_dir ~= "" then
+            data_dir = data_dir:gsub("/+$", "")
+            table.insert(candidates, data_dir .. "/plugins/ordpresse.koplugin/ca-bundle.crt")
+            table.insert(candidates, data_dir .. "/data/ca-bundle.crt")
+            table.insert(candidates, data_dir .. "/certs/ca-bundle.crt")
+        end
+    end
+    table.insert(candidates, "plugins/ordpresse.koplugin/ca-bundle.crt")
+    if os and os.getenv then
+        local env_file = os.getenv("SSL_CERT_FILE")
+        if env_file and env_file ~= "" then table.insert(candidates, env_file) end
+        local env_curl = os.getenv("CURL_CA_BUNDLE")
+        if env_curl and env_curl ~= "" then table.insert(candidates, env_curl) end
+    end
+    table.insert(candidates, "data/ca-bundle.crt")
+    table.insert(candidates, "certs/ca-bundle.crt")
+    table.insert(candidates, "/etc/ssl/certs/ca-certificates.crt")
+    table.insert(candidates, "/etc/ssl/certs/ca-bundle.crt")
+    table.insert(candidates, "/etc/pki/tls/certs/ca-bundle.crt")
+    table.insert(candidates, "/etc/ssl/cert.pem")
+    for _, p in ipairs(candidates) do
+        if isReadableCaFile(p) then
+            req_tbl.verify = "peer"
+            req_tbl.cafile = p
+            return req_tbl
+        end
+    end
+    req_tbl.verify = "none"
+    return req_tbl
+end
 
 local OrdpresseAvisen = WidgetContainer:extend{
     name = "ordpresse_avisen",
@@ -116,7 +175,7 @@ function OrdpresseAvisen:httpPost(url_str, api_key)
             sink = ltn12.sink.table(chunks),
         }
         if is_https then
-            req_tbl.verify = "peer"
+            applyTlsOptions(req_tbl)
         end
         return req_fn(req_tbl)
     end)
@@ -244,7 +303,7 @@ function OrdpresseAvisen:httpGet(req_url, api_key, sink)
             sink = sink,
         }
         if is_https then
-            req_tbl.verify = "peer"
+            applyTlsOptions(req_tbl)
         end
         return req_fn(req_tbl)
     end)

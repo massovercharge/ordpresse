@@ -67,7 +67,7 @@ def test_v160_catalog_contains_all_patches_and_plugins():
 
 def test_v160_client_lifecycle_and_lua_syntax():
     """Verify ordpresse.koplugin v1.6.0 has pause/resume/uninstall/patch support and valid Lua syntax."""
-    assert PLUGIN_VERSION == "1.7.0"
+    assert PLUGIN_VERSION == "1.7.1"
     assert "togglePackageEnable" in MAIN_LUA
     assert "uninstallPackage" in MAIN_LUA
     assert ".disabled" in MAIN_LUA

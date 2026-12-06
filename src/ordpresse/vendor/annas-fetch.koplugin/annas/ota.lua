@@ -264,7 +264,10 @@ function Ota.startUpdateProcess(plugin_path_from_main)
         return
     end
 
-    if not string.match(plugin_path_from_main, "plugins/annas%-fetch(%.koplugin)?/?$") then
+    local normalized_path = tostring(plugin_path_from_main):gsub("/+$", "")
+    local is_valid_path = normalized_path:match("plugins/annas%-fetch%.koplugin$") ~= nil
+        or normalized_path:match("plugins/annas%-fetch$") ~= nil
+    if not is_valid_path then
         local err_msg = string.format(
             T("Unsupported plugin path for OTA update: %s. Expected 'plugins/annas-fetch.koplugin'."),
             plugin_path_from_main

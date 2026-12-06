@@ -6,15 +6,15 @@ import zipfile
 
 from ordpresse.config import get_public_url
 
-PLUGIN_VERSION = "1.7.0"
-PLUGIN_RELEASE_NOTES = "Ny v1.7.0: Samlet Ordpresse-menu, enhedslokal ordbogscache (400 ord), direkte Glosebog/Opdater-knapper, systemdiagnostik, pagineret Butik med kategorier, offline-kø i Læse-Synk/Udklip/Avisen, auto Wi-Fi-sluk samt TLS-hærdning."
+PLUGIN_VERSION = "1.7.1"
+PLUGIN_RELEASE_NOTES = "Ny v1.7.1: TLS/SSL CA-bundle fix (løser certificate verify failed på Kindle/Kobo), skjuler gammelt OPDS-menupunkt fra v1.6.0 samt rettelse til Annas Fetch OTA-sti."
 
 META_LUA = """local _ = require("gettext")
 return {
     name = "ordpresse",
     fullname = _("Den Danske Ordpresse (Online Opslag & Butik)"),
     description = _("Slå danske og historiske 1700-1900-tals ord op via din private Ordpresse-server og administrer plugins, patches og ressourcer."),
-    version = "1.7.0",
+    version = "1.7.1",
 }
 """
 
@@ -33,6 +33,8 @@ local _ = require("gettext")
 
 local ok_https, https = pcall(require, "ssl.https")
 local ok_su, socketutil = pcall(require, "socketutil")
+local ok_ds, DataStorage = pcall(require, "datastorage")
+local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
 
 local plugin_dir = (debug.getinfo(1, "S").source:match("@?(.*/)") or "./")
 local ok_cfg, config = pcall(dofile, plugin_dir .. "config.lua")
@@ -41,9 +43,125 @@ if not ok_cfg or type(config) ~= "table" then
 end
 
 local Bridge = {
-    version = "1.7.0",
+    version = "1.7.1",
     config = config,
 }
+
+local function isReadableCaFile(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local f = io.open(path, "rb")
+    if not f then return false end
+    local chunk = f:read(64)
+    f:close()
+    return chunk ~= nil and #chunk > 0
+end
+
+function Bridge:findCaFile(cfg)
+    if type(cfg) == "table" and type(cfg.cafile) == "string" and cfg.cafile ~= "" then
+        if isReadableCaFile(cfg.cafile) then
+            return cfg.cafile, nil
+        end
+    end
+
+    if self._ca_probed then
+        return self._cached_cafile, self._cached_capath
+    end
+
+    local candidates = {
+        plugin_dir .. "ca-bundle.crt",
+        plugin_dir .. "cacert.pem",
+    }
+    if os and os.getenv then
+        local env_file = os.getenv("SSL_CERT_FILE")
+        if env_file and env_file ~= "" then table.insert(candidates, env_file) end
+        local env_curl = os.getenv("CURL_CA_BUNDLE")
+        if env_curl and env_curl ~= "" then table.insert(candidates, env_curl) end
+    end
+
+    table.insert(candidates, "data/ca-bundle.crt")
+    table.insert(candidates, "certs/ca-bundle.crt")
+    table.insert(candidates, "data/cacert.pem")
+    table.insert(candidates, "certs/cacert.pem")
+
+    if ok_ds and DataStorage then
+        if DataStorage.getFullDataDir then
+            local ok_fdd, full_dir = pcall(DataStorage.getFullDataDir, DataStorage)
+            if ok_fdd and type(full_dir) == "string" and full_dir ~= "" then
+                full_dir = full_dir:gsub("/+$", "")
+                table.insert(candidates, full_dir .. "/data/ca-bundle.crt")
+                table.insert(candidates, full_dir .. "/certs/ca-bundle.crt")
+                table.insert(candidates, full_dir .. "/data/cacert.pem")
+            end
+        end
+        if DataStorage.getDataDir then
+            local ok_dd, data_dir = pcall(DataStorage.getDataDir, DataStorage)
+            if ok_dd and type(data_dir) == "string" and data_dir ~= "" then
+                data_dir = data_dir:gsub("/+$", "")
+                table.insert(candidates, data_dir .. "/data/ca-bundle.crt")
+                table.insert(candidates, data_dir .. "/certs/ca-bundle.crt")
+                table.insert(candidates, data_dir .. "/data/cacert.pem")
+                table.insert(candidates, data_dir .. "/plugins/ordpresse.koplugin/ca-bundle.crt")
+            end
+        end
+    end
+
+    table.insert(candidates, "plugins/ordpresse.koplugin/ca-bundle.crt")
+    table.insert(candidates, "/etc/ssl/certs/ca-certificates.crt")
+    table.insert(candidates, "/etc/ssl/certs/ca-bundle.crt")
+    table.insert(candidates, "/etc/pki/tls/certs/ca-bundle.crt")
+    table.insert(candidates, "/etc/ssl/cert.pem")
+    table.insert(candidates, "/etc/ssl/ca-bundle.pem")
+    table.insert(candidates, "/usr/share/ssl/certs/ca-bundle.crt")
+
+    for _, p in ipairs(candidates) do
+        if isReadableCaFile(p) then
+            self._cached_cafile = p
+            self._cached_capath = nil
+            self._ca_probed = true
+            return p, nil
+        end
+    end
+
+    local capath = nil
+    if ok_lfs and lfs and lfs.attributes then
+        local dir_candidates = {}
+        if os and os.getenv then
+            local env_dir = os.getenv("SSL_CERT_DIR")
+            if env_dir and env_dir ~= "" then table.insert(dir_candidates, env_dir) end
+        end
+        table.insert(dir_candidates, "/system/etc/security/cacerts")
+        table.insert(dir_candidates, "/etc/ssl/certs")
+        for _, d in ipairs(dir_candidates) do
+            if lfs.attributes(d, "mode") == "directory" then
+                capath = d
+                break
+            end
+        end
+    end
+
+    self._cached_cafile = nil
+    self._cached_capath = capath
+    self._ca_probed = true
+    return nil, capath
+end
+
+function Bridge:applyTlsOptions(req_tbl, cfg)
+    if type(cfg) == "table" and cfg.tls_verify == false then
+        req_tbl.verify = "none"
+        return req_tbl
+    end
+    local cafile, capath = self:findCaFile(cfg)
+    if cafile then
+        req_tbl.verify = "peer"
+        req_tbl.cafile = cafile
+    elseif capath then
+        req_tbl.verify = "peer"
+        req_tbl.capath = capath
+    else
+        req_tbl.verify = "none"
+    end
+    return req_tbl
+end
 
 function Bridge:getConfig()
     if not self.config or self.config.endpoint_url == "" then
@@ -159,7 +277,7 @@ function Bridge:request(opts)
                 sink = sink,
             }
             if is_https then
-                req_tbl.verify = "peer"
+                self:applyTlsOptions(req_tbl, cfg)
             end
             return request_fn(req_tbl)
         end)
@@ -299,7 +417,7 @@ local http = require("socket.http")
 local url = require("socket.url")
 local _ = require("gettext")
 
-local PLUGIN_VERSION = "1.7.0"
+local PLUGIN_VERSION = "1.7.1"
 local ok_util, util = pcall(require, "util")
 local ok_ffiutil, ffiUtil = pcall(require, "ffi/util")
 local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
@@ -607,6 +725,21 @@ function Ordpresse:onDictButtonsReady(dict_popup, buttons)
 end
 
 function Ordpresse:addToMainMenu(menu_items)
+    -- Skjul evt. efterladt menupunkt fra ældre ordpresse_opds.koplugin (v1.0.0 / v1.6.0)
+    menu_items.ordpresse_opds_sync = nil
+    if self.ui then
+        if type(self.ui.ordpresse_opds) == "table" then
+            self.ui.ordpresse_opds.addToMainMenu = function() end
+        end
+        if self.ui.menu and type(self.ui.menu.registered_widgets) == "table" then
+            for _, w in ipairs(self.ui.menu.registered_widgets) do
+                if type(w) == "table" and w.name == "ordpresse_opds" then
+                    w.addToMainMenu = function() end
+                end
+            end
+        end
+    end
+
     menu_items.ordpresse_hub = {
         text = _("Den Danske Ordpresse"),
         sorting_hint = "more_tools",
@@ -847,6 +980,90 @@ function Ordpresse:formatFallback(data)
     return table.concat(lines, "\\n")
 end
 
+local function isReadableCaFileLocal(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local f = io.open(path, "rb")
+    if not f then return false end
+    local chunk = f:read(64)
+    f:close()
+    return chunk ~= nil and #chunk > 0
+end
+
+local function findCaFileFallback(cfg)
+    local bridge = package.loaded["ordpresse.bridge"] or package.loaded["ordpresse_bridge"]
+    if type(bridge) == "table" and bridge.findCaFile then
+        return bridge:findCaFile(cfg)
+    end
+    if type(cfg) == "table" and type(cfg.cafile) == "string" and cfg.cafile ~= "" then
+        if isReadableCaFileLocal(cfg.cafile) then
+            return cfg.cafile, nil
+        end
+    end
+    local candidates = {
+        plugin_dir .. "ca-bundle.crt",
+        plugin_dir .. "cacert.pem",
+    }
+    if os and os.getenv then
+        local env_file = os.getenv("SSL_CERT_FILE")
+        if env_file and env_file ~= "" then table.insert(candidates, env_file) end
+        local env_curl = os.getenv("CURL_CA_BUNDLE")
+        if env_curl and env_curl ~= "" then table.insert(candidates, env_curl) end
+    end
+    table.insert(candidates, "data/ca-bundle.crt")
+    table.insert(candidates, "certs/ca-bundle.crt")
+    table.insert(candidates, "data/cacert.pem")
+    table.insert(candidates, "certs/cacert.pem")
+    if ok_ds and DataStorage and DataStorage.getDataDir then
+        local ok_dd, data_dir = pcall(DataStorage.getDataDir, DataStorage)
+        if ok_dd and type(data_dir) == "string" and data_dir ~= "" then
+            data_dir = data_dir:gsub("/+$", "")
+            table.insert(candidates, data_dir .. "/data/ca-bundle.crt")
+            table.insert(candidates, data_dir .. "/certs/ca-bundle.crt")
+            table.insert(candidates, data_dir .. "/plugins/ordpresse.koplugin/ca-bundle.crt")
+        end
+    end
+    table.insert(candidates, "plugins/ordpresse.koplugin/ca-bundle.crt")
+    table.insert(candidates, "/etc/ssl/certs/ca-certificates.crt")
+    table.insert(candidates, "/etc/ssl/certs/ca-bundle.crt")
+    table.insert(candidates, "/etc/pki/tls/certs/ca-bundle.crt")
+    table.insert(candidates, "/etc/ssl/cert.pem")
+    for _, p in ipairs(candidates) do
+        if isReadableCaFileLocal(p) then
+            return p, nil
+        end
+    end
+    if ok_lfs and lfs and lfs.attributes then
+        for _, d in ipairs({ "/system/etc/security/cacerts", "/etc/ssl/certs" }) do
+            if lfs.attributes(d, "mode") == "directory" then
+                return nil, d
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function applyTlsOptionsFallback(req_tbl, cfg)
+    local bridge = package.loaded["ordpresse.bridge"] or package.loaded["ordpresse_bridge"]
+    if type(bridge) == "table" and bridge.applyTlsOptions then
+        return bridge:applyTlsOptions(req_tbl, cfg)
+    end
+    if type(cfg) == "table" and cfg.tls_verify == false then
+        req_tbl.verify = "none"
+        return req_tbl
+    end
+    local cafile, capath = findCaFileFallback(cfg)
+    if cafile then
+        req_tbl.verify = "peer"
+        req_tbl.cafile = cafile
+    elseif capath then
+        req_tbl.verify = "peer"
+        req_tbl.capath = capath
+    else
+        req_tbl.verify = "none"
+    end
+    return req_tbl
+end
+
 function Ordpresse:httpGet(req_url, timeout_override)
     local bridge = package.loaded["ordpresse.bridge"]
     if bridge and bridge.httpGet then
@@ -899,7 +1116,7 @@ function Ordpresse:httpGet(req_url, timeout_override)
                 sink = sink,
             }
             if is_https then
-                req_tbl.verify = "peer"
+                applyTlsOptionsFallback(req_tbl, config)
             end
             return request_fn(req_tbl)
         end)
@@ -1124,17 +1341,36 @@ end
 function Ordpresse:showDiagnosticsDialog()
     local endpoint = config.endpoint_url or ""
     local api_key = config.api_key or ""
+    local active_cfg = config
     local bridge = package.loaded["ordpresse.bridge"]
     if bridge and bridge.getConfig then
         local bcfg = bridge:getConfig()
         if bcfg and bcfg.endpoint_url and bcfg.endpoint_url ~= "" then
             endpoint = bcfg.endpoint_url
             api_key = bcfg.api_key or api_key
+            active_cfg = bcfg
         end
     end
 
-    local tls_status = (endpoint:sub(1, 8) == "https://") and "HTTPS (TLS verify=peer)"
-        or ((endpoint:sub(1, 7) == "http://") and "HTTP (lokalt netværk)" or "Ikke konfigureret")
+    local tls_status
+    if endpoint:sub(1, 8) == "https://" then
+        if type(active_cfg) == "table" and active_cfg.tls_verify == false then
+            tls_status = "HTTPS (TLS verifikation slået fra)"
+        else
+            local cafile, capath = findCaFileFallback(active_cfg)
+            if cafile then
+                tls_status = "HTTPS (TLS verify=peer, CA: " .. cafile .. ")"
+            elseif capath then
+                tls_status = "HTTPS (TLS verify=peer, CA-mappe: " .. capath .. ")"
+            else
+                tls_status = "HTTPS (ingen CA-bundle fundet — verify=none)"
+            end
+        end
+    elseif endpoint:sub(1, 7) == "http://" then
+        tls_status = "HTTP (lokalt netværk)"
+    else
+        tls_status = "Ikke konfigureret"
+    end
 
     local cache = self:loadLocalDictCache()
     local cache_count = #(cache.order or {})
@@ -2335,7 +2571,7 @@ function Ordpresse:installPlugin(plugin, on_finish_callback)
 
             self._pending_restart_count = (self._pending_restart_count or 0) + 1
             UIManager:show(ConfirmBox:new{
-                text = _("[✓] Patchen '") .. tostring(plugin.name or plugin.id) .. _("' (v") .. tostring(plugin.version or "1.7.0") .. _(") er installeret i patches/!") .. "\\n\\n"
+                text = _("[✓] Patchen '") .. tostring(plugin.name or plugin.id) .. _("' (v") .. tostring(plugin.version or "1.7.1") .. _(") er installeret i patches/!") .. "\\n\\n"
                     .. _("KOReader skal genstartes for at aktivere patchen.") .. "\\n"
                     .. _("Vil du genstarte KOReader nu?"),
                 ok_text = _("Genstart nu"),
@@ -2841,5 +3077,16 @@ def build_koplugin_zip(device_name: str, raw_api_key: str, endpoint_url: str) ->
         zf.writestr("ordpresse.koplugin/config.lua", config_lua)
         zf.writestr("ordpresse.koplugin/bridge.lua", BRIDGE_LUA)
         zf.writestr("ordpresse.koplugin/main.lua", MAIN_LUA)
+        try:
+            from pathlib import Path
+            import certifi
+
+            ca_path = Path(certifi.where())
+            if ca_path.is_file() and ca_path.stat().st_size > 10_000:
+                ca_bytes = ca_path.read_bytes()
+                if b"BEGIN CERTIFICATE" in ca_bytes:
+                    zf.writestr("ordpresse.koplugin/ca-bundle.crt", ca_bytes)
+        except Exception:
+            pass
 
     return buf.getvalue()

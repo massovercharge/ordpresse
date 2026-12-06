@@ -37,6 +37,48 @@ local function shell_quote(str)
     return "'" .. tostring(str or ""):gsub("'", "'\\''") .. "'"
 end
 
+local function is_readable_ca_file(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local f = io.open(path, "rb")
+    if not f then return false end
+    local chunk = f:read(64)
+    f:close()
+    return chunk ~= nil and #chunk > 0
+end
+
+local function curl_ca_flag()
+    local bridge = package.loaded["ordpresse.bridge"] or package.loaded["ordpresse_bridge"]
+    if type(bridge) == "table" and bridge.findCaFile then
+        local cafile = bridge:findCaFile(bridge.getConfig and bridge:getConfig() or nil)
+        if type(cafile) == "string" and cafile ~= "" then
+            return string.format("--cacert %s", shell_quote(cafile))
+        end
+    end
+    local candidates = {}
+    if ok_ds and DataStorage and DataStorage.getDataDir then
+        local ok_dd, data_dir = pcall(DataStorage.getDataDir, DataStorage)
+        if ok_dd and type(data_dir) == "string" and data_dir ~= "" then
+            data_dir = data_dir:gsub("/+$", "")
+            table.insert(candidates, data_dir .. "/plugins/ordpresse.koplugin/ca-bundle.crt")
+            table.insert(candidates, data_dir .. "/data/ca-bundle.crt")
+        end
+    end
+    table.insert(candidates, "plugins/ordpresse.koplugin/ca-bundle.crt")
+    table.insert(candidates, "data/ca-bundle.crt")
+    if os and os.getenv then
+        local env_file = os.getenv("SSL_CERT_FILE")
+        if env_file and env_file ~= "" then table.insert(candidates, env_file) end
+        local env_curl = os.getenv("CURL_CA_BUNDLE")
+        if env_curl and env_curl ~= "" then table.insert(candidates, env_curl) end
+    end
+    for _, p in ipairs(candidates) do
+        if is_readable_ca_file(p) then
+            return string.format("--cacert %s", shell_quote(p))
+        end
+    end
+    return ""
+end
+
 local function url_encode(str)
     if not str then return "" end
     str = string.gsub(str, "\n", "\r\n")
@@ -88,8 +130,9 @@ function Scraper.execCurl(url, max_time)
     end
     local timeout = tonumber(max_time) or 20
     local cmd = string.format(
-        "curl -L -sS --max-time %d -A %s -c %s -b %s -- %s 2>&1",
+        "curl -L -sS --max-time %d %s -A %s -c %s -b %s -- %s 2>&1",
         timeout,
+        curl_ca_flag(),
         shell_quote(USER_AGENT),
         shell_quote(COOKIE_JAR),
         shell_quote(COOKIE_JAR),
@@ -142,7 +185,8 @@ function Scraper.getActiveMirrors()
         local api_url = cfg.endpoint_url .. sep .. "action=annas_mirrors"
         local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
         local cmd = string.format(
-            "curl -L -sS --max-time 3 %s -A %s -c %s -b %s -- %s 2>&1",
+            "curl -L -sS --max-time 3 %s %s -A %s -c %s -b %s -- %s 2>&1",
+            curl_ca_flag(),
             extra_header,
             shell_quote(USER_AGENT),
             shell_quote(COOKIE_JAR),
@@ -355,7 +399,8 @@ function Scraper.search(query, options)
         end
         local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
         local cmd = string.format(
-            "curl -L -sS --max-time 8 %s -A %s -- %s 2>&1",
+            "curl -L -sS --max-time 8 %s %s -A %s -- %s 2>&1",
+            curl_ca_flag(),
             extra_header,
             shell_quote(USER_AGENT),
             shell_quote(api_url)
@@ -503,7 +548,8 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
         pcall(os.remove, temp_file)
         logger.info("AnnasFetch: Streaming book download from Ordpresse server: " .. redact_api_key(stream_url))
         local dl_cmd = string.format(
-            "curl -L -sS --max-time 180 %s -A %s -o %s -- %s 2>&1",
+            "curl -L -sS --max-time 180 %s %s -A %s -o %s -- %s 2>&1",
+            curl_ca_flag(),
             extra_header,
             shell_quote(USER_AGENT),
             shell_quote(temp_file),
@@ -538,7 +584,8 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
         local api_url = cfg.endpoint_url .. sep .. "action=annas_download_ticket&md5=" .. url_encode(book.md5)
         local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
         local cmd = string.format(
-            "curl -L -sS --max-time 10 %s -A %s -- %s 2>&1",
+            "curl -L -sS --max-time 10 %s %s -A %s -- %s 2>&1",
+            curl_ca_flag(),
             extra_header,
             shell_quote(USER_AGENT),
             shell_quote(api_url)
@@ -565,7 +612,8 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
         pcall(os.remove, temp_file)
         logger.info("AnnasFetch: Downloading from server-resolved ticket: " .. redact_api_key(direct_ticket_url))
         local dl_cmd = string.format(
-            "curl -L -sS --max-time 180 -A %s -c %s -b %s -o %s -- %s 2>&1",
+            "curl -L -sS --max-time 180 %s -A %s -c %s -b %s -o %s -- %s 2>&1",
+            curl_ca_flag(),
             shell_quote(USER_AGENT),
             shell_quote(COOKIE_JAR),
             shell_quote(COOKIE_JAR),
@@ -620,7 +668,8 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
                 pcall(os.remove, temp_file)
 
                 local dl_cmd = string.format(
-                    "curl -L -sS --max-time 180 -A %s -c %s -b %s -o %s -- %s 2>&1",
+                    "curl -L -sS --max-time 180 %s -A %s -c %s -b %s -o %s -- %s 2>&1",
+                    curl_ca_flag(),
                     shell_quote(USER_AGENT),
                     shell_quote(COOKIE_JAR),
                     shell_quote(COOKIE_JAR),

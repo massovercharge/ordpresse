@@ -249,6 +249,40 @@ def test_menu_consolidation_dispatcher_and_opds_dedup(tmp_path, client):
     opds.addToMainMenu(opds, opds_menu)
     assert _lua_to_py(opds_menu) == {}
 
+    # Legacy ordpresse_opds (v1.0.0 uden bridge-tjek) skal undertrykkes uanset rækkefølge:
+    # 1) Legacy kører FØR Ordpresse: ordpresse_opds_sync ryddes af Ordpresse:addToMainMenu
+    legacy_before = env.lua.table_from({
+        "name": "ordpresse_opds",
+        "addToMainMenu": lambda self_obj, mi: mi.__setitem__("ordpresse_opds_sync", env.lua.table_from({"text": "[?] Ordpresse: Forbind OPDS Bogkatalog"})),
+    })
+    menu_before = env.lua.table_from({})
+    legacy_before.addToMainMenu(legacy_before, menu_before)
+    assert "ordpresse_opds_sync" in _lua_to_py(menu_before)
+    ordpresse.addToMainMenu(ordpresse, menu_before)
+    assert "ordpresse_opds_sync" not in _lua_to_py(menu_before)
+
+    # 2) Legacy kører EFTER Ordpresse: addToMainMenu på legacy-widget i registered_widgets / ui.ordpresse_opds deaktiveres
+    legacy_after = env.lua.table_from({
+        "name": "ordpresse_opds",
+        "addToMainMenu": lambda self_obj, mi: mi.__setitem__("ordpresse_opds_sync", env.lua.table_from({"text": "[?] Ordpresse: Forbind OPDS Bogkatalog"})),
+    })
+    legacy_ui_field = env.lua.table_from({
+        "name": "ordpresse_opds",
+        "addToMainMenu": lambda self_obj, mi: mi.__setitem__("ordpresse_opds_sync", env.lua.table_from({"text": "[?] Ordpresse: Forbind OPDS Bogkatalog"})),
+    })
+    ordpresse.ui = env.lua.table_from({
+        "ordpresse_opds": legacy_ui_field,
+        "menu": env.lua.table_from({
+            "registerToMainMenu": lambda *a: None,
+            "registered_widgets": env.lua.table_from([legacy_after]),
+        }),
+    })
+    menu_after = env.lua.table_from({})
+    ordpresse.addToMainMenu(ordpresse, menu_after)
+    legacy_after.addToMainMenu(legacy_after, menu_after)
+    legacy_ui_field.addToMainMenu(legacy_ui_field, menu_after)
+    assert "ordpresse_opds_sync" not in _lua_to_py(menu_after)
+
 
 def test_local_dict_cache_viewer_actions_vocab_builder_and_diagnostics(tmp_path, client):
     """Test 2: Enhedslokal ordbogscache, direkte TextViewer-handlinger -> Glosebog & Opdater, samt Diagnostik."""

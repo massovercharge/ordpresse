@@ -39,18 +39,29 @@ def test_luajit21_bridge_retry_allocates_fresh_buffers_and_enforces_tls(tmp_path
     env = KOReaderTestEnv(tmp_path)
     lua = env.lua
 
+    # Write a realistic ca-bundle.crt into ordpresse.koplugin so findCaFile finds it deterministically
+    ca_bundle = env.plugins_dir / "ordpresse.koplugin" / "ca-bundle.crt"
+    ca_bundle.write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", encoding="utf-8")
+
+    custom_ca = tmp_path / "custom-ca.pem"
+    custom_ca.write_text("-----BEGIN CERTIFICATE-----\nCUSTOM\n-----END CERTIFICATE-----\n", encoding="utf-8")
+
     bridge_path = str(env.plugins_dir / "ordpresse.koplugin" / "bridge.lua")
     lua.globals()._TEST_BRIDGE_PATH = bridge_path
+    lua.globals()._TEST_CA_BUNDLE = str(ca_bundle)
+    lua.globals()._TEST_CUSTOM_CA = str(custom_ca)
     lua.execute(
         """
         local attempts = 0
         local seen_verify = nil
+        local seen_cafile = nil
         local seen_bodies = {}
         package.loaded["ssl.https"] = {
             TIMEOUT = 10,
             request = function(opts)
                 attempts = attempts + 1
                 seen_verify = opts.verify
+                seen_cafile = opts.cafile
                 local parts = {}
                 if opts.source then
                     while true do
@@ -78,7 +89,21 @@ def test_luajit21_bridge_retry_allocates_fresh_buffers_and_enforces_tls(tmp_path
         assert(code == 200)
         assert(data.ok == true, "response body must not be contaminated by failed first attempt")
         assert(seen_verify == "peer", "must pass verify=peer for https")
+        assert(type(seen_cafile) == "string" and seen_cafile == _TEST_CA_BUNDLE, "must pass discovered ca-bundle.crt as cafile")
+        local f_check = io.open(seen_cafile, "rb")
+        assert(f_check ~= nil, "seen_cafile must be readable")
+        f_check:close()
         assert(seen_bodies[1] == '{"hello":"world"}' and seen_bodies[2] == '{"hello":"world"}', "retry must allocate fresh ltn12 source")
+
+        -- Custom cafile in config overrides discovered bundle
+        local tbl_custom = {}
+        Bridge:applyTlsOptions(tbl_custom, { cafile = _TEST_CUSTOM_CA })
+        assert(tbl_custom.verify == "peer" and tbl_custom.cafile == _TEST_CUSTOM_CA, "cfg.cafile must override default CA bundle")
+
+        -- tls_verify = false disables peer verification
+        local tbl_noverify = {}
+        Bridge:applyTlsOptions(tbl_noverify, { tls_verify = false })
+        assert(tbl_noverify.verify == "none", "tls_verify=false must set verify=none")
 
         -- Fail closed if ssl.https missing on https://
         package.loaded["ssl.https"] = false
@@ -321,6 +346,9 @@ def test_docker_packaging_and_no_hardcoded_domain(tmp_path, monkeypatch):
     zip_bytes = build_koplugin_zip("Min Kindle", "ord_test123", "")
     with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
         cfg_lua = zf.read("ordpresse.koplugin/config.lua").decode("utf-8")
+        assert "ordpresse.koplugin/ca-bundle.crt" in zf.namelist()
+        ca_bytes = zf.read("ordpresse.koplugin/ca-bundle.crt")
+        assert b"BEGIN CERTIFICATE" in ca_bytes
     assert "https://reader.minbog.dk/api/v1/koreader/lookup" in cfg_lua
 
     assert "\\0" not in _escape_lua_string("abc\x00def") and "\x00" not in _escape_lua_string("abc\x00def")

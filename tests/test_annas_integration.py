@@ -97,7 +97,7 @@ def test_api_store_download_annas_fetch():
     assert res.status_code == 200
     assert res.headers["content-type"] == "application/zip"
     assert res.headers["x-plugin-id"] == "annas-fetch"
-    assert res.headers["x-plugin-version"] == "1.2.8-ordpresse"
+    assert res.headers["x-plugin-version"] == "1.2.9-ordpresse"
     assert 'filename="annas-fetch.koplugin.zip"' in res.headers["content-disposition"]
 
     with zipfile.ZipFile(io.BytesIO(res.content), "r") as zf:
@@ -108,9 +108,9 @@ def test_api_store_download_annas_fetch():
         assert "annas-fetch.koplugin/src/scraper.lua" in names
 
         meta = zf.read("annas-fetch.koplugin/_meta.lua").decode("utf-8")
-        assert "1.2.8-ordpresse" in meta
+        assert "1.2.9-ordpresse" in meta
         ota = zf.read("annas-fetch.koplugin/annas/ota.lua").decode("utf-8")
-        assert "plugins/annas%-fetch(%.koplugin)?/?$" in ota
+        assert 'normalized_path:match("plugins/annas%-fetch%.koplugin$")' in ota
         scraper = zf.read("annas-fetch.koplugin/src/scraper.lua").decode("utf-8")
         assert "getOrdpresseEndpoint" in scraper
 
@@ -311,6 +311,57 @@ def test_mirror_prober_filters_results_by_danish_language(monkeypatch):
     assert result["count"] == 1
     assert result["results"][0]["title"] == "Lykke-Per"
     assert result["results"][0]["language"] == "Danish"
+
+
+def test_annas_ota_start_update_process_accepts_koplugin_paths(tmp_path):
+    """Verify Ota.startUpdateProcess accepts valid annas-fetch paths in LuaJIT 2.1 and rejects unrelated ones."""
+    from pathlib import Path
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "test_lua_vm_v160", Path(__file__).parent / "test_lua_vm_v160.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    env = mod.KOReaderTestEnv(tmp_path)
+    lua = env.lua
+    lua.execute(
+        """
+        package.path = "src/ordpresse/vendor/annas-fetch.koplugin/?.lua;src/ordpresse/vendor/annas-fetch.koplugin/annas/?.lua;" .. package.path
+        _G._TEST_OTA_MSGS = {}
+        package.loaded["annas.gettext"] = function(s) return s end
+        package.loaded["ui/network/manager"] = { isOnline = function() return true end }
+        package.loaded["annas.config"] = {}
+        package.loaded["annas.api"] = { makeHttpRequest = function() return { status_code = 200, body = "{}" } end }
+        package.loaded["annas.ui"] = {
+            closeMessage = function() end,
+            showLoadingMessage = function() return {} end,
+            showInfoMessage = function(t) table.insert(_G._TEST_OTA_MSGS, { is_err = false, text = t }) end,
+            showErrorMessage = function(t) table.insert(_G._TEST_OTA_MSGS, { is_err = true, text = t }) end,
+        }
+        local Ota = dofile("src/ordpresse/vendor/annas-fetch.koplugin/annas/ota.lua")
+
+        for _, valid_path in ipairs({
+            "plugins/annas-fetch.koplugin",
+            "plugins/annas-fetch.koplugin/",
+            "/mnt/us/koreader/plugins/annas-fetch.koplugin",
+            "plugins/annas-fetch",
+        }) do
+            _G._TEST_OTA_MSGS = {}
+            Ota.startUpdateProcess(valid_path)
+            assert(#_G._TEST_OTA_MSGS == 1, "expected 1 message for " .. valid_path)
+            assert(_G._TEST_OTA_MSGS[1].is_err == false, "unexpected error for valid path " .. valid_path .. ": " .. tostring(_G._TEST_OTA_MSGS[1].text))
+            assert(_G._TEST_OTA_MSGS[1].text:find("Ordpresse Butik", 1, true) ~= nil)
+        end
+
+        _G._TEST_OTA_MSGS = {}
+        Ota.startUpdateProcess("plugins/other.koplugin")
+        assert(#_G._TEST_OTA_MSGS == 1 and _G._TEST_OTA_MSGS[1].is_err == true)
+        assert(_G._TEST_OTA_MSGS[1].text:find("Unsupported plugin path", 1, true) ~= nil)
+        """
+    )
 
 
 
