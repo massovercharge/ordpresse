@@ -235,10 +235,15 @@ function Scraper.parseLibgenHtml(html, base_url)
 
             local title = "Unknown Title"
             if cells[1] then
-                title = string.match(cells[1], "<a[^>]-href=[\"'][^\"']*edition%.php[^\"']*[\"'][^>]*>(.-)</a>")
-                    or string.match(cells[1], "<a[^>]-title=[^>]->(.-)</a>")
-                    or cells[1]
-                title = title:gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
+                local clean_c1 = cells[1]:gsub('%s+title=%b""', ""):gsub("%s+title=%b''", "")
+                title = string.match(clean_c1, '<a[^>]-href=["\'][^"\']*edition%.php[^"\']*["\'][^>]*>(.-)</a>')
+                    or string.match(clean_c1, 'href=["\'][^"\']*edition%.php[^"\']*["\'][^>]*>(.-)</a>')
+                    or string.match(cells[1], 'href=["\'][^"\']*edition%.php[^"\']*["\'][^>]*>(.-)</a>')
+                    or clean_c1
+                title = title:gsub("<[^>]+>", ""):gsub('^[^<>]*href=["\'][^"\']*["\']>', ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
+                if not title or title == "" then
+                    title = "Unknown Title"
+                end
             end
 
             local series = nil
@@ -263,8 +268,21 @@ function Scraper.parseLibgenHtml(html, base_url)
 
             local author = "Unknown Author"
             if cells[2] and cells[2] ~= "" then
-                author = cells[2]:gsub("<[^>]+>", ""):gsub("%s*%(.-[Aa]uthor.-%)", ""):gsub("%s*%(.-[Aa]uth%..-%)", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
-                if author == "" then author = "Unknown Author" end
+                local a = cells[2]:gsub("<[^>]+>", "")
+                a = a:gsub("%s*%([^)]*%)", function(paren)
+                    local pl = paren:lower()
+                    if pl:find("author", 1, true) or pl:find("auth.", 1, true)
+                        or pl:match("^%s*%(%s*aut%s*%)") or pl:match("^%s*%(%s*ill%s*%)")
+                        or pl:match("^%s*%(%s*ccp%s*%)") or pl:match("^%s*%(%s*edt%s*%)")
+                        or pl:match("^%s*%(%s*trl%s*%)") or pl:match("^%s*%(%s*ed%.?%s*%)")
+                        or pl:find("editor", 1, true) or pl:find("translator", 1, true) then
+                        return ""
+                    end
+                    return paren
+                end)
+                a = a:gsub("%s*;%s*,%s*", "; "):gsub("%s*,%s*;%s*", "; "):gsub("%s*;%s*", "; ")
+                a = a:gsub("%s+", " "):match("^%s*[;,%s]*(.-)[;,%s]*$") or ""
+                if a ~= "" then author = a end
             end
 
             local publisher = nil
@@ -282,7 +300,21 @@ function Scraper.parseLibgenHtml(html, base_url)
             local lang = nil
             if cells[5] and cells[5] ~= "" then
                 local l_clean = cells[5]:gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
-                if l_clean ~= "" then lang = l_clean end
+                if l_clean ~= "" then
+                    local parts = {}
+                    local seen_l = {}
+                    for tok in string.gmatch(l_clean, "[^;,]+") do
+                        local t = tok:gsub("%s+", " "):match("^%s*(.-)%s*$")
+                        local tl = t:lower()
+                        if t ~= "" and tl ~= "undetermined" and tl ~= "unknown" and tl ~= "n/a" and not seen_l[tl] then
+                            seen_l[tl] = true
+                            table.insert(parts, t)
+                        end
+                    end
+                    if #parts > 0 then
+                        lang = table.concat(parts, ", ")
+                    end
+                end
             end
 
             local pages = nil
@@ -387,6 +419,84 @@ function Scraper.parseAnnasHtml(html, base_url)
     return results
 end
 
+local function _parse_year_num(y)
+    if y == nil then return nil end
+    local num = tonumber(tostring(y):match("(%d%d%d%d)"))
+    if num and num > 0 then return num end
+    return nil
+end
+
+local function _parse_size_bytes(sz)
+    if type(sz) == "number" then return sz end
+    if type(sz) ~= "string" or sz == "" or sz == "N/A" then return nil end
+    local num = tonumber(sz:match("([%d%.]+)"))
+    if not num then return nil end
+    local low = sz:lower()
+    if low:find("gb", 1, true) then
+        return num * 1024 * 1024 * 1024
+    elseif low:find("mb", 1, true) then
+        return num * 1024 * 1024
+    elseif low:find("kb", 1, true) then
+        return num * 1024
+    end
+    return num
+end
+
+function Scraper.sortResults(results, order_val)
+    if type(results) ~= "table" or #results <= 1 or not order_val or order_val == "" then
+        return results
+    end
+    if order_val == "random" then
+        for i = #results, 2, -1 do
+            local j = math.random(i)
+            results[i], results[j] = results[j], results[i]
+        end
+        return results
+    end
+
+    local indexed = {}
+    for idx, item in ipairs(results) do
+        indexed[idx] = { idx = idx, item = item }
+    end
+
+    if order_val == "newest" then
+        table.sort(indexed, function(a, b)
+            local ya = _parse_year_num(a.item.year) or -1
+            local yb = _parse_year_num(b.item.year) or -1
+            if ya ~= yb then return ya > yb end
+            return a.idx < b.idx
+        end)
+    elseif order_val == "oldest" then
+        table.sort(indexed, function(a, b)
+            local ya = _parse_year_num(a.item.year) or 999999
+            local yb = _parse_year_num(b.item.year) or 999999
+            if ya ~= yb then return ya < yb end
+            return a.idx < b.idx
+        end)
+    elseif order_val == "largest" then
+        table.sort(indexed, function(a, b)
+            local sa = _parse_size_bytes(a.item.size) or -1
+            local sb = _parse_size_bytes(b.item.size) or -1
+            if sa ~= sb then return sa > sb end
+            return a.idx < b.idx
+        end)
+    elseif order_val == "smallest" then
+        table.sort(indexed, function(a, b)
+            local sa = _parse_size_bytes(a.item.size) or 999999999999
+            local sb = _parse_size_bytes(b.item.size) or 999999999999
+            if sa ~= sb then return sa < sb end
+            return a.idx < b.idx
+        end)
+    else
+        return results
+    end
+
+    for idx, entry in ipairs(indexed) do
+        results[idx] = entry.item
+    end
+    return results
+end
+
 function Scraper.search(query, options)
     local page_num = tonumber((type(options) == "table" and options.page) or 1) or 1
     if page_num > 1 then
@@ -409,6 +519,17 @@ function Scraper.search(query, options)
         local ok, Config = pcall(require, "annas.config")
         if ok and Config and Config.getSearchLanguages then
             languages = Config.getSearchLanguages()
+        end
+    end
+
+    local order_val = (type(options) == "table" and options.order)
+    if not order_val or order_val == "" then
+        local ok, Config = pcall(require, "annas.config")
+        if ok and Config and Config.getSearchOrder then
+            local ord_tbl = Config.getSearchOrder()
+            if type(ord_tbl) == "table" and ord_tbl[1] then
+                order_val = ord_tbl[1]
+            end
         end
     end
 
@@ -454,7 +575,7 @@ function Scraper.search(query, options)
         end
         local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
         local cmd = string.format(
-            "curl -L -sS --max-time 8 %s %s -A %s -- %s 2>&1",
+            "curl -L -sS --max-time 20 %s %s -A %s -- %s 2>&1",
             curl_ca_flag(),
             extra_header,
             shell_quote(USER_AGENT),
@@ -470,7 +591,7 @@ function Scraper.search(query, options)
             local ok, payload = pcall(json.decode, raw)
             if ok and type(payload) == "table" and payload.results and #payload.results > 0 then
                 logger.info(string.format("AnnasFetch: Server search found %d hits for '%s' (category=%s)", #payload.results, query, category))
-                return payload.results
+                return Scraper.sortResults(payload.results, order_val)
             end
         end
     end
@@ -548,7 +669,7 @@ function Scraper.search(query, options)
             end
             if #combined > 0 then
                 logger.info("AnnasFetch: Found " .. #combined .. " language-matched hits via Libgen gmode mirror " .. base_url)
-                return combined
+                return Scraper.sortResults(combined, order_val)
             end
         end
 
@@ -562,13 +683,13 @@ function Scraper.search(query, options)
                 filter_and_dedup_hits(Scraper.parseLibgenHtml(html, base_url), seen, combined)
                 if #combined > 0 and (not languages or #languages == 0) then
                     logger.info("AnnasFetch: Found " .. #combined .. " hits via Libgen mirror " .. base_url .. " (" .. tp .. ")")
-                    return combined
+                    return Scraper.sortResults(combined, order_val)
                 end
             end
         end
         if #combined > 0 then
             logger.info("AnnasFetch: Found " .. #combined .. " language-matched hits via Libgen mirror " .. base_url)
-            return combined
+            return Scraper.sortResults(combined, order_val)
         end
     end
 
@@ -615,7 +736,7 @@ function Scraper.search(query, options)
         local hits = Scraper.parseAnnasHtml(html, base_url)
         if #hits > 0 then
             logger.info("AnnasFetch: Found " .. #hits .. " hits via Anna mirror " .. base_url)
-            return hits
+            return Scraper.sortResults(hits, order_val)
         end
     end
 

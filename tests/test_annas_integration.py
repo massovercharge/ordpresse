@@ -97,7 +97,7 @@ def test_api_store_download_annas_fetch():
     assert res.status_code == 200
     assert res.headers["content-type"] == "application/zip"
     assert res.headers["x-plugin-id"] == "annas-fetch"
-    assert res.headers["x-plugin-version"] == "1.2.13-ordpresse"
+    assert res.headers["x-plugin-version"] == "1.2.14-ordpresse"
     assert 'filename="annas-fetch.koplugin.zip"' in res.headers["content-disposition"]
 
     with zipfile.ZipFile(io.BytesIO(res.content), "r") as zf:
@@ -108,7 +108,7 @@ def test_api_store_download_annas_fetch():
         assert "annas-fetch.koplugin/src/scraper.lua" in names
 
         meta = zf.read("annas-fetch.koplugin/_meta.lua").decode("utf-8")
-        assert "1.2.13-ordpresse" in meta
+        assert "1.2.14-ordpresse" in meta
         ota = zf.read("annas-fetch.koplugin/annas/ota.lua").decode("utf-8")
         assert 'normalized_path:match("plugins/annas%-fetch%.koplugin$")' in ota
         scraper = zf.read("annas-fetch.koplugin/src/scraper.lua").decode("utf-8")
@@ -542,6 +542,146 @@ def test_api_annas_download_forwards_content_length_and_skips_truncated_archive(
     books_dir = get_books_dir()
     assert not any(trunc_md5 in p.name for p in books_dir.iterdir())
     assert not (books_dir / "Truncated_Book.epub").exists()
+
+
+def test_mirror_prober_cleans_libgen_author_roles_and_undetermined_lang(monkeypatch):
+    prober = MirrorProberService(ttl_seconds=3600, timeout=1.0)
+    prober._cache = {
+        "status": "ok",
+        "updated_at": 9999999999,
+        "ttl_seconds": 3600,
+        "sources": {"libgen": [{"url": "https://libgen.li", "latency_ms": 20, "healthy": True}], "annas": []},
+        "flat_mirrors": {"libgen": ["https://libgen.li"], "annas": []},
+    }
+    prober._last_updated = 9999999999
+
+    sample_html = """
+    <table id="tablelibgen">
+      <tr><th>Title</th><th>Author</th><th>Publisher</th><th>Year</th><th>Lang</th><th>Pages</th><th>Size</th><th>Ext</th><th>Mirrors</th></tr>
+      <tr>
+        <td><a title="Add/Edit<br>sebastian.klein.danmarks.skurke.og.helte.dagmar.overbye.2024.danish.retail.epub" href="edition.php?id=208822301">Danmarks skurke og helte - Dagmar Overbye</a></td>
+        <td>Klein, Sebastian(aut); , Jan Solheim(ill); , Stefan Weinreich Mortensen(ccp)</td>
+        <td>Alinea</td>
+        <td>2024</td>
+        <td>Undetermined;Danish</td>
+        <td>48</td>
+        <td>18 MB</td>
+        <td>epub</td>
+        <td><a href="ads.php?md5=8d58a8272970df9903a254ca54ec9301">get</a></td>
+      </tr>
+    </table>
+    """
+
+    async def mock_get(self, url: str, **kwargs):
+        return httpx.Response(200, text=sample_html)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+
+    res = asyncio.run(prober.search_books("dagmar overbye", category="fiction"))
+    assert res["count"] == 1
+    hit = res["results"][0]
+    assert hit["title"] == "Danmarks skurke og helte - Dagmar Overbye"
+    assert hit["author"] == "Klein, Sebastian; Jan Solheim; Stefan Weinreich Mortensen"
+    assert hit["language"] == "Danish"
+    assert hit["lang"] == "Danish"
+
+
+def test_luajit21_libgen_tooltip_parsing_sorting_and_menu_layout(tmp_path):
+    from pathlib import Path
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "test_lua_vm_v160", Path(__file__).parent / "test_lua_vm_v160.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    env = mod.KOReaderTestEnv(tmp_path)
+    lua = env.lua
+    lua.execute(
+        r"""
+        package.path = "src/ordpresse/vendor/annas-fetch.koplugin/?.lua;src/ordpresse/vendor/annas-fetch.koplugin/annas/?.lua;" .. package.path
+        local Scraper = dofile("src/ordpresse/vendor/annas-fetch.koplugin/src/scraper.lua")
+
+        -- Tooltip containing <br> and filename must NOT leak into title
+        local tooltip_html = [[
+        <table id="tablelibgen">
+          <tr>
+            <td><a title="Add/Edit<br>sebastian.klein.danmarks.skurke.og.helte.tordenskjold.2024.danish.retail.epub.ebook-decipher" href="edition.php?id=208822311">Danmarks skurke og helte - Tordenskjold<i></i></a></td>
+            <td>Klein, Sebastian(aut); , Jan Solheim(ill); , Stefan Weinreich Mortensen(ccp); , Lise Bruun(edt)</td>
+            <td>Alinea</td>
+            <td>2024</td>
+            <td>Undetermined;Danish</td>
+            <td>0</td>
+            <td>19 MB</td>
+            <td>epub</td>
+            <td><a href="ads.php?md5=8d58a8272970df9903a254ca54ec9300">get</a></td>
+          </tr>
+        </table>
+        ]]
+        local parsed = Scraper.parseLibgenHtml(tooltip_html, "https://libgen.li")
+        assert(#parsed == 1)
+        assert(parsed[1].title == "Danmarks skurke og helte - Tordenskjold", "Got dirty title: " .. parsed[1].title)
+        assert(not parsed[1].title:find("href=", 1, true))
+        assert(not parsed[1].title:find("decipher", 1, true))
+        assert(parsed[1].author == "Klein, Sebastian; Jan Solheim; Stefan Weinreich Mortensen; Lise Bruun", "Got author: " .. parsed[1].author)
+        assert(parsed[1].lang == "Danish", "Got lang: " .. tostring(parsed[1].lang))
+
+        -- Sort results verification
+        local sample_list = {
+            { title = "B", year = "2024", size = "19 MB" },
+            { title = "A", year = "2020", size = "400 KB" },
+            { title = "C", year = "2025", size = "28 MB" },
+        }
+        Scraper.sortResults(sample_list, "oldest")
+        assert(sample_list[1].title == "A" and sample_list[3].title == "C")
+        Scraper.sortResults(sample_list, "newest")
+        assert(sample_list[1].title == "C" and sample_list[3].title == "A")
+        Scraper.sortResults(sample_list, "largest")
+        assert(sample_list[1].title == "C" and sample_list[3].title == "A")
+        Scraper.sortResults(sample_list, "smallest")
+        assert(sample_list[1].title == "A" and sample_list[3].title == "C")
+
+        -- UI 2-line + mandatory_dim layout verification
+        local u = require("util")
+        u.htmlEntitiesToUtf8 = u.htmlEntitiesToUtf8 or function(s) return s end
+        u.trim = u.trim or function(s) return tostring(s or ""):match("^%s*(.-)%s*$") end
+        package.loaded["annas.gettext"] = function(s) return s end
+        package.loaded["annas.config"] = {
+            getSearchExtensions = function() return {} end,
+            getSearchOrderName = function() return "Oldest" end,
+        }
+        package.loaded["annas.api"] = {}
+        package.loaded["annas.ota"] = {}
+        package.loaded["annas.async_helper"] = { run = function() end }
+        package.loaded["ui/downloadmgr"] = {}
+        package.loaded["ui/widget/infomessage"] = { new = function(_, o) return o end }
+        package.loaded["ui/widget/confirmbox"] = { new = function(_, o) return o end }
+        package.loaded["ui/widget/textviewer"] = { new = function(_, o) return o end }
+        package.loaded["ui/widget/inputdialog"] = { new = function(_, o) return o end }
+        package.loaded["ui/widget/buttondialog"] = { new = function(_, o) return o end }
+        package.loaded["annas.menu"] = { new = function(_, o) return o end }
+
+        local Ui = dofile("src/ordpresse/vendor/annas-fetch.koplugin/annas/ui.lua")
+        local item1 = Ui.createBookMenuItem({
+            title = "Danmarks skurke og helte - Tordenskjold",
+            author = "Klein, Sebastian",
+            year = "2024",
+            language = "Undetermined;Danish",
+            format = "epub",
+            size = "19 MB",
+        }, { ui = {} })
+        assert(item1.text == "Danmarks skurke og helte - Tordenskjold\nSebastian Klein \u{00B7} 2024 \u{00B7} Danish", "Got item1.text: " .. item1.text)
+        assert(item1.mandatory == "EPUB \u{00B7} 19 MB", "Got item1.mandatory: " .. tostring(item1.mandatory))
+        assert(item1.mandatory_dim == true)
+
+        -- Multi-author truncation (>2 authors)
+        local item_multi = Ui.createBookMenuItem(parsed[1], { ui = {} })
+        assert(item_multi.text:find("Sebastian Klein, Jan Solheim (+2)", 1, true) ~= nil, "Got multi text: " .. item_multi.text)
+        """
+    )
+
 
 
 

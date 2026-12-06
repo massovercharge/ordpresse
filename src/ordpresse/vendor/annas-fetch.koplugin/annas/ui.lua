@@ -631,41 +631,126 @@ local function _mergeEnrichedMetadata(book, payload)
     return book
 end
 
-function Ui.createBookMenuItem(book_data, parent_annas_instance)
-    local year_str = (book_data.year and book_data.year ~= "N/A" and tostring(book_data.year) ~= "0" and book_data.year ~= "") and (" (" .. book_data.year .. ")") or ""
-    local title_for_html = (type(book_data.title) == "string" and book_data.title) or T("Unknown Title")
-    local title = util.htmlEntitiesToUtf8(title_for_html)
-    local author_for_html = (type(book_data.author) == "string" and book_data.author) or T("Unknown Author")
-    local author = util.htmlEntitiesToUtf8(author_for_html)
-    local combined_text = string.format("%s by %s%s", title, author, year_str)
-
-    local additional_info_parts = {}
-    local selected_extensions = Config.getSearchExtensions()
-
-    if book_data.format and book_data.format ~= "N/A" then
-        if #selected_extensions ~= 1 then
-            table.insert(additional_info_parts, book_data.format)
+local function _formatAuthorForDisplay(raw_author)
+    if type(raw_author) ~= "string" then
+        return ""
+    end
+    local cleaned = util.htmlEntitiesToUtf8(raw_author)
+    cleaned = cleaned:gsub("%s*%([^)]*%)", function(paren)
+        local pl = paren:lower()
+        if pl:find("author", 1, true) or pl:find("auth.", 1, true)
+            or pl:match("^%s*%(%s*aut%s*%)") or pl:match("^%s*%(%s*ill%s*%)")
+            or pl:match("^%s*%(%s*ccp%s*%)") or pl:match("^%s*%(%s*edt%s*%)")
+            or pl:match("^%s*%(%s*trl%s*%)") or pl:match("^%s*%(%s*ed%.?%s*%)")
+            or pl:find("editor", 1, true) or pl:find("translator", 1, true) then
+            return ""
         end
+        return paren
+    end)
+    cleaned = cleaned:gsub("%s*;%s*,%s*", "; "):gsub("%s*,%s*;%s*", "; ")
+
+    local authors = {}
+    local seen = {}
+    for tok in string.gmatch(cleaned, "[^;]+") do
+        local a = tok:gsub("%s+", " "):match("^%s*[,;%s]*(.-)[,;%s]*$") or ""
+        if a ~= "" and a:lower() ~= "unknown author" then
+            local last, first = a:match("^([^,]+),%s*([^,]+)$")
+            if last and first and not last:find("%d") then
+                a = first .. " " .. last
+            end
+            local al = a:lower()
+            if not seen[al] then
+                seen[al] = true
+                table.insert(authors, a)
+            end
+        end
+    end
+
+    if #authors == 0 then
+        return T("Unknown Author")
+    end
+    local out
+    if #authors > 2 then
+        out = string.format("%s, %s (+%d)", authors[1], authors[2], #authors - 2)
+    else
+        out = table.concat(authors, ", ")
+    end
+    if #out > 48 then
+        out = out:sub(1, 45) .. "..."
+    end
+    return out
+end
+
+local function _formatLanguageForDisplay(raw_lang)
+    if type(raw_lang) ~= "string" or raw_lang == "" or raw_lang == "N/A" then
+        return ""
+    end
+    local parts = {}
+    local seen = {}
+    for tok in string.gmatch(raw_lang, "[^;,]+") do
+        local t = tok:gsub("%s+", " "):match("^%s*(.-)%s*$")
+        local tl = t:lower()
+        if t ~= "" and tl ~= "undetermined" and tl ~= "unknown" and tl ~= "n/a" and not seen[tl] then
+            seen[tl] = true
+            table.insert(parts, t)
+        end
+    end
+    return table.concat(parts, ", ")
+end
+
+local function _formatBookMenuFields(book_data)
+    local title_for_html = (type(book_data.title) == "string" and book_data.title) or T("Unknown Title")
+    local title = util.htmlEntitiesToUtf8(title_for_html):gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
+    if title == "" then
+        title = T("Unknown Title")
+    end
+
+    local line2_parts = {}
+    local author_disp = _formatAuthorForDisplay(book_data.author)
+    if author_disp ~= "" then
+        table.insert(line2_parts, author_disp)
+    end
+    if book_data.year and book_data.year ~= "N/A" and tostring(book_data.year) ~= "0" and tostring(book_data.year) ~= "" then
+        table.insert(line2_parts, tostring(book_data.year))
+    end
+    local lang_disp = _formatLanguageForDisplay(book_data.language or book_data.lang)
+    if lang_disp ~= "" then
+        table.insert(line2_parts, lang_disp)
+    end
+
+    local line2 = table.concat(line2_parts, " \u{00B7} ")
+    local combined_text = (line2 ~= "") and (title .. "\n" .. line2) or title
+
+    local right_parts = {}
+    local selected_extensions = Config.getSearchExtensions()
+    if book_data.format and book_data.format ~= "N/A" and book_data.format ~= "" then
+        if #selected_extensions ~= 1 then
+            table.insert(right_parts, tostring(book_data.format):upper())
+        end
+    end
+    if book_data.size and book_data.size ~= "N/A" and book_data.size ~= "" then
+        table.insert(right_parts, tostring(book_data.size))
     end
     local pages_str = _cleanPages(book_data.pages)
     if pages_str then
         local prefix = book_data.pages_estimated and "~" or ""
-        table.insert(additional_info_parts, prefix .. pages_str .. " " .. T("p."))
+        table.insert(right_parts, prefix .. pages_str .. " " .. T("p."))
     end
-    local lang_val = book_data.language or book_data.lang
-    if lang_val and lang_val ~= "N/A" and lang_val ~= "" then
-        table.insert(additional_info_parts, lang_val)
+    if book_data.rating and book_data.rating ~= "N/A" and book_data.rating ~= "" then
+        table.insert(right_parts, tostring(book_data.rating))
     end
-    if book_data.size and book_data.size ~= "N/A" then table.insert(additional_info_parts, book_data.size) end
-    if book_data.rating and book_data.rating ~= "N/A" then table.insert(additional_info_parts, _colon_concat(T("Rating"), book_data.rating)) end
 
-    if #additional_info_parts > 0 then
-        combined_text = combined_text .. " | " .. table.concat(additional_info_parts, " | ")
-    end
+    return combined_text, table.concat(right_parts, " \u{00B7} ")
+end
+
+function Ui.createBookMenuItem(book_data, parent_annas_instance)
+    local combined_text, mandatory_text = _formatBookMenuFields(book_data)
 
     local menu_item
     menu_item = {
         text = combined_text,
+        mandatory = mandatory_text,
+        mandatory_dim = true,
         callback = function()
             Ui.openBookDetails(parent_annas_instance, book_data, menu_item)
         end,
@@ -696,6 +781,7 @@ function Ui.openBookDetails(parent_annas, book_data, menu_item_ref)
             if menu_item_ref and parent_annas and parent_annas.active_results_menu then
                 local updated_item = Ui.createBookMenuItem(book_data, parent_annas)
                 menu_item_ref.text = updated_item.text
+                menu_item_ref.mandatory = updated_item.mandatory
                 if parent_annas.active_results_menu.updateItems then
                     parent_annas.active_results_menu:updateItems(nil, true)
                 end
@@ -717,12 +803,13 @@ function Ui.createSearchResultsMenu(parent_ui_ref, query_string, initial_menu_it
         subtitle = string.format("%s: %s", T("Sort by"), search_order_name),
         item_table = initial_menu_items,
         parent = parent_ui_ref,
-        items_per_page = 10,
+        items_per_page = 8,
         show_captions = true,
         onGotoPage = on_goto_page_handler,
         is_popout = false,
         is_borderless = true,
         title_bar_fm_style = true,
+        multilines_forced = true,
         multilines_show_more_text = true
     }
     _showAndTrackDialog(menu)

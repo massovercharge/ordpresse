@@ -83,6 +83,43 @@ LIBGEN_LANG_CODES: dict[str, str] = {
 }
 
 
+_LIBGEN_ROLE_TAG_RE = re.compile(
+    r"\s*\((?:author|auth\.|aut|ill|ccp|edt|trl|ed\.|editor|translator)\)",
+    re.IGNORECASE,
+)
+
+
+def _clean_libgen_author(raw: str) -> str:
+    """Strip Libgen contributor role tags and messy '; ,' separators while preserving 'Last, First'."""
+    text = str(raw or "").strip()
+    if not text:
+        return "Unknown Author"
+    text = _LIBGEN_ROLE_TAG_RE.sub("", text)
+    text = re.sub(r"\s*;\s*,\s*", "; ", text)
+    text = re.sub(r"\s*,\s*;\s*", "; ", text)
+    text = re.sub(r"(?:\s*;\s*)+", "; ", text)
+    text = re.sub(r"\s+", " ", text).strip(" ;,")
+    return text or "Unknown Author"
+
+
+def _clean_libgen_language(raw: str) -> str:
+    """Strip 'Undetermined'/'Unknown' noise from Libgen language strings."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for token in re.split(r"[;,]+", text):
+        cleaned = re.sub(r"\s+", " ", token).strip()
+        if not cleaned or cleaned.lower() in ("undetermined", "unknown", "n/a"):
+            continue
+        low = cleaned.lower()
+        if low not in seen:
+            seen.add(low)
+            parts.append(cleaned)
+    return ", ".join(parts)
+
+
 class MirrorProberService:
     def __init__(self, ttl_seconds: int = 3600, timeout: float = 3.5) -> None:
         self.ttl_seconds = ttl_seconds
@@ -306,13 +343,13 @@ class MirrorProberService:
 
             isbn = extract_isbn_from_text(tds[0].get_text(" ", strip=True))
 
-            author = tds[1].get_text(strip=True) if len(tds) > 1 else "Unknown Author"
-            author = re.sub(r"\s*\((?:Author|author|auth\.)\)", "", author).strip()
-            author = re.sub(r"\s+", " ", author).strip()
+            raw_author = tds[1].get_text(strip=True) if len(tds) > 1 else "Unknown Author"
+            author = _clean_libgen_author(raw_author)
 
             publisher = tds[2].get_text(strip=True) if len(tds) > 2 else ""
             year = tds[3].get_text(strip=True) if len(tds) > 3 else ""
-            lang = tds[4].get_text(strip=True) if len(tds) > 4 else ""
+            raw_lang = tds[4].get_text(strip=True) if len(tds) > 4 else ""
+            lang = _clean_libgen_language(raw_lang)
             raw_pages = tds[5].get_text(strip=True) if len(tds) > 5 else ""
             parsed_pages = normalize_pages(raw_pages)
             pages: int | str = parsed_pages if parsed_pages > 0 else ""
@@ -393,6 +430,23 @@ class MirrorProberService:
             headers={"User-Agent": BROWSER_UA},
             verify=True,
         ) as client:
+            async def _fetch_and_parse(urls: list[str], base_url: str) -> None:
+                responses = await asyncio.gather(
+                    *(
+                        self._fetch_bounded(
+                            client, s_url, follow_redirects=True, max_bytes=MAX_PAGE_BYTES
+                        )
+                        for s_url in urls
+                    ),
+                    return_exceptions=True,
+                )
+                for resp_item in responses:
+                    if isinstance(resp_item, Exception) or not isinstance(resp_item, tuple):
+                        continue
+                    status_code, _, _, _, page_text = resp_item
+                    if status_code == 200 and "<tr" in page_text:
+                        self._parse_libgen_table(page_text, base_url, results)
+
             for base_url in libgen_mirrors:
                 if lang_codes:
                     gmode_urls = [
@@ -400,35 +454,22 @@ class MirrorProberService:
                         for code in lang_codes
                         for tp in topic_params
                     ]
-                    for s_url in gmode_urls:
-                        try:
-                            status_code, _, _, _, page_text = await self._fetch_bounded(
-                                client, s_url, follow_redirects=True, max_bytes=MAX_PAGE_BYTES
-                            )
-                            if status_code == 200 and "<tr" in page_text:
-                                self._parse_libgen_table(page_text, base_url, results)
-                            if len(results) >= 50:
-                                break
-                        except Exception:
-                            continue
+                    await _fetch_and_parse(gmode_urls, base_url)
 
                 if not results:
                     encoded_q = urllib.parse.quote_plus(cleaned_query)
-                    search_urls: list[str] = []
-                    for tp in topic_params:
-                        search_urls.append(f"{base_url}/index.php?req={encoded_q}&columns[]=t&columns[]=a&{tp}&res=50")
-                        search_urls.append(f"{base_url}/index.php?req={encoded_q}&{tp}&res=50")
-                    for s_url in search_urls:
-                        try:
-                            status_code, _, _, _, page_text = await self._fetch_bounded(
-                                client, s_url, follow_redirects=True, max_bytes=MAX_PAGE_BYTES
-                            )
-                            if status_code == 200 and "<tr" in page_text:
-                                self._parse_libgen_table(page_text, base_url, results)
-                            if len(results) >= 30:
-                                break
-                        except Exception:
-                            continue
+                    primary_urls = [
+                        f"{base_url}/index.php?req={encoded_q}&columns[]=t&columns[]=a&{tp}&res=50"
+                        for tp in topic_params
+                    ]
+                    await _fetch_and_parse(primary_urls, base_url)
+
+                    if not results:
+                        broad_urls = [
+                            f"{base_url}/index.php?req={encoded_q}&{tp}&res=50"
+                            for tp in topic_params
+                        ]
+                        await _fetch_and_parse(broad_urls, base_url)
                 if results:
                     break
 

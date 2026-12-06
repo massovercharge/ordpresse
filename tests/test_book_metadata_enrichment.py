@@ -492,8 +492,12 @@ def test_luajit21_annas_fetch_metadata_parsing_and_ui_details(tmp_path):
             _metadata_sources = {"google_books"},
         }
         local item = Ui.createBookMenuItem(book, { ui = {} })
-        assert(item.text:find("~280 p.", 1, true) ~= nil, "Expected ~280 p. in: " .. item.text)
+        assert(item.text:find("Frankenstein\nMary Shelley", 1, true) ~= nil, "Expected 2-line title/author in: " .. item.text)
+        assert(item.text:find("2003", 1, true) ~= nil)
         assert(item.text:find("English", 1, true) ~= nil)
+        assert(item.mandatory_dim == true)
+        assert(item.mandatory:find("EPUB", 1, true) ~= nil)
+        assert(item.mandatory:find("~280 p.", 1, true) ~= nil, "Expected ~280 p. in mandatory: " .. tostring(item.mandatory))
 
         Ui.showBookDetails({ ui = {} }, book)
         local texts = {}

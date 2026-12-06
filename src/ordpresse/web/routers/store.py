@@ -103,7 +103,7 @@ async def get_store_book_cover_admin(
 def download_annas_fetch_admin():
     """Direct web browser download of curated annas-fetch.koplugin.zip."""
     plugin = get_plugin_by_id("annas-fetch")
-    plugin_version = plugin.version if plugin else "1.2.13-ordpresse"
+    plugin_version = plugin.version if plugin else "1.2.14-ordpresse"
     try:
         zip_bytes = build_annas_fetch_zip()
     except FileNotFoundError as exc:
