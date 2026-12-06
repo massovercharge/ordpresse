@@ -423,6 +423,7 @@ window.deleteArchivedBook = async function (md5, title) {
 function initStore() {
     const refreshMirrorsBtn = document.getElementById('refresh-mirrors-btn');
     const refreshBooksBtn = document.getElementById('refresh-books-btn');
+    const normalizeBooksBtn = document.getElementById('normalize-books-btn');
     const bookSearchSubmitBtn = document.getElementById('book-search-submit-btn');
     const bookSearchInput = document.getElementById('book-search-input');
     const opdsApiKeyInput = document.getElementById('opds-api-key-input');
@@ -436,6 +437,31 @@ function initStore() {
 
     if (refreshBooksBtn) {
         refreshBooksBtn.addEventListener('click', () => loadBooksArchive());
+    }
+
+    if (normalizeBooksBtn) {
+        normalizeBooksBtn.addEventListener('click', async () => {
+            const origHtml = normalizeBooksBtn.innerHTML;
+            normalizeBooksBtn.disabled = true;
+            normalizeBooksBtn.innerHTML = '<span>⏳</span> <span>Normaliserer...</span>';
+            try {
+                const res = await fetch('/api/books/normalize', { method: 'POST' });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+                await loadBooksArchive();
+                const updated = data.updated || 0;
+                normalizeBooksBtn.innerHTML = updated > 0
+                    ? `<span>✓</span> <span>Rettede ${updated} bøger</span>`
+                    : '<span>✓</span> <span>Alle er rene</span>';
+            } catch (err) {
+                normalizeBooksBtn.innerHTML = `<span>⚠️</span> <span>${escapeHtml(err.message)}</span>`;
+            } finally {
+                normalizeBooksBtn.disabled = false;
+                setTimeout(() => {
+                    normalizeBooksBtn.innerHTML = origHtml;
+                }, 3000);
+            }
+        });
     }
 
     if (bookSearchSubmitBtn && bookSearchInput) {

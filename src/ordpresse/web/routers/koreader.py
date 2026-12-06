@@ -18,7 +18,12 @@ from pydantic import BaseModel, Field
 from ordpresse.db import Database
 from ordpresse.net_security import SSRFError, validate_outbound_url
 from ordpresse.services.epub_laundry import LaundryOptions
-from ordpresse.services.opds_service import canonical_filename, get_books_dir
+from ordpresse.services.opds_service import (
+    canonical_filename,
+    get_books_dir,
+    normalize_author_name,
+    normalize_book_title,
+)
 from ordpresse.web.auth import extract_request_api_key, get_client_ip, verify_api_key
 from ordpresse.web.lookup_service import perform_koreader_lookup
 from ordpresse.web.plugin_store import (
@@ -171,10 +176,20 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
         media_type_for_ext = "application/epub+zip" if ext == "epub" else "application/octet-stream"
         target_path = books_dir / fn
         if target_path.is_file():
+            hit_title = normalize_book_title(raw_title or Path(fn).stem)
+            hit_author = normalize_author_name(raw_author)
+            if ext == "epub":
+                from ordpresse.web.routers.books import extract_epub_metadata
+
+                opf_t, opf_a = extract_epub_metadata(target_path.read_bytes(), fallback_filename=fn)
+                if opf_t != "Ukendt titel":
+                    hit_title = opf_t
+                if opf_a != "Ukendt forfatter":
+                    hit_author = opf_a
             db.save_downloaded_book(
                 md5=md5,
-                title=raw_title or Path(fn).stem.replace("_", " "),
-                author=raw_author or "Ukendt",
+                title=hit_title,
+                author=hit_author,
                 filename=fn,
                 size_bytes=target_path.stat().st_size,
                 format=ext,
@@ -263,24 +278,51 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
                         if not archive_ok:
                             logger.warning(f"Afbrudt/ugyldig ZIP for {fn} ({total_bytes} bytes), arkiveres ikke.")
                         else:
+                            final_title = normalize_book_title(raw_title or Path(fn).stem)
+                            final_author = normalize_author_name(raw_author)
+                            final_fn = fn
                             if ext == "epub":
+                                from ordpresse.web.routers.books import extract_epub_metadata
+
+                                final_epub_bytes = temp_part.read_bytes()
+                                epub_raw = final_epub_bytes
                                 try:
-                                    epub_raw = temp_part.read_bytes()
                                     wash_res = await laundry_service.process_epub(
                                         epub_raw, LaundryOptions(heal_ocr_paragraphs=False)
                                     )
-                                    temp_part.write_bytes(wash_res.epub_bytes)
-                                    total_bytes = len(wash_res.epub_bytes)
+                                    final_epub_bytes = wash_res.epub_bytes
+                                    temp_part.write_bytes(final_epub_bytes)
+                                    total_bytes = len(final_epub_bytes)
                                 except Exception as e:
                                     logger.warning(f"Standard bogvask i download fejlede: {e}")
+                                opf_title, opf_author = extract_epub_metadata(final_epub_bytes, fallback_filename=fn)
+                                if opf_title != "Ukendt titel":
+                                    final_title = opf_title
+                                if opf_author != "Ukendt forfatter":
+                                    final_author = opf_author
+                                author_for_fn = (
+                                    ""
+                                    if final_author in ("Ukendt", "Ukendt forfatter")
+                                    else final_author
+                                )
+                                final_fn = canonical_filename(final_title, author_for_fn, ext)
+                                if (books_dir / final_fn).exists():
+                                    existing_conflict = any(
+                                        str(b.get("filename") or "") == final_fn
+                                        and str(b.get("md5") or "").lower() != md5
+                                        for b in db.list_downloaded_books()
+                                    )
+                                    if existing_conflict:
+                                        final_fn = f"{Path(final_fn).stem}_{md5[:8]}.{ext}"
+                            final_target = books_dir / final_fn
                             if (not is_archive_fmt) or zipfile.is_zipfile(temp_part):
-                                os.replace(temp_part, target_path)
+                                os.replace(temp_part, final_target)
                                 committed = True
                                 db.save_downloaded_book(
                                     md5=md5,
-                                    title=raw_title or Path(fn).stem.replace("_", " "),
-                                    author=raw_author or "Ukendt",
-                                    filename=fn,
+                                    title=final_title,
+                                    author=final_author,
+                                    filename=final_fn,
                                     size_bytes=total_bytes,
                                     format=ext,
                                 )

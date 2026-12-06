@@ -28,6 +28,38 @@ def get_articles_dir() -> Path:
 
 
 _XML_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_AUTHOR_ROLE_RE = re.compile(
+    r"\s*\((?:aut|ill|ccp|edt|trl|author|illustrator)\)",
+    re.IGNORECASE,
+)
+_GENERATIONAL_SUFFIXES = {"jr.", "jr", "sr.", "sr", "ii", "iii", "iv"}
+
+
+def normalize_book_title(title: str) -> str:
+    """Clean underscores and excessive whitespace from a book title."""
+    cleaned = re.sub(r"\s+", " ", (title or "").replace("_", " ")).strip()
+    return cleaned or "Ukendt titel"
+
+
+def normalize_author_name(author: str) -> str:
+    """Normalize author name: clean underscores/roles and flip single 'Last, First'."""
+    cleaned = _AUTHOR_ROLE_RE.sub("", (author or "").replace("_", " "))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(",;").strip()
+    if not cleaned or cleaned.lower() in (
+        "ukendt",
+        "unknown",
+        "ukendt forfatter",
+        "unknown author",
+    ):
+        return "Ukendt forfatter"
+
+    lowered = cleaned.lower()
+    if ";" not in cleaned and "&" not in cleaned and " og " not in lowered and cleaned.count(",") == 1:
+        last_part, first_part = [p.strip() for p in cleaned.split(",", 1)]
+        if last_part and first_part and first_part.lower() not in _GENERATIONAL_SUFFIXES:
+            cleaned = f"{first_part} {last_part}"
+
+    return cleaned
 
 
 def _xml_clean(val: Any) -> str:
@@ -86,13 +118,30 @@ def generate_opds_feed(
     self_href = _xml_clean(f"{clean_base}/opds{key_qs}")
     articles_href = _xml_clean(f"{clean_base}/opds/articles{key_qs}")
 
+    formats_by_key: dict[tuple[str, str], set[str]] = {}
+    for b in books:
+        key = (
+            str(b.get("title") or "").strip().lower(),
+            str(b.get("author") or "").strip().lower(),
+        )
+        fmt_val = str(b.get("format") or "epub").strip().lower()
+        formats_by_key.setdefault(key, set()).add(fmt_val)
+
     entries_xml = []
     for b in books:
         raw_md5 = str(b.get("md5", "") or "")
         md5 = _xml_clean(raw_md5)
-        title = _xml_clean(b.get("title", "Ukendt titel"))
-        author = _xml_clean(b.get("author", "Ukendt forfatter"))
-        fmt = str(b.get("format", "epub") or "epub").lower()
+        raw_title = str(b.get("title") or "Ukendt titel").strip()
+        raw_author = str(b.get("author") or "Ukendt forfatter").strip()
+        fmt = str(b.get("format", "epub") or "epub").strip().lower()
+        key = (raw_title.lower(), raw_author.lower())
+        tag = f"[{fmt.upper()}]"
+        if (fmt != "epub" or len(formats_by_key.get(key, set())) > 1) and not raw_title.upper().startswith(tag):
+            display_title = f"{tag} {raw_title}"
+        else:
+            display_title = raw_title
+        title = _xml_clean(display_title)
+        author = _xml_clean(raw_author)
         size_str = format_size_human(b.get("size_bytes", 0))
 
         _mime_map = {
@@ -110,7 +159,7 @@ def generate_opds_feed(
             book_date += "Z"
         book_date_clean = _xml_clean(book_date)
 
-        summary = _xml_clean(f"{b.get('title', '')} af {b.get('author', '')} ({fmt.upper()} - {size_str})")
+        summary = _xml_clean(f"{raw_title} af {b.get('author', '')} ({fmt.upper()} - {size_str})")
 
         entry = f"""  <entry>
     <title>{title}</title>

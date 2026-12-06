@@ -16,12 +16,24 @@ from ordpresse.services.fxl_converter import (
     parse_viewport_dimensions,
 )
 from ordpresse.services.metadata_enrichment import _get_cover_cache_dir
-from ordpresse.services.opds_service import generate_opds_feed, get_books_dir
+from ordpresse.services.opds_service import (
+    generate_opds_feed,
+    get_books_dir,
+    normalize_author_name,
+    normalize_book_title,
+)
 from ordpresse.web.app import app
 from ordpresse.web.auth import create_session_token
 
 
-def _make_sample_epub(*, fxl: bool = False, ibooks_fxl: bool = False, viewport: str = "width=1117, height=1600") -> bytes:
+def _make_sample_epub(
+    *,
+    fxl: bool = False,
+    ibooks_fxl: bool = False,
+    viewport: str = "width=1117, height=1600",
+    title: str = "Tordenskjold Test",
+    author: str = "Sebastian Klein",
+) -> bytes:
     buf = io.BytesIO()
     meta_lines = []
     if fxl:
@@ -33,8 +45,8 @@ def _make_sample_epub(*, fxl: bool = False, ibooks_fxl: bool = False, viewport: 
     opf = f"""<?xml version="1.0" encoding="utf-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-    <dc:title>Tordenskjold Test</dc:title>
-    <dc:creator>Sebastian Klein</dc:creator>
+    <dc:title>{title}</dc:title>
+    <dc:creator>{author}</dc:creator>
     <dc:language>da</dc:language>
     {"".join(meta_lines)}
   </metadata>
@@ -278,3 +290,114 @@ def test_convert_endpoint_with_refetch_source():
     assert res.json()["book"]["refetched_source"] is True
     assert (books_dir / "damaged.epub").read_bytes() == intact_fxl
     assert mock_conv.await_args.args[0] == intact_fxl
+
+
+def test_normalize_title_and_author_helpers():
+    assert normalize_book_title("The_Old_Man_and_the_Sea") == "The Old Man and the Sea"
+    assert normalize_book_title("   ") == "Ukendt titel"
+    assert normalize_author_name("Klein_Sebastian") == "Klein Sebastian"
+    assert normalize_author_name("Lindgren, Astrid") == "Astrid Lindgren"
+    assert normalize_author_name("Sebastian Klein (aut)") == "Sebastian Klein"
+    assert normalize_author_name("Martin Luther King, Jr.") == "Martin Luther King, Jr."
+    assert normalize_author_name("Ukendt") == "Ukendt forfatter"
+
+
+def test_opds_feed_format_tags_for_duplicates_and_non_epub():
+    books = [
+        {
+            "md5": "a" * 32,
+            "title": "Guld og vand",
+            "author": "Vilhelm Moberg",
+            "filename": "Guld_og_vand_Vilhelm_Moberg.epub",
+            "size_bytes": 500_000,
+            "format": "epub",
+            "downloaded_at": "2026-12-06T12:00:00Z",
+        },
+        {
+            "md5": "b" * 32,
+            "title": "Tordenskjold Test",
+            "author": "Sebastian Klein",
+            "filename": "Tordenskjold_Test_Sebastian_Klein.epub",
+            "size_bytes": 20_000_000,
+            "format": "epub",
+            "downloaded_at": "2026-12-06T12:00:00Z",
+        },
+        {
+            "md5": "c" * 32,
+            "title": "Tordenskjold Test",
+            "author": "Sebastian Klein",
+            "filename": "Tordenskjold_Test_Sebastian_Klein.pdf",
+            "size_bytes": 22_000_000,
+            "format": "pdf",
+            "downloaded_at": "2026-12-06T12:01:00Z",
+        },
+    ]
+    feed = generate_opds_feed(books, base_url="http://localhost:8088", api_key="ord_test")
+    assert "<title>Guld og vand</title>" in feed
+    assert "<title>[EPUB] Tordenskjold Test</title>" in feed
+    assert "<title>[PDF] Tordenskjold Test</title>" in feed
+
+
+def test_api_normalize_books_renames_epub_and_linked_pdf():
+    db = Database()
+    books_dir = get_books_dir()
+    books_dir.mkdir(parents=True, exist_ok=True)
+
+    epub_bytes = _make_sample_epub(fxl=True, title="Emil fra Lønneberg", author="Lindgren, Astrid")
+    epub_md5 = "4" * 32
+    pdf_md5 = "5" * 32
+    dirty_epub_fn = "emil.fra.loenneberg.e-bogsudgave.epub"
+    dirty_pdf_fn = "emil.fra.loenneberg_Lindgren_Astrid.pdf"
+
+    (books_dir / dirty_epub_fn).write_bytes(epub_bytes)
+    (books_dir / dirty_pdf_fn).write_bytes(b"%PDF-1.4\n%test\n")
+
+    db.save_downloaded_book(
+        md5=epub_md5,
+        title="Emil_fra_L_nneberg1._e-bogsudgave",
+        author="Lindgren_Astrid",
+        filename=dirty_epub_fn,
+        size_bytes=len(epub_bytes),
+        format="epub",
+    )
+    db.save_downloaded_book(
+        md5=pdf_md5,
+        title="Emil_fra_L_nneberg1._e-bogsudgave",
+        author="Lindgren_Astrid",
+        filename=dirty_pdf_fn,
+        size_bytes=16,
+        format="pdf",
+        download_source=f"fxl_convert:{epub_md5}",
+    )
+
+    client = TestClient(app)
+    client.cookies.set("ordpresse_session", create_session_token(db))
+
+    res = client.post("/api/books/normalize")
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["status"] == "ok"
+    assert payload["updated"] >= 2
+    changed_md5s = {c["md5"] for c in payload["changes"]}
+    assert epub_md5 in changed_md5s
+    assert pdf_md5 in changed_md5s
+
+    epub_row = db.get_downloaded_book(epub_md5)
+    pdf_row = db.get_downloaded_book(pdf_md5)
+    assert epub_row["title"] == "Emil fra Lønneberg"
+    assert epub_row["author"] == "Astrid Lindgren"
+    assert epub_row["filename"] == "Emil_fra_Lønneberg_Astrid_Lindgren.epub"
+    assert (books_dir / "Emil_fra_Lønneberg_Astrid_Lindgren.epub").is_file()
+    assert not (books_dir / dirty_epub_fn).exists()
+
+    assert pdf_row["title"] == "Emil fra Lønneberg"
+    assert pdf_row["author"] == "Astrid Lindgren"
+    assert pdf_row["filename"] == "Emil_fra_Lønneberg_Astrid_Lindgren.pdf"
+    assert (books_dir / "Emil_fra_Lønneberg_Astrid_Lindgren.pdf").is_file()
+    assert not (books_dir / dirty_pdf_fn).exists()
+
+    raw_key, _ = db.create_api_key("Norm OPDS Test")
+    opds_res = client.get(f"/opds?api_key={raw_key}")
+    assert opds_res.status_code == 200
+    assert "<title>[PDF] Emil fra Lønneberg</title>" in opds_res.text
+    assert "<title>[EPUB] Emil fra Lønneberg</title>" in opds_res.text

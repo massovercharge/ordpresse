@@ -28,7 +28,12 @@ from ordpresse.services.metadata_enrichment import (
     COVER_CACHE_TTL_SECONDS,
     _get_cover_cache_dir,
 )
-from ordpresse.services.opds_service import canonical_filename, get_books_dir
+from ordpresse.services.opds_service import (
+    canonical_filename,
+    get_books_dir,
+    normalize_author_name,
+    normalize_book_title,
+)
 from ordpresse.web.auth import (
     extract_request_api_key,
     get_client_ip,
@@ -99,11 +104,12 @@ def extract_epub_metadata(epub_bytes: bytes, fallback_filename: str = "") -> tup
     except Exception:
         pass
 
-    if not title:
+    if title:
+        title = normalize_book_title(title)
+    else:
         stem = Path(fallback_filename).stem if fallback_filename else "Ukendt titel"
-        title = stem.replace("_", " ").strip() or "Ukendt titel"
-    if not author:
-        author = "Ukendt forfatter"
+        title = normalize_book_title(stem)
+    author = normalize_author_name(author) if author else "Ukendt forfatter"
 
     return title, author
 
@@ -515,6 +521,16 @@ async def api_convert_book(md5: str, payload: ConvertBookPayload, request: Reque
         except Exception:
             tmp_src.unlink(missing_ok=True)
             raise
+    else:
+        if not src_path.is_file():
+            raise HTTPException(status_code=404, detail="EPUB-filen mangler på disken.")
+        raw_bytes = src_path.read_bytes()
+
+    opf_title, opf_author = extract_epub_metadata(raw_bytes, fallback_filename=safe_fn)
+    title = opf_title if opf_title != "Ukendt titel" else normalize_book_title(title)
+    author = opf_author if opf_author != "Ukendt forfatter" else normalize_author_name(author)
+
+    if payload.refetch_source:
         db.save_downloaded_book(
             md5=cleaned_md5,
             title=title,
@@ -524,10 +540,6 @@ async def api_convert_book(md5: str, payload: ConvertBookPayload, request: Reque
             format="epub",
             download_source=str(book.get("download_source") or "mirror_refetch"),
         )
-    else:
-        if not src_path.is_file():
-            raise HTTPException(status_code=404, detail="EPUB-filen mangler på disken.")
-        raw_bytes = src_path.read_bytes()
 
     try:
         conv = await fxl_converter.convert_epub(raw_bytes, output_format=fmt)
@@ -538,7 +550,8 @@ async def api_convert_book(md5: str, payload: ConvertBookPayload, request: Reque
         raise HTTPException(status_code=500, detail=f"Konvertering fejlede: {exc}") from exc
 
     out_md5 = hashlib.md5(conv.output_bytes).hexdigest()
-    out_fn = canonical_filename(title, author, ext=fmt)
+    author_for_fn = "" if author in ("Ukendt", "Ukendt forfatter") else author
+    out_fn = canonical_filename(title, author_for_fn, ext=fmt)
     out_target = (books_dir / out_fn).resolve()
     if not out_target.is_relative_to(books_root):
         raise HTTPException(status_code=400, detail="Ugyldigt output-filnavn.")
@@ -596,6 +609,155 @@ async def api_convert_book(md5: str, payload: ConvertBookPayload, request: Reque
             "refetched_source": payload.refetch_source,
         },
     }
+
+
+def _choose_collision_free_filename(
+    clean_title: str,
+    clean_author: str,
+    ext: str,
+    own_md5: str,
+    books_by_md5: dict[str, dict],
+) -> str:
+    """Build canonical filename and append MD5 prefix only if another book already claims it."""
+    author_for_fn = "" if clean_author in ("Ukendt", "Ukendt forfatter") else clean_author
+    candidate = canonical_filename(clean_title, author_for_fn, ext=ext)
+    conflict = any(
+        other_md5 != own_md5 and str(other.get("filename") or "") == candidate
+        for other_md5, other in books_by_md5.items()
+    )
+    if conflict:
+        candidate = f"{Path(candidate).stem}_{own_md5[:8]}.{ext}"
+    return candidate
+
+
+def normalize_archive_books(db: Database, books_dir: Optional[Path] = None) -> dict:
+    """
+    Normalize titles, authors, and canonical disk filenames across all archived books.
+    Pass 1 extracts clean OPF metadata from EPUB files; Pass 2 updates non-EPUBs
+    (including converted PDF/CBZ books linked via download_source='fxl_convert:<md5>').
+    """
+    active_dir = books_dir or get_books_dir()
+    books_root = active_dir.resolve()
+    books = db.list_downloaded_books()
+    books_by_md5 = {str(b.get("md5") or "").strip().lower(): dict(b) for b in books}
+    epub_meta_by_md5: dict[str, tuple[str, str]] = {}
+    changes: list[dict] = []
+
+    def _apply_book_normalization(b: dict, clean_title: str, clean_author: str, ext: str) -> None:
+        md5 = str(b.get("md5") or "").strip().lower()
+        old_fn = Path(str(b.get("filename") or "").replace("\\", "/")).name
+        old_title = str(b.get("title") or "")
+        old_author = str(b.get("author") or "")
+        old_size = int(b.get("size_bytes") or 0)
+
+        new_fn = _choose_collision_free_filename(clean_title, clean_author, ext, md5, books_by_md5)
+        old_path = (active_dir / old_fn).resolve() if old_fn else None
+        new_path = (active_dir / new_fn).resolve()
+        new_size = old_size
+
+        if (
+            old_path is not None
+            and old_path.is_relative_to(books_root)
+            and new_path.is_relative_to(books_root)
+            and old_path.is_file()
+        ):
+            new_size = old_path.stat().st_size
+            if new_fn != old_fn:
+                still_used = any(
+                    other_md5 != md5 and Path(str(other.get("filename") or "").replace("\\", "/")).name == old_fn
+                    for other_md5, other in books_by_md5.items()
+                )
+                if not new_path.exists():
+                    if still_used:
+                        shutil.copy2(old_path, new_path)
+                    else:
+                        os.replace(old_path, new_path)
+                    new_size = new_path.stat().st_size
+
+        changed = (
+            clean_title != old_title
+            or clean_author != old_author
+            or new_fn != old_fn
+            or new_size != old_size
+        )
+        if changed:
+            db.save_downloaded_book(
+                md5=md5,
+                title=clean_title,
+                author=clean_author,
+                filename=new_fn,
+                size_bytes=new_size,
+                format=ext,
+                download_source=b.get("download_source"),
+            )
+            books_by_md5[md5]["title"] = clean_title
+            books_by_md5[md5]["author"] = clean_author
+            books_by_md5[md5]["filename"] = new_fn
+            books_by_md5[md5]["size_bytes"] = new_size
+            changes.append(
+                {
+                    "md5": md5,
+                    "format": ext,
+                    "old_title": old_title,
+                    "new_title": clean_title,
+                    "old_author": old_author,
+                    "new_author": clean_author,
+                    "old_filename": old_fn,
+                    "new_filename": new_fn,
+                }
+            )
+
+    # Pass 1: EPUBs (extract OPF metadata directly from archive on disk)
+    for b in books:
+        ext = str(b.get("format") or "epub").strip().lower()
+        if ext != "epub":
+            continue
+        md5 = str(b.get("md5") or "").strip().lower()
+        old_fn = Path(str(b.get("filename") or "").replace("\\", "/")).name
+        old_path = (active_dir / old_fn).resolve() if old_fn else None
+        if old_path is not None and old_path.is_relative_to(books_root) and old_path.is_file():
+            opf_title, opf_author = extract_epub_metadata(old_path.read_bytes(), fallback_filename=old_fn)
+            clean_title = opf_title if opf_title != "Ukendt titel" else normalize_book_title(str(b.get("title") or old_fn))
+            clean_author = opf_author if opf_author != "Ukendt forfatter" else normalize_author_name(str(b.get("author") or ""))
+        else:
+            clean_title = normalize_book_title(str(b.get("title") or old_fn))
+            clean_author = normalize_author_name(str(b.get("author") or ""))
+
+        epub_meta_by_md5[md5] = (clean_title, clean_author)
+        _apply_book_normalization(b, clean_title, clean_author, ext)
+
+    # Pass 2: Non-EPUBs (PDF, CBZ, etc. — inherit linked FXL EPUB metadata if available)
+    for b in books:
+        ext = str(b.get("format") or "epub").strip().lower()
+        if ext == "epub":
+            continue
+        src = str(b.get("download_source") or "").strip()
+        if src.startswith("fxl_convert:"):
+            src_md5 = src.split(":", 1)[1].strip().lower()
+            if src_md5 in epub_meta_by_md5:
+                clean_title, clean_author = epub_meta_by_md5[src_md5]
+            else:
+                clean_title = normalize_book_title(str(b.get("title") or b.get("filename") or ""))
+                clean_author = normalize_author_name(str(b.get("author") or ""))
+        else:
+            clean_title = normalize_book_title(str(b.get("title") or b.get("filename") or ""))
+            clean_author = normalize_author_name(str(b.get("author") or ""))
+        _apply_book_normalization(b, clean_title, clean_author, ext)
+
+    return {
+        "status": "ok",
+        "checked": len(books),
+        "updated": len(changes),
+        "changes": changes,
+    }
+
+
+@router.post("/api/books/normalize")
+def api_normalize_books(request: Request):
+    """Normalize metadata and canonical filenames across all archived books."""
+    db = Database()
+    _authorize_books_request(request, db, "Log venligst ind for at normalisere bogarkivet.")
+    return normalize_archive_books(db)
 
 
 @router.post("/api/books/upload")
