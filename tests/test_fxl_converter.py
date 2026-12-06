@@ -11,6 +11,9 @@ from ordpresse.db import Database
 from ordpresse.services.epub_laundry import EpubLaundryService, LaundryOptions
 from ordpresse.services.fxl_converter import (
     FxlConvertResult,
+    apply_crop_box_to_pdf_page,
+    compute_unified_crop_boxes,
+    detect_content_bbox_norm,
     extract_spine_pages,
     is_fixed_layout_epub,
     parse_viewport_dimensions,
@@ -401,3 +404,142 @@ def test_api_normalize_books_renames_epub_and_linked_pdf():
     assert opds_res.status_code == 200
     assert "<title>[PDF] Emil fra Lønneberg</title>" in opds_res.text
     assert "<title>[EPUB] Emil fra Lønneberg</title>" in opds_res.text
+
+
+def _png_bytes(width: int, height: int, bg_color: tuple[int, int, int], rect: tuple[int, int, int, int] | None = None, rect_color: tuple[int, int, int] = (20, 20, 20)) -> bytes:
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGB", (width, height), bg_color)
+    if rect is not None:
+        draw = ImageDraw.Draw(img)
+        draw.rectangle(rect, fill=rect_color)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_detect_content_bbox_norm():
+    # White background with centered dark rectangle
+    white_png = _png_bytes(200, 400, (255, 255, 255), rect=(20, 40, 179, 359))
+    bbox = detect_content_bbox_norm(white_png)
+    assert bbox == pytest.approx((20 / 200, 40 / 400, 180 / 200, 360 / 400), abs=1e-6)
+
+    # Cream/off-white background with dark rectangle
+    cream_png = _png_bytes(200, 400, (248, 244, 232), rect=(30, 60, 169, 339))
+    cream_bbox = detect_content_bbox_norm(cream_png)
+    assert cream_bbox == pytest.approx((30 / 200, 60 / 400, 170 / 200, 340 / 400), abs=1e-6)
+
+    # Full-bleed multi-color image (different colors in corners/quadrants)
+    from PIL import Image, ImageDraw
+
+    full_img = Image.new("RGB", (200, 300), (200, 10, 10))
+    draw = ImageDraw.Draw(full_img)
+    draw.rectangle((100, 0, 199, 149), fill=(10, 200, 10))
+    draw.rectangle((0, 150, 99, 299), fill=(10, 10, 200))
+    draw.rectangle((100, 150, 199, 299), fill=(220, 220, 10))
+    full_buf = io.BytesIO()
+    full_img.save(full_buf, format="PNG")
+    assert detect_content_bbox_norm(full_buf.getvalue()) == pytest.approx((0.0, 0.0, 1.0, 1.0), abs=1e-6)
+
+    # Blank uniform page
+    blank_png = _png_bytes(200, 400, (250, 248, 240))
+    assert detect_content_bbox_norm(blank_png) is None
+
+
+def test_compute_unified_crop_boxes():
+    # Cover (full-bleed), body pages, half-empty chapter-end page, blank page
+    page_bboxes = [
+        (0.0, 0.0, 1.0, 1.0),
+        (0.10, 0.12, 0.88, 0.85),
+        (0.12, 0.10, 0.90, 0.86),
+        (0.11, 0.11, 0.85, 0.42),
+        None,
+    ]
+    page_sizes = [(1000, 1400)] * 5
+
+    boxes = compute_unified_crop_boxes(page_bboxes, page_sizes, padding_ratio=0.015)
+    assert boxes[0] is None
+    expected = (0.10 - 0.015, 0.10 - 0.015, 0.90 + 0.015, 0.86 + 0.015)
+    for b in boxes[1:]:
+        assert b == pytest.approx(expected, abs=1e-6)
+
+    # Alternating odd/even gutter margins -> unified box encompasses both shifts
+    gutter_boxes = compute_unified_crop_boxes(
+        [(0.06, 0.10, 0.84, 0.88), (0.16, 0.10, 0.94, 0.88)],
+        [(1000, 1400), (1000, 1400)],
+        padding_ratio=0.01,
+    )
+    assert gutter_boxes[0] == pytest.approx((0.05, 0.09, 0.95, 0.89), abs=1e-6)
+    assert gutter_boxes[1] == pytest.approx((0.05, 0.09, 0.95, 0.89), abs=1e-6)
+
+    # Mixed page sizes grouped independently
+    mixed_boxes = compute_unified_crop_boxes(
+        [(0.10, 0.10, 0.90, 0.80), (0.20, 0.20, 0.80, 0.70)],
+        [(1000, 1400), (1200, 1400)],
+        padding_ratio=0.01,
+    )
+    assert mixed_boxes[0] == pytest.approx((0.09, 0.09, 0.91, 0.81), abs=1e-6)
+    assert mixed_boxes[1] == pytest.approx((0.19, 0.19, 0.81, 0.71), abs=1e-6)
+
+    # Negligible margins (< 3% savings) -> None
+    tiny_margin_boxes = compute_unified_crop_boxes(
+        [(0.02, 0.02, 0.98, 0.98)],
+        [(1000, 1400)],
+        padding_ratio=0.015,
+        min_trim_savings=0.03,
+    )
+    assert tiny_margin_boxes == [None]
+
+
+def test_apply_crop_box_to_pdf_page_preserves_mediabox_and_flips_y():
+    import importlib.util
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    if importlib.util.find_spec("pypdf") is not None:
+        from pypdf import PdfReader, PdfWriter
+
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=750, height=1050)
+        apply_crop_box_to_pdf_page(page, (0.1, 0.1, 0.9, 0.8))
+
+        buf = io.BytesIO()
+        writer.write(buf)
+        buf.seek(0)
+
+        reader = PdfReader(buf)
+        out_page = reader.pages[0]
+
+        assert (
+            float(out_page.mediabox.left),
+            float(out_page.mediabox.bottom),
+            float(out_page.mediabox.right),
+            float(out_page.mediabox.top),
+        ) == pytest.approx((0.0, 0.0, 750.0, 1050.0), abs=1e-3)
+
+        assert (
+            float(out_page.cropbox.left),
+            float(out_page.cropbox.bottom),
+            float(out_page.cropbox.right),
+            float(out_page.cropbox.top),
+        ) == pytest.approx((75.0, 210.0, 675.0, 945.0), abs=1e-3)
+    else:
+        fake_pypdf = ModuleType("pypdf")
+        fake_generic = ModuleType("pypdf.generic")
+        fake_generic.RectangleObject = lambda coords: tuple(coords)  # type: ignore[attr-defined]
+        fake_pypdf.generic = fake_generic  # type: ignore[attr-defined]
+
+        fake_page = SimpleNamespace(
+            mediabox=SimpleNamespace(left=0.0, bottom=0.0, width=750.0, height=1050.0),
+            cropbox=None,
+        )
+        with patch.dict(sys.modules, {"pypdf": fake_pypdf, "pypdf.generic": fake_generic}):
+            apply_crop_box_to_pdf_page(fake_page, (0.1, 0.1, 0.9, 0.8))
+
+        assert (
+            fake_page.mediabox.left,
+            fake_page.mediabox.bottom,
+            fake_page.mediabox.width,
+            fake_page.mediabox.height,
+        ) == (0.0, 0.0, 750.0, 1050.0)
+        assert fake_page.cropbox == pytest.approx((75.0, 210.0, 675.0, 945.0), abs=1e-3)

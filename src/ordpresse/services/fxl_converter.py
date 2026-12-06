@@ -25,7 +25,7 @@ MAX_FXL_ARCHIVE_ENTRIES = 10_000
 MAX_FXL_UNCOMPRESSED_BYTES = 250 * 1024 * 1024  # 250 MB
 
 DEFAULT_VIEWPORT_WIDTH = 1000
-DEFAULT_VIEWPORT_HEIGHT = 1400
+DEFAULT_VIEWPORT_HEIGHT = 1333
 
 _VIEWPORT_DIM_RE = re.compile(
     r"(?:width\s*=\s*(\d+))|(?:height\s*=\s*(\d+))",
@@ -337,6 +337,142 @@ def find_chromium_executable() -> Optional[str]:
     return None
 
 
+def detect_content_bbox_norm(
+    image_bytes: bytes,
+    diff_threshold: int = 12,
+) -> Optional[Tuple[float, float, float, float]]:
+    """
+    Detect the normalized content bounding box (x0, y0, x1, y1) in [0.0, 1.0]
+    using top-left coordinates from a rendered page screenshot.
+    """
+    from PIL import Image, ImageChops
+
+    with Image.open(io.BytesIO(image_bytes)) as opened:
+        img = opened.convert("RGB")
+    w, h = img.size
+    if w < 10 or h < 10:
+        return None
+
+    corners = [
+        img.getpixel((0, 0)),
+        img.getpixel((w - 1, 0)),
+        img.getpixel((0, h - 1)),
+        img.getpixel((w - 1, h - 1)),
+    ]
+    bg_color = tuple(
+        int((sorted_c[1] + sorted_c[2]) // 2)
+        for sorted_c in (sorted(c[ch] for c in corners) for ch in range(3))
+    )
+
+    bg_img = Image.new("RGB", (w, h), bg_color)
+    diff = ImageChops.difference(img, bg_img).convert("L")
+    mask = diff.point(lambda v: 255 if v > diff_threshold else 0)
+    bbox = mask.getbbox()
+    if bbox is None:
+        return None
+
+    return (bbox[0] / w, bbox[1] / h, bbox[2] / w, bbox[3] / h)
+
+
+def compute_unified_crop_boxes(
+    page_bboxes: List[Optional[Tuple[float, float, float, float]]],
+    page_sizes: List[Tuple[int, int]],
+    padding_ratio: float = 0.015,
+    full_bleed_margin_threshold: float = 0.02,
+    min_trim_savings: float = 0.03,
+) -> List[Optional[Tuple[float, float, float, float]]]:
+    """
+    Compute non-destructive normalized CropBox tuples per page, grouped by page size.
+
+    Full-bleed pages return None (keep full MediaBox). Content and blank pages share
+    the union with the size-group's common body frame plus safety padding.
+    """
+
+    def _is_full_bleed(bbox: Tuple[float, float, float, float]) -> bool:
+        x0, y0, x1, y1 = bbox
+        touches_edges = (
+            x0 < full_bleed_margin_threshold
+            and x1 > 1.0 - full_bleed_margin_threshold
+            and y0 < full_bleed_margin_threshold
+            and y1 > 1.0 - full_bleed_margin_threshold
+        )
+        area = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+        return touches_edges or area >= 0.94
+
+    body_bboxes_by_size: Dict[Tuple[int, int], Optional[Tuple[float, float, float, float]]] = {}
+    for bbox, size_key in zip(page_bboxes, page_sizes):
+        if bbox is None or _is_full_bleed(bbox):
+            continue
+        existing = body_bboxes_by_size.get(size_key)
+        if existing is None:
+            body_bboxes_by_size[size_key] = bbox
+        else:
+            body_bboxes_by_size[size_key] = (
+                min(existing[0], bbox[0]),
+                min(existing[1], bbox[1]),
+                max(existing[2], bbox[2]),
+                max(existing[3], bbox[3]),
+            )
+
+    results: List[Optional[Tuple[float, float, float, float]]] = []
+    for bbox, size_key in zip(page_bboxes, page_sizes):
+        if bbox is not None and _is_full_bleed(bbox):
+            results.append(None)
+            continue
+
+        body_bbox = body_bboxes_by_size.get(size_key)
+        if bbox is None:
+            if body_bbox is None:
+                results.append(None)
+                continue
+            ux0, uy0, ux1, uy1 = body_bbox
+        elif body_bbox is not None:
+            ux0 = min(bbox[0], body_bbox[0])
+            uy0 = min(bbox[1], body_bbox[1])
+            ux1 = max(bbox[2], body_bbox[2])
+            uy1 = max(bbox[3], body_bbox[3])
+        else:
+            ux0, uy0, ux1, uy1 = bbox
+
+        cx0 = max(0.0, ux0 - padding_ratio)
+        cy0 = max(0.0, uy0 - padding_ratio)
+        cx1 = min(1.0, ux1 + padding_ratio)
+        cy1 = min(1.0, uy1 + padding_ratio)
+
+        if (cx1 - cx0) < 0.15 or (cy1 - cy0) < 0.15:
+            results.append(None)
+            continue
+        if (cx1 - cx0) > 1.0 - min_trim_savings and (cy1 - cy0) > 1.0 - min_trim_savings:
+            results.append(None)
+            continue
+
+        results.append((cx0, cy0, cx1, cy1))
+
+    return results
+
+
+def apply_crop_box_to_pdf_page(
+    pdf_page,
+    norm_crop_box: Tuple[float, float, float, float],
+) -> None:
+    """Apply a normalized top-left CropBox onto a pypdf PageObject without altering MediaBox."""
+    from pypdf.generic import RectangleObject
+
+    mb_left = float(pdf_page.mediabox.left)
+    mb_bottom = float(pdf_page.mediabox.bottom)
+    mb_width = float(pdf_page.mediabox.width)
+    mb_height = float(pdf_page.mediabox.height)
+
+    nx0, ny_top, nx1, ny_bottom = norm_crop_box
+    llx = mb_left + nx0 * mb_width
+    urx = mb_left + nx1 * mb_width
+    lly = mb_bottom + (1.0 - ny_bottom) * mb_height
+    ury = mb_bottom + (1.0 - ny_top) * mb_height
+
+    if urx > llx and ury > lly:
+        pdf_page.cropbox = RectangleObject((llx, lly, urx, ury))
+
+
 class FxlConverterService:
     """Renders Fixed-Layout EPUB pages offline via Headless Chromium into PDF or CBZ."""
 
@@ -348,6 +484,7 @@ class FxlConverterService:
         raw_bytes: bytes,
         output_format: str = "pdf",
         jpeg_quality: int = 88,
+        crop_margins: bool = True,
     ) -> FxlConvertResult:
         """Render all spine pages of an FXL EPUB into PDF (selectable text) or CBZ."""
         fmt = (output_format or "pdf").strip().lower()
@@ -415,6 +552,8 @@ class FxlConverterService:
 
                     current_vw, current_vh = default_vw, default_vh
                     rendered_pages = 0
+                    page_bboxes: List[Optional[Tuple[float, float, float, float]]] = []
+                    page_sizes: List[Tuple[int, int]] = []
 
                     for idx, spine_path in enumerate(spine_paths, start=1):
                         dims = parse_viewport_dimensions(files_map[spine_path][0])
@@ -441,6 +580,20 @@ class FxlConverterService:
                                 # 1px rounding spill from creating blank trailing pages.
                                 pdf_writer.add_page(reader.pages[0])
                                 rendered_pages += 1
+                                if crop_margins:
+                                    bbox: Optional[Tuple[float, float, float, float]] = None
+                                    try:
+                                        shot_bytes = await page.screenshot(type="png", full_page=False)
+                                        bbox = detect_content_bbox_norm(shot_bytes)
+                                    except Exception as exc:
+                                        logger.warning(
+                                            "Kunne ikke måle indholdsramme på side %d (%s): %s",
+                                            idx,
+                                            spine_path,
+                                            exc,
+                                        )
+                                    page_bboxes.append(bbox)
+                                    page_sizes.append((page_vw, page_vh))
                         else:
                             assert cbz_zip is not None
                             img_bytes = await page.screenshot(
@@ -457,6 +610,15 @@ class FxlConverterService:
 
             if fmt == "pdf":
                 assert pdf_writer is not None
+                if crop_margins and len(pdf_writer.pages) == len(page_bboxes):
+                    crop_boxes = compute_unified_crop_boxes(page_bboxes, page_sizes)
+                    for page_idx, (pdf_page, crop_box) in enumerate(zip(pdf_writer.pages, crop_boxes), start=1):
+                        if crop_box is None:
+                            continue
+                        try:
+                            apply_crop_box_to_pdf_page(pdf_page, crop_box)
+                        except Exception as exc:
+                            logger.warning("Kunne ikke anvende CropBox på side %d: %s", page_idx, exc)
                 out_buf = io.BytesIO()
                 pdf_writer.write(out_buf)
                 output_bytes = out_buf.getvalue()
