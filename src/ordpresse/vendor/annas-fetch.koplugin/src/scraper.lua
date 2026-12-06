@@ -241,10 +241,36 @@ function Scraper.parseLibgenHtml(html, base_url)
                 title = title:gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
             end
 
+            local series = nil
+            local isbn = nil
+            if cells[1] then
+                local raw_series = string.match(cells[1], "<a[^>]-href=[\"'][^\"']*series%.php[^\"']*[\"'][^>]*>(.-)</a>")
+                if raw_series then
+                    local s_clean = raw_series:gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
+                    if s_clean ~= "" then
+                        series = s_clean
+                    end
+                end
+                local plain_c1 = cells[1]:gsub("<[^>]+>", " ")
+                for cand in string.gmatch(plain_c1, "[0-9][0-9%- ]+[0-9Xx]") do
+                    local digits = cand:gsub("[^0-9]", "")
+                    if #digits == 13 and (digits:sub(1, 3) == "978" or digits:sub(1, 3) == "979") then
+                        isbn = digits
+                        break
+                    end
+                end
+            end
+
             local author = "Unknown Author"
             if cells[2] and cells[2] ~= "" then
                 author = cells[2]:gsub("<[^>]+>", ""):gsub("%s*%(.-[Aa]uthor.-%)", ""):gsub("%s*%(.-[Aa]uth%..-%)", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
                 if author == "" then author = "Unknown Author" end
+            end
+
+            local publisher = nil
+            if cells[3] and cells[3] ~= "" then
+                local p_clean = cells[3]:gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
+                if p_clean ~= "" then publisher = p_clean end
             end
 
             local year = nil
@@ -257,6 +283,15 @@ function Scraper.parseLibgenHtml(html, base_url)
             if cells[5] and cells[5] ~= "" then
                 local l_clean = cells[5]:gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
                 if l_clean ~= "" then lang = l_clean end
+            end
+
+            local pages = nil
+            if cells[6] and cells[6] ~= "" then
+                local pg_clean = cells[6]:gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
+                local pg_num = tonumber(pg_clean:match("(%d+)"))
+                if pg_num and pg_num > 0 then
+                    pages = pg_num
+                end
             end
 
             local size = nil
@@ -281,8 +316,13 @@ function Scraper.parseLibgenHtml(html, base_url)
                 table.insert(results, {
                     title = title,
                     author = author,
+                    publisher = publisher,
                     year = year,
                     language = lang,
+                    lang = lang,
+                    pages = pages,
+                    series = series,
+                    isbn = isbn,
                     size = size,
                     format = ext,
                     extension = ext,
@@ -316,9 +356,24 @@ function Scraper.parseAnnasHtml(html, base_url)
             local author = string.match(block, '<div[^>]*class="[^"]*italic[^"]*"[^>]*>(.-)</div>') or "Unknown Author"
             author = author:gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
             local ext = string.match(block, "%.(epub)") or string.match(block, "%.(pdf)") or "epub"
+            local plain = block:gsub("<[^>]+>", " "):gsub("%s+", " ")
+            local size = plain:match("(%d+%.?%d*%s*[KMG]B)")
+            local year = nil
+            for y in plain:gmatch("(%d%d%d%d)") do
+                local yn = tonumber(y)
+                if yn and yn >= 1450 and yn <= 2100 then
+                    year = y
+                    break
+                end
+            end
+            local lang = plain:match("%[([a-z][a-z])%]")
             table.insert(results, {
                 title = title,
                 author = author,
+                year = year,
+                language = lang,
+                lang = lang,
+                size = size,
                 format = ext:lower(),
                 extension = ext:lower(),
                 md5 = md5:lower(),
@@ -567,6 +622,66 @@ function Scraper.search(query, options)
     return {}
 end
 
+function Scraper.enrichBook(book, force_refresh)
+    if type(book) ~= "table" then
+        return nil
+    end
+    local cfg = Scraper.getOrdpresseConfig()
+    if not (cfg and cfg.endpoint_url and is_safe_http_url(cfg.endpoint_url)) then
+        return nil
+    end
+
+    local sep = string.find(cfg.endpoint_url, "?", 1, true) and "&" or "?"
+    local parts = {
+        cfg.endpoint_url .. sep .. "action=annas_enrich",
+    }
+    local function add_param(k, v)
+        if v ~= nil and tostring(v) ~= "" and tostring(v) ~= "N/A" then
+            table.insert(parts, k .. "=" .. url_encode(tostring(v)))
+        end
+    end
+
+    add_param("md5", book.md5)
+    add_param("title", book.title)
+    add_param("author", book.author)
+    add_param("isbn", book.isbn)
+    add_param("year", book.year)
+    add_param("lang", book.language or book.lang)
+    add_param("publisher", book.publisher)
+    add_param("pages", book.pages)
+    add_param("series", book.series)
+    if force_refresh then
+        table.insert(parts, "refresh=1")
+    end
+
+    local api_url = table.concat(parts, "&")
+    if not is_safe_http_url(api_url) then
+        return nil
+    end
+
+    local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
+    local cmd = string.format(
+        "curl -L -sS --max-time 6 %s %s -A %s -- %s 2>&1",
+        curl_ca_flag(),
+        extra_header,
+        shell_quote(USER_AGENT),
+        shell_quote(api_url)
+    )
+    local handle = io.popen(cmd, "r")
+    local raw = nil
+    if handle then
+        raw = handle:read("*a")
+        handle:close()
+    end
+    if raw and #raw > 0 then
+        local ok, payload = pcall(json.decode, raw)
+        if ok and type(payload) == "table" and payload.status == "ok" then
+            return payload
+        end
+    end
+    return nil
+end
+
 function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
     if not book or type(book.md5) ~= "string" or not book.md5:match("^[0-9a-fA-F]+$") or #book.md5 ~= 32 then
         return "Failed, invalid book metadata"
@@ -764,6 +879,10 @@ end
 
 function download_book(...)
     return Scraper.download_book(...)
+end
+
+function enrich_book(book, force_refresh)
+    return Scraper.enrichBook(book, force_refresh)
 end
 
 function sanitize_name(name)

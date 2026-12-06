@@ -28,7 +28,7 @@ from ordpresse.web.plugin_store import (
     get_plugin_by_id,
     get_plugin_zip,
 )
-from ordpresse.web.state import goodreads_service, laundry_service, mirror_prober
+from ordpresse.web.state import goodreads_service, laundry_service, metadata_enricher, mirror_prober
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +85,31 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
             if single_lang:
                 langs = [single_lang]
         payload = await mirror_prober.search_books(q, category=cat, languages=langs)
+        return JSONResponse(content=payload)
+    elif action == "annas_enrich":
+        md5 = request.query_params.get("md5", "").strip()
+        title = request.query_params.get("title", "").strip()
+        author = request.query_params.get("author", "").strip()
+        isbn = request.query_params.get("isbn", "").strip()
+        year = request.query_params.get("year", "").strip()
+        lang = (request.query_params.get("lang") or request.query_params.get("language") or "").strip()
+        publisher = request.query_params.get("publisher", "").strip()
+        pages = request.query_params.get("pages", "").strip()
+        series = request.query_params.get("series", "").strip()
+        refresh = request.query_params.get("refresh", "false").lower() in ("true", "1", "yes")
+        payload = await metadata_enricher.enrich_book(
+            md5=md5,
+            title=title,
+            author=author,
+            isbn=isbn,
+            year=year,
+            language=lang,
+            publisher=publisher,
+            pages=pages,
+            series=series,
+            force_refresh=refresh,
+            db=db,
+        )
         return JSONResponse(content=payload)
     elif action == "annas_download_ticket":
         md5 = request.query_params.get("md5", "").strip()

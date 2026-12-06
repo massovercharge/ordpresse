@@ -512,6 +512,20 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 last_queried_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS idx_lookup_misses_count ON lookup_misses(miss_count DESC, last_queried_at DESC);
+
+            CREATE TABLE IF NOT EXISTS book_metadata_cache (
+                cache_key TEXT PRIMARY KEY,
+                md5 TEXT NOT NULL DEFAULT '',
+                isbn13 TEXT NOT NULL DEFAULT '',
+                norm_key TEXT NOT NULL DEFAULT '',
+                payload_json TEXT NOT NULL,
+                sources_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_book_meta_md5 ON book_metadata_cache(md5);
+            CREATE INDEX IF NOT EXISTS idx_book_meta_isbn13 ON book_metadata_cache(isbn13);
+            CREATE INDEX IF NOT EXISTS idx_book_meta_norm ON book_metadata_cache(norm_key);
             """
         )
         # Ensure CrossPoint columns exist on pre-existing goodreads_config tables
@@ -2292,6 +2306,173 @@ class Database:
                         "UPDATE goodreads_sync_queue SET status = ?, last_error = ?, processed_at = ? WHERE id = ?",
                         (status, last_error, now, item_id),
                     )
+
+    # -----------------------------------------------------------------
+    # Book Metadata Enrichment Cache
+    # -----------------------------------------------------------------
+
+    def get_cached_book_metadata(
+        self,
+        md5: str = "",
+        isbn13: str = "",
+        norm_key: str = "",
+    ) -> Optional[dict[str, Any]]:
+        """Look up an unexpired cached book metadata entry by priority md5 -> isbn13 -> norm_key."""
+        now = int(time.time())
+        clean_md5 = (md5 or "").strip().lower()
+        clean_isbn = (isbn13 or "").strip()
+        clean_norm = (norm_key or "").strip().lower()
+
+        queries: list[tuple[str, tuple[Any, ...]]] = []
+        if clean_md5:
+            queries.append(
+                (
+                    "SELECT payload_json, sources_json, created_at FROM book_metadata_cache WHERE md5 = ? AND expires_at > ? LIMIT 1",
+                    (clean_md5, now),
+                )
+            )
+        if clean_isbn:
+            queries.append(
+                (
+                    "SELECT payload_json, sources_json, created_at FROM book_metadata_cache WHERE isbn13 = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+                    (clean_isbn, now),
+                )
+            )
+        if clean_norm:
+            queries.append(
+                (
+                    "SELECT payload_json, sources_json, created_at FROM book_metadata_cache WHERE norm_key = ? AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+                    (clean_norm, now),
+                )
+            )
+
+        for sql, params in queries:
+            row = self.cache_conn.execute(sql, params).fetchone()
+            if row:
+                try:
+                    metadata = json.loads(row["payload_json"] or "{}")
+                except Exception:
+                    metadata = {}
+                try:
+                    sources = json.loads(row["sources_json"] or "[]")
+                except Exception:
+                    sources = []
+                if isinstance(metadata, dict):
+                    return {
+                        "metadata": metadata,
+                        "sources": sources if isinstance(sources, list) else [],
+                        "created_at": int(row["created_at"] or 0),
+                    }
+        return None
+
+    def get_cached_book_metadata_batch(
+        self,
+        md5s: list[str],
+        isbn13s: list[str],
+        norm_keys: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        """Batch lookup unexpired book metadata entries, keyed by 'md5:<v>', 'isbn:<v>', 'norm:<v>'."""
+        now = int(time.time())
+        clean_md5s = sorted({m.strip().lower() for m in md5s if m and m.strip()})
+        clean_isbns = sorted({i.strip() for i in isbn13s if i and i.strip()})
+        clean_norms = sorted({n.strip().lower() for n in norm_keys if n and n.strip()})
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if clean_md5s:
+            ph = ",".join("?" for _ in clean_md5s)
+            clauses.append(f"md5 IN ({ph})")
+            params.extend(clean_md5s)
+        if clean_isbns:
+            ph = ",".join("?" for _ in clean_isbns)
+            clauses.append(f"isbn13 IN ({ph})")
+            params.extend(clean_isbns)
+        if clean_norms:
+            ph = ",".join("?" for _ in clean_norms)
+            clauses.append(f"norm_key IN ({ph})")
+            params.extend(clean_norms)
+
+        if not clauses:
+            return {}
+
+        sql = (
+            "SELECT md5, isbn13, norm_key, payload_json, sources_json, created_at "
+            "FROM book_metadata_cache "
+            f"WHERE expires_at > ? AND ({' OR '.join(clauses)}) "
+            "ORDER BY created_at ASC"
+        )
+        rows = self.cache_conn.execute(sql, (now, *params)).fetchall()
+
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            try:
+                metadata = json.loads(row["payload_json"] or "{}")
+            except Exception:
+                metadata = {}
+            try:
+                sources = json.loads(row["sources_json"] or "[]")
+            except Exception:
+                sources = []
+            if not isinstance(metadata, dict):
+                continue
+            entry = {
+                "metadata": metadata,
+                "sources": sources if isinstance(sources, list) else [],
+                "created_at": int(row["created_at"] or 0),
+            }
+            if row["md5"]:
+                out[f"md5:{row['md5']}"] = entry
+            if row["isbn13"]:
+                out[f"isbn:{row['isbn13']}"] = entry
+            if row["norm_key"]:
+                out[f"norm:{row['norm_key']}"] = entry
+        return out
+
+    def save_cached_book_metadata(
+        self,
+        cache_key: str,
+        metadata: dict[str, Any],
+        md5: str = "",
+        isbn13: str = "",
+        norm_key: str = "",
+        sources: Optional[list[str]] = None,
+        ttl_seconds: int = 30 * 86400,
+    ) -> None:
+        """Upsert a book metadata enrichment cache entry."""
+        clean_key = (cache_key or "").strip()
+        if not clean_key:
+            return
+        now = int(time.time())
+        expires_at = now + max(60, int(ttl_seconds))
+        payload_str = json.dumps(metadata or {}, ensure_ascii=False)
+        sources_str = json.dumps(list(sources or []), ensure_ascii=False)
+        with self._write_lock:
+            with self.cache_conn as conn:
+                conn.execute(
+                    """
+                    INSERT INTO book_metadata_cache (
+                        cache_key, md5, isbn13, norm_key, payload_json, sources_json, created_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(cache_key) DO UPDATE SET
+                        md5 = excluded.md5,
+                        isbn13 = excluded.isbn13,
+                        norm_key = excluded.norm_key,
+                        payload_json = excluded.payload_json,
+                        sources_json = excluded.sources_json,
+                        created_at = excluded.created_at,
+                        expires_at = excluded.expires_at
+                    """,
+                    (
+                        clean_key,
+                        (md5 or "").strip().lower(),
+                        (isbn13 or "").strip(),
+                        (norm_key or "").strip().lower(),
+                        payload_str,
+                        sources_str,
+                        now,
+                        expires_at,
+                    ),
+                )
 
 
 

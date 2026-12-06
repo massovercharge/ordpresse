@@ -13,7 +13,7 @@ local Config = require("annas.config")
 local Api = require("annas.api")
 local Ota = require("annas.ota")
 local AsyncHelper = require("annas.async_helper")
-require('src.scraper')
+local Scraper = require('src.scraper')
 local Ui = {}
 
 local _plugin_instance = nil
@@ -577,8 +577,61 @@ function Ui.showSearchDialog(parent_annas, def_input, Ota)
     dialog:onShowKeyboard()
 end
 
+local function _cleanPages(pages)
+    if pages == nil or pages == "" or pages == 0 or pages == "0" or pages == "N/A" then
+        return nil
+    end
+    local num = tonumber(tostring(pages):match("(%d+)"))
+    if num and num > 0 then
+        return tostring(num)
+    end
+    return nil
+end
+
+local function _isBlankMeta(val)
+    return val == nil or val == "" or val == "N/A" or val == 0 or val == "0"
+end
+
+local function _mergeEnrichedMetadata(book, payload)
+    if type(book) ~= "table" or type(payload) ~= "table" then
+        return book
+    end
+    local m = payload.metadata
+    if type(m) ~= "table" then
+        return book
+    end
+
+    if not _cleanPages(book.pages) and _cleanPages(m.pages) then
+        book.pages = tonumber(_cleanPages(m.pages))
+        book.pages_estimated = m.pages_estimated and true or false
+    end
+
+    local fillable = {
+        "description", "publisher", "year", "isbn", "series",
+        "rating", "cover", "language", "lang", "ratings_count",
+    }
+    for _, key in ipairs(fillable) do
+        if _isBlankMeta(book[key]) and not _isBlankMeta(m[key]) then
+            book[key] = m[key]
+        end
+    end
+    if (type(book.subjects) ~= "table" or #book.subjects == 0)
+        and type(m.subjects) == "table" and #m.subjects > 0 then
+        book.subjects = m.subjects
+    end
+
+    book._enriched = true
+    if type(payload.sources) == "table" then
+        book._metadata_sources = payload.sources
+    elseif type(m.metadata_sources) == "table" then
+        book._metadata_sources = m.metadata_sources
+    end
+    book._metadata_cached = payload.cached and true or false
+    return book
+end
+
 function Ui.createBookMenuItem(book_data, parent_annas_instance)
-    local year_str = (book_data.year and book_data.year ~= "N/A" and tostring(book_data.year) ~= "0") and (" (" .. book_data.year .. ")") or ""
+    local year_str = (book_data.year and book_data.year ~= "N/A" and tostring(book_data.year) ~= "0" and book_data.year ~= "") and (" (" .. book_data.year .. ")") or ""
     local title_for_html = (type(book_data.title) == "string" and book_data.title) or T("Unknown Title")
     local title = util.htmlEntitiesToUtf8(title_for_html)
     local author_for_html = (type(book_data.author) == "string" and book_data.author) or T("Unknown Author")
@@ -593,6 +646,15 @@ function Ui.createBookMenuItem(book_data, parent_annas_instance)
             table.insert(additional_info_parts, book_data.format)
         end
     end
+    local pages_str = _cleanPages(book_data.pages)
+    if pages_str then
+        local prefix = book_data.pages_estimated and "~" or ""
+        table.insert(additional_info_parts, prefix .. pages_str .. " " .. T("p."))
+    end
+    local lang_val = book_data.language or book_data.lang
+    if lang_val and lang_val ~= "N/A" and lang_val ~= "" then
+        table.insert(additional_info_parts, lang_val)
+    end
     if book_data.size and book_data.size ~= "N/A" then table.insert(additional_info_parts, book_data.size) end
     if book_data.rating and book_data.rating ~= "N/A" then table.insert(additional_info_parts, _colon_concat(T("Rating"), book_data.rating)) end
 
@@ -600,14 +662,51 @@ function Ui.createBookMenuItem(book_data, parent_annas_instance)
         combined_text = combined_text .. " | " .. table.concat(additional_info_parts, " | ")
     end
 
-    return {
+    local menu_item
+    menu_item = {
         text = combined_text,
         callback = function()
-            Ui.showBookDetails(parent_annas_instance, book_data)
+            Ui.openBookDetails(parent_annas_instance, book_data, menu_item)
         end,
         keep_menu_open = true,
         original_book_data_ref = book_data,
     }
+    return menu_item
+end
+
+function Ui.openBookDetails(parent_annas, book_data, menu_item_ref)
+    if not book_data then
+        return
+    end
+    local has_endpoint = Scraper and Scraper.getOrdpresseConfig and Scraper.getOrdpresseConfig() ~= nil
+    if book_data._enriched or book_data.enriched or not has_endpoint or type(enrich_book) ~= "function" then
+        Ui.showBookDetails(parent_annas, book_data)
+        return
+    end
+
+    local loading_msg = Ui.showLoadingMessage(T("Fetching book metadata..."))
+    local task = function()
+        return enrich_book(book_data, false)
+    end
+    local on_success = function(payload)
+        Ui.closeMessage(loading_msg)
+        if type(payload) == "table" and payload.status == "ok" then
+            _mergeEnrichedMetadata(book_data, payload)
+            if menu_item_ref and parent_annas and parent_annas.active_results_menu then
+                local updated_item = Ui.createBookMenuItem(book_data, parent_annas)
+                menu_item_ref.text = updated_item.text
+                if parent_annas.active_results_menu.updateItems then
+                    parent_annas.active_results_menu:updateItems(nil, true)
+                end
+            end
+        end
+        Ui.showBookDetails(parent_annas, book_data)
+    end
+    local on_error = function()
+        Ui.closeMessage(loading_msg)
+        Ui.showBookDetails(parent_annas, book_data)
+    end
+    AsyncHelper.run(task, on_success, on_error, loading_msg)
 end
 
 function Ui.createSearchResultsMenu(parent_ui_ref, query_string, initial_menu_items, on_goto_page_handler)
@@ -691,7 +790,7 @@ function Ui.showBookDetails(parent_annas, book, clear_cache_callback)
         })
     end
 
-    if book.cover and book.cover ~= "" and book.hash then
+    if book.cover and book.cover ~= "" and (book.hash or book.md5) then
         table.insert(details_menu_items, {
             text = string.format("%s %s", T("Cover"), T("(tap to view)")),
             mandatory = "\u{25B7}",
@@ -700,8 +799,32 @@ function Ui.showBookDetails(parent_annas, book, clear_cache_callback)
             end})
     end
 
-    if book.year and book.year ~= "N/A" and tostring(book.year) ~= "0" then table.insert(details_menu_items, { text = _colon_concat(T("Year"), book.year), enabled = false }) end
-    if book.lang and book.lang ~= "N/A" then table.insert(details_menu_items, { text = _colon_concat(T("Language"), book.lang), enabled = false }) end
+    if type(book.description) == "string" and util.trim(book.description) ~= "" then
+        local clean_desc = util.htmlEntitiesToUtf8(util.trim(book.description))
+        clean_desc = string.gsub(clean_desc, "<[Bb][Rr]%s*/?>", "\n")
+        clean_desc = string.gsub(clean_desc, "</[Pp]>", "\n\n")
+        clean_desc = string.gsub(clean_desc, "<[^>]+>", "")
+        clean_desc = string.gsub(clean_desc, "(\n\r?%s*){2,}", "\n\n")
+        local flat_preview = clean_desc:gsub("%s+", " ")
+        if #flat_preview > 72 then
+            flat_preview = flat_preview:sub(1, 69) .. "..."
+        end
+        table.insert(details_menu_items, {
+            text = _colon_concat(T("Description"), flat_preview),
+            mandatory = "\u{25B7}",
+            callback = function()
+                Ui.showFullTextDialog(T("Description"), clean_desc)
+            end,
+        })
+    end
+
+    if book.year and book.year ~= "N/A" and tostring(book.year) ~= "0" and book.year ~= "" then
+        table.insert(details_menu_items, { text = _colon_concat(T("Year"), book.year), enabled = false })
+    end
+    local lang_val = book.language or book.lang
+    if lang_val and lang_val ~= "N/A" and lang_val ~= "" then
+        table.insert(details_menu_items, { text = _colon_concat(T("Language"), lang_val), enabled = false })
+    end
 
     if book.format and book.format ~= "N/A" then
         if can_download then
@@ -726,7 +849,7 @@ function Ui.showBookDetails(parent_annas, book, clear_cache_callback)
     end
 
     if book.size and book.size ~= "N/A" then table.insert(details_menu_items, { text = _colon_concat(T("Size"), book.size), enabled = false }) end
-    if book.rating and book.rating ~= "N/A" then table.insert(details_menu_items, { text = _colon_concat(T("Rating"), book.rating), enabled = false }) end
+    if book.rating and book.rating ~= "N/A" and book.rating ~= "" then table.insert(details_menu_items, { text = _colon_concat(T("Rating"), book.rating), enabled = false }) end
     if book.publisher and book.publisher ~= "" then
         local publisher_for_html = (type(book.publisher) == "string" and book.publisher) or ""
         table.insert(details_menu_items, { text = _colon_concat(T("Publisher"), util.htmlEntitiesToUtf8(publisher_for_html)), enabled = false })
@@ -735,9 +858,52 @@ function Ui.showBookDetails(parent_annas, book, clear_cache_callback)
         local series_for_html = (type(book.series) == "string" and book.series) or ""
         table.insert(details_menu_items, { text = _colon_concat(T("Series"), util.htmlEntitiesToUtf8(series_for_html)), enabled = false })
     end
-    if book.pages and book.pages ~= 0 then table.insert(details_menu_items, { text = _colon_concat(T("Pages"), book.pages), enabled = false }) end
+    local pages_val = _cleanPages(book.pages)
+    if pages_val then
+        local pages_display = book.pages_estimated
+            and string.format("~%s (%s)", pages_val, T("catalog"))
+            or pages_val
+        table.insert(details_menu_items, { text = _colon_concat(T("Pages"), pages_display), enabled = false })
+    end
+    if book.isbn and book.isbn ~= "" then
+        table.insert(details_menu_items, { text = _colon_concat(T("ISBN"), tostring(book.isbn)), enabled = false })
+    end
+    if type(book.subjects) == "table" and #book.subjects > 0 then
+        table.insert(details_menu_items, { text = _colon_concat(T("Subjects"), table.concat(book.subjects, ", ")), enabled = false })
+    end
+    local meta_sources = book._metadata_sources or book.metadata_sources
+    if type(meta_sources) == "table" and #meta_sources > 0 then
+        table.insert(details_menu_items, { text = _colon_concat(T("Metadata"), table.concat(meta_sources, ", ")), enabled = false })
+    end
 
     table.insert(details_menu_items, { text = "---" })
+
+    local has_endpoint = Scraper and Scraper.getOrdpresseConfig and Scraper.getOrdpresseConfig() ~= nil
+    if has_endpoint and type(enrich_book) == "function" then
+        table.insert(details_menu_items, {
+            text = T("Refresh Metadata"),
+            mandatory = "\u{25B7}",
+            callback = function()
+                if details_menu then UIManager:close(details_menu) end
+                local loading_msg = Ui.showLoadingMessage(T("Refreshing book metadata..."))
+                AsyncHelper.run(
+                    function() return enrich_book(book, true) end,
+                    function(payload)
+                        Ui.closeMessage(loading_msg)
+                        if type(payload) == "table" and payload.status == "ok" then
+                            _mergeEnrichedMetadata(book, payload)
+                        end
+                        Ui.showBookDetails(parent_annas, book, clear_cache_callback)
+                    end,
+                    function()
+                        Ui.closeMessage(loading_msg)
+                        Ui.showBookDetails(parent_annas, book, clear_cache_callback)
+                    end,
+                    loading_msg
+                )
+            end,
+        })
+    end
 
     table.insert(details_menu_items, {
         text = T("Back"),

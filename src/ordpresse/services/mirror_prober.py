@@ -9,6 +9,11 @@ from bs4 import BeautifulSoup
 import httpx
 
 from ordpresse.net_security import SSRFError, validate_outbound_url
+from ordpresse.services.metadata_enrichment import (
+    BookMetadataEnricher,
+    extract_isbn_from_text,
+    normalize_pages,
+)
 
 _REAL_HTTPX_GET = httpx.AsyncClient.get
 MAX_SEARCH_CACHE_ENTRIES = 500
@@ -287,6 +292,20 @@ class MirrorProberService:
             title = title_a.get_text(strip=True) if title_a else tds[0].get_text(strip=True)
             title = re.sub(r"\s+", " ", title).strip()
 
+            series = ""
+            series_a = tds[0].find("a", href=re.compile(r"series\.php"))
+            if series_a:
+                series_base = re.sub(r"\s+", " ", series_a.get_text(" ", strip=True)).strip()
+                vol_suffix = ""
+                nxt = series_a.next_sibling
+                if isinstance(nxt, str):
+                    m_vol = re.match(r"^\s*([№#]\s*\d+)", nxt)
+                    if m_vol:
+                        vol_suffix = " " + re.sub(r"\s+", "", m_vol.group(1))
+                series = f"{series_base}{vol_suffix}".strip()
+
+            isbn = extract_isbn_from_text(tds[0].get_text(" ", strip=True))
+
             author = tds[1].get_text(strip=True) if len(tds) > 1 else "Unknown Author"
             author = re.sub(r"\s*\((?:Author|author|auth\.)\)", "", author).strip()
             author = re.sub(r"\s+", " ", author).strip()
@@ -294,7 +313,9 @@ class MirrorProberService:
             publisher = tds[2].get_text(strip=True) if len(tds) > 2 else ""
             year = tds[3].get_text(strip=True) if len(tds) > 3 else ""
             lang = tds[4].get_text(strip=True) if len(tds) > 4 else ""
-            pages = tds[5].get_text(strip=True) if len(tds) > 5 else ""
+            raw_pages = tds[5].get_text(strip=True) if len(tds) > 5 else ""
+            parsed_pages = normalize_pages(raw_pages)
+            pages: int | str = parsed_pages if parsed_pages > 0 else ""
             size = tds[6].get_text(strip=True) if len(tds) > 6 else ""
             ext = tds[7].get_text(strip=True).lower() if len(tds) > 7 else "epub"
 
@@ -306,8 +327,11 @@ class MirrorProberService:
                 "extension": ext,
                 "size": size,
                 "language": lang,
+                "lang": lang,
                 "pages": pages,
                 "publisher": publisher,
+                "series": series,
+                "isbn": isbn,
                 "md5": md5,
                 "source": "libgen",
                 "download": "lgli",
@@ -333,13 +357,15 @@ class MirrorProberService:
         cached = self._search_cache.get(cache_key)
         if cached and (now - cached[0]) < self.ttl_seconds:
             self._search_cache.move_to_end(cache_key)
+            cached_results = [dict(r) for r in cached[1]]
+            BookMetadataEnricher(mirror_prober=self).overlay_cached_metadata(cached_results)
             return {
                 "status": "ok",
                 "query": cleaned_query,
                 "category": cat,
                 "languages": clean_langs,
-                "count": len(cached[1]),
-                "results": cached[1],
+                "count": len(cached_results),
+                "results": cached_results,
             }
 
         mirrors = await self.get_mirrors()
@@ -469,13 +495,15 @@ class MirrorProberService:
             self._search_cache.popitem(last=False)
         self._search_cache[cache_key] = (now, results)
         self._search_cache.move_to_end(cache_key)
+        enriched_results = [dict(r) for r in results]
+        BookMetadataEnricher(mirror_prober=self).overlay_cached_metadata(enriched_results)
         return {
             "status": "ok",
             "query": cleaned_query,
             "category": cat,
             "languages": clean_langs,
-            "count": len(results),
-            "results": results,
+            "count": len(enriched_results),
+            "results": enriched_results,
         }
 
     async def resolve_download_ticket(self, md5: str) -> dict[str, Any]:

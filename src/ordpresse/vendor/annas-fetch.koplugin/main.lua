@@ -389,8 +389,8 @@ end
 
 function Annas:downloadAndShowCover(book)
     local cover_url = book.cover
-    local book_id = book.id
-    local book_hash = book.hash
+    local book_id = book.id or book.md5
+    local book_hash = book.hash or book.md5
     local book_title = book.title
 
     if not (cover_url and book_id and book_hash) then

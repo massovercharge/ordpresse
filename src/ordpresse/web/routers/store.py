@@ -17,7 +17,7 @@ from ordpresse.web.plugin_store import (
     get_plugin_by_id,
     get_plugin_zip,
 )
-from ordpresse.web.state import laundry_service, mirror_prober
+from ordpresse.web.state import laundry_service, metadata_enricher, mirror_prober
 
 logger = logging.getLogger(__name__)
 
@@ -50,11 +50,39 @@ async def search_store_books_admin(q: str = "", category: str = "all_books", lan
     return await mirror_prober.search_books(q, category=category, languages=languages)
 
 
+@router.get("/api/v1/store/book-details")
+async def get_store_book_details_admin(
+    md5: str = "",
+    title: str = "",
+    author: str = "",
+    isbn: str = "",
+    year: str = "",
+    lang: str = "",
+    publisher: str = "",
+    pages: str = "",
+    series: str = "",
+    refresh: bool = False,
+):
+    """Enrich book metadata on demand via Google Books / Open Library / cache (LAN-Only)."""
+    return await metadata_enricher.enrich_book(
+        md5=md5,
+        title=title,
+        author=author,
+        isbn=isbn,
+        year=year,
+        language=lang,
+        publisher=publisher,
+        pages=pages,
+        series=series,
+        force_refresh=refresh,
+    )
+
+
 @router.get("/api/v1/store/download/annas-fetch")
 def download_annas_fetch_admin():
     """Direct web browser download of curated annas-fetch.koplugin.zip."""
     plugin = get_plugin_by_id("annas-fetch")
-    plugin_version = plugin.version if plugin else "1.2.10-ordpresse"
+    plugin_version = plugin.version if plugin else "1.2.11-ordpresse"
     try:
         zip_bytes = build_annas_fetch_zip()
     except FileNotFoundError as exc:

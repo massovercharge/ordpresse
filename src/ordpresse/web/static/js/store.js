@@ -69,6 +69,107 @@ async function loadStoreMirrors(forceRefresh = false) {
     }
 }
 
+window._lastBookSearchResults = [];
+
+function _formatBookPagesText(pages, isEstimated) {
+    const n = Number(pages);
+    if (!Number.isFinite(n) || n <= 0) return '';
+    return `${isEstimated ? '~' : ''}${Math.round(n)} s.`;
+}
+
+window.loadBookSearchDetails = async function (idx, forceRefresh = false) {
+    const b = (window._lastBookSearchResults || [])[idx];
+    const panel = document.getElementById(`book-details-panel-${idx}`);
+    if (!b || !panel) return;
+
+    if (!forceRefresh && !panel.classList.contains('hidden') && panel.dataset.loaded === '1') {
+        panel.classList.add('hidden');
+        return;
+    }
+
+    panel.classList.remove('hidden');
+    if (!forceRefresh && panel.dataset.loaded === '1') {
+        return;
+    }
+
+    panel.innerHTML = '<div class="text-[11px] text-slate-400 italic py-1">Henter beriget metadata (Google Books / Open Library)...</div>';
+
+    try {
+        const params = new URLSearchParams();
+        if (b.md5) params.set('md5', b.md5);
+        if (b.title) params.set('title', b.title);
+        if (b.author) params.set('author', b.author);
+        if (b.isbn) params.set('isbn', b.isbn);
+        if (b.year) params.set('year', String(b.year));
+        if (b.language || b.lang) params.set('lang', b.language || b.lang);
+        if (b.publisher) params.set('publisher', b.publisher);
+        if (b.pages) params.set('pages', String(b.pages));
+        if (b.series) params.set('series', b.series);
+        if (forceRefresh) params.set('refresh', 'true');
+
+        const res = await fetch(`/api/v1/store/book-details?${params.toString()}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const meta = data.metadata || {};
+
+        Object.keys(meta).forEach(k => {
+            if (['md5', 'format', 'extension', 'size', 'download', 'download_page', 'mirror'].includes(k)) return;
+            const v = meta[k];
+            if (v !== undefined && v !== null && v !== '') {
+                b[k] = v;
+            }
+        });
+        b.enriched = true;
+
+        // Update parent row summary (pages & year)
+        const rowPagesEl = document.getElementById(`book-row-pages-${idx}`);
+        if (rowPagesEl) {
+            const pTxt = _formatBookPagesText(b.pages, b.pages_estimated);
+            rowPagesEl.innerHTML = pTxt ? `Sidetal: <span class="text-slate-300">${escapeHtml(pTxt)}</span>` : '';
+        }
+        const rowYearEl = document.getElementById(`book-row-year-${idx}`);
+        if (rowYearEl && b.year) {
+            rowYearEl.textContent = `(${b.year})`;
+        }
+
+        const safeCover = safeHttpUrl(b.cover);
+        const pagesTxt = _formatBookPagesText(b.pages, b.pages_estimated);
+        const sources = Array.isArray(data.sources) && data.sources.length ? data.sources : (Array.isArray(b.metadata_sources) ? b.metadata_sources : []);
+        const subjects = Array.isArray(b.subjects) ? b.subjects : [];
+
+        panel.dataset.loaded = '1';
+        panel.innerHTML = `
+            <div class="flex flex-col sm:flex-row gap-3.5 text-[11px] bg-slate-950/60 border border-slate-800 rounded-xl p-3">
+                ${safeCover ? `<img src="${escapeHtml(safeCover)}" alt="" class="w-16 h-24 object-cover rounded-lg border border-slate-700 shrink-0 self-start">` : ''}
+                <div class="flex-1 space-y-2 min-w-0">
+                    ${b.description ? `<p class="text-slate-300 leading-relaxed">${escapeHtml(b.description)}</p>` : '<p class="text-slate-500 italic">Ingen beskrivelse fundet for denne udgave.</p>'}
+                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1.5 text-[11px] text-slate-400">
+                        <div><span class="text-slate-500">Sidetal:</span> <span class="text-slate-200">${pagesTxt ? escapeHtml(pagesTxt + (b.pages_estimated ? ' (katalog)' : '')) : '-'}</span></div>
+                        <div><span class="text-slate-500">Forlag:</span> <span class="text-slate-200">${b.publisher ? escapeHtml(b.publisher) : '-'}</span></div>
+                        <div><span class="text-slate-500">Udgivet:</span> <span class="text-slate-200">${b.year ? escapeHtml(String(b.year)) : '-'}</span></div>
+                        <div><span class="text-slate-500">ISBN:</span> <span class="text-slate-200 font-mono">${b.isbn ? escapeHtml(b.isbn) : '-'}</span></div>
+                        <div><span class="text-slate-500">Serie:</span> <span class="text-slate-200">${b.series ? escapeHtml(b.series) : '-'}</span></div>
+                        <div><span class="text-slate-500">Vurdering:</span> <span class="text-slate-200">${b.rating ? escapeHtml(String(b.rating)) : '-'}</span></div>
+                    </div>
+                    ${subjects.length ? `<div class="flex flex-wrap gap-1 pt-0.5">${subjects.map(s => `<span class="px-1.5 py-0.5 bg-slate-800 text-slate-300 border border-slate-700 rounded text-[10px]">${escapeHtml(s)}</span>`).join('')}</div>` : ''}
+                    <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/70">
+                        <div class="flex items-center gap-2 text-[10px] text-slate-500">
+                            <span>Kilder: ${sources.length ? escapeHtml(sources.join(', ')) : 'kun basisdata'}</span>
+                            ${data.cached ? '<span class="px-1.5 py-0.5 bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 rounded">Cache</span>' : ''}
+                        </div>
+                        <button type="button" data-action="book-details-refresh" data-book-idx="${idx}"
+                            class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded text-[10px] transition-colors cursor-pointer">
+                            ↻ Genindlæs metadata
+                        </button>
+                    </div>
+                </div>
+            </div>
+        `;
+    } catch (err) {
+        panel.innerHTML = `<div class="text-[11px] text-red-400 py-1">Kunne ikke hente ekstra metadata: ${escapeHtml(err.message)}</div>`;
+    }
+};
+
 window.runBookSearch = async function (query) {
     const bookSearchInput = document.getElementById('book-search-input');
     const bookSearchSubmitBtn = document.getElementById('book-search-submit-btn');
@@ -102,7 +203,9 @@ window.runBookSearch = async function (query) {
         const data = await res.json();
         const latency = Math.round(performance.now() - t0);
 
-        const count = (data.results || []).length;
+        const results = Array.isArray(data.results) ? data.results : [];
+        window._lastBookSearchResults = results;
+        const count = results.length;
         if (bookSearchCount) bookSearchCount.textContent = `Fundet ${count} ${count === 1 ? 'bog' : 'bøger'} for "${data.query || ''}"`;
         if (bookSearchLatency) bookSearchLatency.textContent = `⚡ ${latency} ms`;
 
@@ -112,28 +215,52 @@ window.runBookSearch = async function (query) {
         }
 
         if (bookSearchResultsList) {
-            bookSearchResultsList.innerHTML = data.results.map(b => {
+            bookSearchResultsList.innerHTML = results.map((b, idx) => {
                 const safeDlPage = safeHttpUrl(b.download_page);
+                const pagesTxt = _formatBookPagesText(b.pages, b.pages_estimated);
                 return `
-                <div class="p-3.5 hover:bg-slate-800/50 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div class="space-y-1 max-w-2xl">
-                        <div class="flex items-center gap-2">
-                            <span class="font-bold text-white text-xs">${escapeHtml(b.title)}</span>
-                            ${b.year ? `<span class="text-slate-400 text-[11px]">(${escapeHtml(b.year)})</span>` : ''}
+                <div class="p-3.5 hover:bg-slate-800/50 transition-colors">
+                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div class="space-y-1 max-w-2xl">
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <span class="font-bold text-white text-xs">${escapeHtml(b.title)}</span>
+                                <span id="book-row-year-${idx}" class="text-slate-400 text-[11px]">${b.year ? `(${escapeHtml(b.year)})` : ''}</span>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-x-3 text-[11px] text-slate-400">
+                                <span>Forfatter: <strong class="text-slate-300">${escapeHtml(b.author)}</strong></span>
+                                ${b.language ? `<span>Sprog: <span class="text-slate-300">${escapeHtml(b.language)}</span></span>` : ''}
+                                <span id="book-row-pages-${idx}">${pagesTxt ? `Sidetal: <span class="text-slate-300">${escapeHtml(pagesTxt)}</span>` : ''}</span>
+                                ${b.size ? `<span>Størrelse: <span class="text-slate-300">${escapeHtml(b.size)}</span></span>` : ''}
+                                ${b.series ? `<span>Serie: <span class="text-slate-300">${escapeHtml(b.series)}</span></span>` : ''}
+                                ${b.isbn ? `<span>ISBN: <span class="text-slate-300 font-mono">${escapeHtml(b.isbn)}</span></span>` : ''}
+                            </div>
                         </div>
-                        <div class="flex flex-wrap items-center gap-x-3 text-[11px] text-slate-400">
-                            <span>Forfatter: <strong class="text-slate-300">${escapeHtml(b.author)}</strong></span>
-                            ${b.language ? `<span>Sprog: <span class="text-slate-300">${escapeHtml(b.language)}</span></span>` : ''}
-                            ${b.size ? `<span>Størrelse: <span class="text-slate-300">${escapeHtml(b.size)}</span></span>` : ''}
+                        <div class="flex items-center gap-2 self-start sm:self-center shrink-0">
+                            <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${b.format === 'epub' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${escapeHtml((b.format || 'epub').toUpperCase())}</span>
+                            <button type="button" data-action="book-details" data-book-idx="${idx}" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded text-[11px] font-medium transition-colors cursor-pointer">Detaljer</button>
+                            ${safeDlPage ? `<a href="${escapeHtml(safeDlPage)}" target="_blank" rel="noopener" class="px-2.5 py-1 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded text-[11px] font-medium transition-colors">Hent</a>` : ''}
                         </div>
                     </div>
-                    <div class="flex items-center gap-2 self-start sm:self-center shrink-0">
-                        <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${b.format === 'epub' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${escapeHtml((b.format || 'epub').toUpperCase())}</span>
-                        ${safeDlPage ? `<a href="${escapeHtml(safeDlPage)}" target="_blank" rel="noopener" class="px-2.5 py-1 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded text-[11px] font-medium transition-colors">Hent</a>` : ''}
-                    </div>
+                    <div id="book-details-panel-${idx}" class="hidden mt-3"></div>
                 </div>
             `;
             }).join('');
+
+            if (!bookSearchResultsList.dataset.bound) {
+                bookSearchResultsList.dataset.bound = '1';
+                bookSearchResultsList.addEventListener('click', (ev) => {
+                    const btn = ev.target.closest('button[data-action]');
+                    if (!btn) return;
+                    const action = btn.dataset.action;
+                    const idx = Number(btn.dataset.bookIdx);
+                    if (!Number.isInteger(idx)) return;
+                    if (action === 'book-details') {
+                        window.loadBookSearchDetails(idx, false);
+                    } else if (action === 'book-details-refresh') {
+                        window.loadBookSearchDetails(idx, true);
+                    }
+                });
+            }
         }
     } catch (err) {
         if (bookSearchCount) bookSearchCount.textContent = 'Fejl under søgning';

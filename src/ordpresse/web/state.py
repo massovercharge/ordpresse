@@ -15,6 +15,7 @@ from ordpresse.pipeline import BuildResult
 from ordpresse.services.crosspoint_sync import CrossPointSyncService
 from ordpresse.services.epub_laundry import EpubLaundryService
 from ordpresse.services.goodreads_sync import GoodreadsSyncService
+from ordpresse.services.metadata_enrichment import BookMetadataEnricher
 from ordpresse.services.mirror_prober import MirrorProberService
 
 
@@ -33,6 +34,7 @@ STATIC_ASSET_VERSION = _compute_static_assets_hash()
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 templates.env.globals["static_version"] = STATIC_ASSET_VERSION
 mirror_prober = MirrorProberService()
+metadata_enricher = BookMetadataEnricher(mirror_prober=mirror_prober)
 laundry_service = EpubLaundryService()
 goodreads_service = GoodreadsSyncService()
 crosspoint_service = CrossPointSyncService()
