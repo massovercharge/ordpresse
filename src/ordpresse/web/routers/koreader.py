@@ -9,6 +9,7 @@ import re
 import sys
 from typing import Any, Optional
 import uuid
+import zipfile
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -158,24 +159,29 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
                 },
             )
 
-        # 2. Determine standardized filename
-        if raw_fn and raw_fn.lower().endswith(".epub"):
-            fn = canonical_filename(raw_fn[:-5], "", "epub")
+        # 2. Determine standardized filename while preserving known book formats
+        known_exts = {".epub", ".pdf", ".mobi", ".azw3", ".cbz", ".cbr", ".fb2", ".djvu", ".txt"}
+        raw_suffix = Path(raw_fn).suffix.lower() if raw_fn else ""
+        ext = raw_suffix.lstrip(".") if raw_suffix in known_exts else "epub"
+        if raw_fn and raw_suffix in known_exts:
+            fn = canonical_filename(Path(raw_fn).stem, "", ext)
         else:
-            fn = canonical_filename(raw_title or "Book", raw_author, "epub")
+            fn = canonical_filename(raw_title or "Book", raw_author, ext)
 
+        media_type_for_ext = "application/epub+zip" if ext == "epub" else "application/octet-stream"
         target_path = books_dir / fn
         if target_path.is_file():
             db.save_downloaded_book(
                 md5=md5,
-                title=raw_title or fn[:-5].replace("_", " "),
+                title=raw_title or Path(fn).stem.replace("_", " "),
                 author=raw_author or "Ukendt",
                 filename=fn,
                 size_bytes=target_path.stat().st_size,
+                format=ext,
             )
             return FileResponse(
                 target_path,
-                media_type="application/epub+zip",
+                media_type=media_type_for_ext,
                 filename=fn,
                 headers={
                     "X-MD5": md5,
@@ -196,11 +202,42 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
         from ordpresse.services.mirror_prober import BROWSER_UA
         import httpx
 
+        client = httpx.AsyncClient(
+            verify=True,
+            headers={"User-Agent": BROWSER_UA},
+            follow_redirects=True,
+            timeout=httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0),
+        )
+        stream_cm = client.stream("GET", download_url)
+        try:
+            resp = await stream_cm.__aenter__()
+        except Exception as exc:
+            await client.aclose()
+            raise HTTPException(status_code=502, detail="Kunne ikke oprette forbindelse til spejl.") from exc
+
+        if resp.status_code != 200:
+            try:
+                await stream_cm.__aexit__(None, None, None)
+            finally:
+                await client.aclose()
+            raise HTTPException(status_code=502, detail="Fejl ved hentning fra spejl.")
+
+        resp_headers = getattr(resp, "headers", None) or {}
+        raw_cl = str(resp_headers.get("content-length") or "").strip()
+        expected_cl: Optional[int] = int(raw_cl) if raw_cl.isdigit() and int(raw_cl) > 0 else None
+        if expected_cl is not None and expected_cl > MAX_KOREADER_UPLOAD_BYTES:
+            try:
+                await stream_cm.__aexit__(None, None, None)
+            finally:
+                await client.aclose()
+            raise HTTPException(status_code=413, detail="Downloadet bog overstiger den maksimale størrelse (100 MB).")
+
         temp_part = books_dir / f"{md5}.{uuid.uuid4().hex[:8]}.part"
 
         async def stream_and_cache_generator():
             p_file = None
             committed = False
+            stream_exc = (None, None, None)
             try:
                 try:
                     p_file = open(temp_part, "wb")
@@ -208,47 +245,61 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
                     logger.warning(f"Kunne ikke åbne temp-fil til bogarkiv: {e}")
 
                 total_bytes = 0
-                async with httpx.AsyncClient(
-                    verify=True,
-                    headers={"User-Agent": BROWSER_UA},
-                    follow_redirects=True,
-                    timeout=httpx.Timeout(120.0, connect=15.0),
-                ) as client:
-                    async with client.stream("GET", download_url) as resp:
-                        if resp.status_code != 200:
-                            raise HTTPException(status_code=502, detail="Fejl ved hentning fra spejl.")
-                        async for chunk in resp.aiter_bytes(chunk_size=65536):
-                            total_bytes += len(chunk)
-                            if total_bytes > MAX_KOREADER_UPLOAD_BYTES:
-                                raise ValueError("Downloadet bog overstiger den maksimale størrelse (100 MB).")
-                            if p_file:
-                                p_file.write(chunk)
-                            yield chunk
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_KOREADER_UPLOAD_BYTES:
+                        raise ValueError("Downloadet bog overstiger den maksimale størrelse (100 MB).")
+                    if p_file:
+                        p_file.write(chunk)
+                    yield chunk
 
                 if p_file:
                     p_file.close()
                     p_file = None
-                    if total_bytes > 1000:
-                        if fn.lower().endswith(".epub"):
-                            try:
-                                epub_raw = temp_part.read_bytes()
-                                wash_res = await laundry_service.process_epub(
-                                    epub_raw, LaundryOptions(heal_ocr_paragraphs=False)
+                    stream_complete = expected_cl is None or total_bytes >= expected_cl
+                    if total_bytes > 1000 and stream_complete:
+                        is_archive_fmt = ext in ("epub", "cbz")
+                        archive_ok = (not is_archive_fmt) or zipfile.is_zipfile(temp_part)
+                        if not archive_ok:
+                            logger.warning(f"Afbrudt/ugyldig ZIP for {fn} ({total_bytes} bytes), arkiveres ikke.")
+                        else:
+                            if ext == "epub":
+                                try:
+                                    epub_raw = temp_part.read_bytes()
+                                    wash_res = await laundry_service.process_epub(
+                                        epub_raw, LaundryOptions(heal_ocr_paragraphs=False)
+                                    )
+                                    temp_part.write_bytes(wash_res.epub_bytes)
+                                    total_bytes = len(wash_res.epub_bytes)
+                                except Exception as e:
+                                    logger.warning(f"Standard bogvask i download fejlede: {e}")
+                            if (not is_archive_fmt) or zipfile.is_zipfile(temp_part):
+                                os.replace(temp_part, target_path)
+                                committed = True
+                                db.save_downloaded_book(
+                                    md5=md5,
+                                    title=raw_title or Path(fn).stem.replace("_", " "),
+                                    author=raw_author or "Ukendt",
+                                    filename=fn,
+                                    size_bytes=total_bytes,
+                                    format=ext,
                                 )
-                                temp_part.write_bytes(wash_res.epub_bytes)
-                                total_bytes = len(wash_res.epub_bytes)
-                            except Exception as e:
-                                logger.warning(f"Standard bogvask i download fejlede: {e}")
-                        os.replace(temp_part, target_path)
-                        committed = True
-                        db.save_downloaded_book(
-                            md5=md5,
-                            title=raw_title or fn[:-5].replace("_", " "),
-                            author=raw_author or "Ukendt",
-                            filename=fn,
-                            size_bytes=total_bytes,
+                    elif not stream_complete:
+                        logger.warning(
+                            f"Afbrudt bogstream for {fn}: modtog {total_bytes} af {expected_cl} bytes."
                         )
+            except BaseException as exc:
+                stream_exc = (type(exc), exc, exc.__traceback__)
+                raise
             finally:
+                try:
+                    await stream_cm.__aexit__(*stream_exc)
+                except Exception:
+                    pass
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
                 if p_file is not None:
                     try:
                         p_file.close()
@@ -257,13 +308,17 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
                 if not committed:
                     temp_part.unlink(missing_ok=True)
 
+        out_headers = {
+            "Content-Disposition": f'attachment; filename="{fn}"',
+            "X-MD5": md5,
+        }
+        if expected_cl is not None:
+            out_headers["Content-Length"] = str(expected_cl)
+
         return StreamingResponse(
             stream_and_cache_generator(),
             media_type="application/octet-stream",
-            headers={
-                "Content-Disposition": f'attachment; filename="{fn}"',
-                "X-MD5": md5,
-            },
+            headers=out_headers,
         )
     elif action == "store_catalog":
         return JSONResponse(content=get_catalog_json())

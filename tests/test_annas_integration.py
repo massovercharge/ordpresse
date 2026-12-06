@@ -97,7 +97,7 @@ def test_api_store_download_annas_fetch():
     assert res.status_code == 200
     assert res.headers["content-type"] == "application/zip"
     assert res.headers["x-plugin-id"] == "annas-fetch"
-    assert res.headers["x-plugin-version"] == "1.2.12-ordpresse"
+    assert res.headers["x-plugin-version"] == "1.2.13-ordpresse"
     assert 'filename="annas-fetch.koplugin.zip"' in res.headers["content-disposition"]
 
     with zipfile.ZipFile(io.BytesIO(res.content), "r") as zf:
@@ -108,7 +108,7 @@ def test_api_store_download_annas_fetch():
         assert "annas-fetch.koplugin/src/scraper.lua" in names
 
         meta = zf.read("annas-fetch.koplugin/_meta.lua").decode("utf-8")
-        assert "1.2.12-ordpresse" in meta
+        assert "1.2.13-ordpresse" in meta
         ota = zf.read("annas-fetch.koplugin/annas/ota.lua").decode("utf-8")
         assert 'normalized_path:match("plugins/annas%-fetch%.koplugin$")' in ota
         scraper = zf.read("annas-fetch.koplugin/src/scraper.lua").decode("utf-8")
@@ -430,6 +430,119 @@ def test_mirror_prober_uses_libgen_gmode_lang_codes(monkeypatch):
         seen_urls.clear()
         asyncio.run(prober.search_books("Pippi", category="fiction", languages=[lang_in]))
         assert any("gmode=on" in u and f"lang%3A{expected_code}" in u for u in seen_urls), f"Expected {expected_code} for {lang_in}, got {seen_urls}"
+
+
+def test_luajit21_scraper_validates_downloaded_book_and_uses_speed_limit(tmp_path):
+    from pathlib import Path
+    import importlib.util
+
+    scraper_src = Path("src/ordpresse/vendor/annas-fetch.koplugin/src/scraper.lua").read_text(encoding="utf-8")
+    assert "--speed-limit 1024 --speed-time 45" in scraper_src
+    assert "--max-time 180" not in scraper_src
+
+    # Create real valid EPUB, truncated EPUB, HTML error, and PDF test files
+    valid_epub = tmp_path / "valid.epub"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr("content.xhtml", "<html/>" * 300)
+    valid_bytes = buf.getvalue()
+    valid_epub.write_bytes(valid_bytes)
+
+    truncated_epub = tmp_path / "truncated.epub"
+    # Keep header PK\x03\x04 and >1000 bytes, strip trailing EOCD PK\x05\x06
+    truncated_epub.write_bytes(valid_bytes[: max(1100, len(valid_bytes) - 40)])
+
+    html_file = tmp_path / "error.epub"
+    html_file.write_text("<html><body>Rate limit reached</body></html>" * 40, encoding="utf-8")
+
+    pdf_file = tmp_path / "book.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4\n" + (b"0" * 1500))
+
+    spec = importlib.util.spec_from_file_location(
+        "test_lua_vm_v160", Path(__file__).parent / "test_lua_vm_v160.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    env = mod.KOReaderTestEnv(tmp_path)
+    lua = env.lua
+    lua.execute(
+        f"""
+        package.path = "src/ordpresse/vendor/annas-fetch.koplugin/?.lua;src/ordpresse/vendor/annas-fetch.koplugin/annas/?.lua;" .. package.path
+        local Scraper = dofile("src/ordpresse/vendor/annas-fetch.koplugin/src/scraper.lua")
+
+        -- 1. Valid EPUB passes with curl exit 0 (LuaJIT) or true (Lua 5.2+)
+        local ok1, r1 = Scraper.isValidDownloadedBook("{valid_epub.as_posix()}", "epub", 0)
+        assert(ok1 == true, "Expected valid EPUB to pass, got: " .. tostring(r1))
+        local ok1b = Scraper.isValidDownloadedBook("{valid_epub.as_posix()}", "epub", true)
+        assert(ok1b == true)
+
+        -- 2. Non-zero curl exit (e.g. timeout 28) is rejected even on valid file
+        local ok2, r2 = Scraper.isValidDownloadedBook("{valid_epub.as_posix()}", "epub", 28)
+        assert(ok2 == false and r2:find("exit", 1, true) ~= nil)
+
+        -- 3. Truncated EPUB (PK\\x03\\x04 present, PK\\x05\\x06 missing) is rejected
+        local ok3, r3 = Scraper.isValidDownloadedBook("{truncated_epub.as_posix()}", "epub", 0)
+        assert(ok3 == false and r3:find("truncated", 1, true) ~= nil, "Expected truncated rejection, got: " .. tostring(r3))
+
+        -- 4. HTML error page is rejected
+        local ok4, r4 = Scraper.isValidDownloadedBook("{html_file.as_posix()}", "epub", 0)
+        assert(ok4 == false and r4:find("HTML", 1, true) ~= nil)
+
+        -- 5. Valid PDF passes
+        local ok5, r5 = Scraper.isValidDownloadedBook("{pdf_file.as_posix()}", "pdf", 0)
+        assert(ok5 == true, "Expected valid PDF to pass, got: " .. tostring(r5))
+        """
+    )
+
+
+def test_api_annas_download_forwards_content_length_and_skips_truncated_archive(monkeypatch):
+    from contextlib import asynccontextmanager
+    from ordpresse.services.opds_service import get_books_dir
+
+    client = TestClient(app)
+    db = Database()
+    raw_key, _ = db.create_api_key("Truncation Tester")
+    headers = {"X-API-Key": raw_key}
+
+    trunc_md5 = "f1f2f3f4f5f6f7f8f9f0a1a2a3a4a5a6"
+
+    async def mock_resolve_ticket(self, md5):
+        return {
+            "status": "ok",
+            "md5": md5,
+            "download_url": "https://libgen.li/get.php?md5=dummy&key=test",
+        }
+
+    monkeypatch.setattr(MirrorProberService, "resolve_download_ticket", mock_resolve_ticket)
+
+    @asynccontextmanager
+    async def mock_stream_truncated(self, method, url, **kwargs):
+        class MockTruncatedResponse:
+            status_code = 200
+            headers = {"content-length": "50000"}
+
+            async def aiter_bytes(self, chunk_size=65536):
+                # Only 2000 bytes delivered instead of 50000
+                yield b"PK\x03\x04" + (b"x" * 1996)
+
+        yield MockTruncatedResponse()
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", mock_stream_truncated)
+
+    res = client.get(
+        f"/api/v1/koreader/lookup?action=annas_download&md5={trunc_md5}&title=Truncated_Book",
+        headers=headers,
+    )
+    assert res.status_code == 200
+    assert res.headers.get("content-length") == "50000"
+    assert db.get_downloaded_book(trunc_md5) is None
+    books_dir = get_books_dir()
+    assert not any(trunc_md5 in p.name for p in books_dir.iterdir())
+    assert not (books_dir / "Truncated_Book.epub").exists()
+
 
 
 

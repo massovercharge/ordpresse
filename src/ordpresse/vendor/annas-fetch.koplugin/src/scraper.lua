@@ -747,6 +747,51 @@ function Scraper.downloadCover(book, target_path)
     return false, "No cover available"
 end
 
+function Scraper.isValidDownloadedBook(filepath, ext, exec_ok)
+    if exec_ok ~= 0 and exec_ok ~= true then
+        return false, "download command exited with status: " .. tostring(exec_ok)
+    end
+    if type(filepath) ~= "string" or filepath == "" then
+        return false, "missing filepath"
+    end
+    local f = io.open(filepath, "rb")
+    if not f then
+        return false, "file could not be opened"
+    end
+    local head = f:read(512) or ""
+    local sz = f:seek("end") or 0
+    if sz <= 1000 then
+        f:close()
+        return false, "file too small (" .. tostring(sz) .. " bytes)"
+    end
+    local head_lower = head:lower()
+    if head_lower:find("^%s*<!doctype html") or head_lower:find("^%s*<html") then
+        f:close()
+        return false, "response is an HTML page"
+    end
+    local norm_ext = tostring(ext or ""):lower()
+    if norm_ext == "epub" or norm_ext == "cbz" then
+        if head:sub(1, 4) ~= "PK\003\004" then
+            f:close()
+            return false, "missing ZIP header"
+        end
+        local tail_start = math.max(0, sz - 65557)
+        f:seek("set", tail_start)
+        local tail = f:read("*a") or ""
+        if not tail:find("PK\005\006", 1, true) then
+            f:close()
+            return false, "truncated ZIP archive (missing EOCD)"
+        end
+    elseif norm_ext == "pdf" then
+        if head:sub(1, 5) ~= "%PDF-" then
+            f:close()
+            return false, "missing PDF header"
+        end
+    end
+    f:close()
+    return true, nil
+end
+
 function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
     if not book or type(book.md5) ~= "string" or not book.md5:match("^[0-9a-fA-F]+$") or #book.md5 ~= 32 then
         return "Failed, invalid book metadata"
@@ -776,28 +821,25 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
         pcall(os.remove, temp_file)
         logger.info("AnnasFetch: Streaming book download from Ordpresse server: " .. redact_api_key(stream_url))
         local dl_cmd = string.format(
-            "curl -L -sS --max-time 180 %s %s -A %s -o %s -- %s 2>&1",
+            "curl -L -sS --fail --connect-timeout 20 --speed-limit 1024 --speed-time 45 %s %s -A %s -o %s -- %s 2>&1",
             curl_ca_flag(),
             extra_header,
             shell_quote(USER_AGENT),
             shell_quote(temp_file),
             shell_quote(stream_url)
         )
-        os.execute(dl_cmd)
-        local f = io.open(temp_file, "rb")
-        if f then
-            local head = f:read(512) or ""
-            local sz = f:seek("end")
-            f:close()
-            local is_html = head:find("^%s*<!doctype html") or head:find("^%s*<html")
-            if sz and sz > 1000 and not is_html then
-                os.rename(temp_file, filename)
-                logger.info("AnnasFetch: Download complete via server stream: " .. filename .. " (" .. sz .. " bytes)")
-                return filename
-            else
-                logger.warn("AnnasFetch: Server stream download returned invalid content or HTML. Falling back to ticket/mirrors.")
-                pcall(os.remove, temp_file)
-            end
+        local dl_ok = os.execute(dl_cmd)
+        local valid, reason = Scraper.isValidDownloadedBook(temp_file, ext, dl_ok)
+        if valid then
+            local f_sz = io.open(temp_file, "rb")
+            local sz = f_sz and (f_sz:seek("end") or 0) or 0
+            if f_sz then f_sz:close() end
+            os.rename(temp_file, filename)
+            logger.info("AnnasFetch: Download complete via server stream: " .. filename .. " (" .. sz .. " bytes)")
+            return filename
+        else
+            logger.warn("AnnasFetch: Server stream download failed validation (" .. tostring(reason) .. "). Falling back to ticket/mirrors.")
+            pcall(os.remove, temp_file)
         end
     end
 
@@ -840,7 +882,7 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
         pcall(os.remove, temp_file)
         logger.info("AnnasFetch: Downloading from server-resolved ticket: " .. redact_api_key(direct_ticket_url))
         local dl_cmd = string.format(
-            "curl -L -sS --max-time 180 %s -A %s -c %s -b %s -o %s -- %s 2>&1",
+            "curl -L -sS --fail --connect-timeout 20 --speed-limit 1024 --speed-time 45 %s -A %s -c %s -b %s -o %s -- %s 2>&1",
             curl_ca_flag(),
             shell_quote(USER_AGENT),
             shell_quote(COOKIE_JAR),
@@ -848,21 +890,18 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
             shell_quote(temp_file),
             shell_quote(direct_ticket_url)
         )
-        os.execute(dl_cmd)
-        local f = io.open(temp_file, "rb")
-        if f then
-            local head = f:read(512) or ""
-            local sz = f:seek("end")
-            f:close()
-            local is_html = head:find("^%s*<!doctype html") or head:find("^%s*<html")
-            if sz and sz > 1000 and not is_html then
-                os.rename(temp_file, filename)
-                logger.info("AnnasFetch: Download complete: " .. filename .. " (" .. sz .. " bytes)")
-                return filename
-            else
-                logger.warn("AnnasFetch: Server ticket download returned invalid content or HTML. Falling back to direct mirrors.")
-                pcall(os.remove, temp_file)
-            end
+        local dl_ok = os.execute(dl_cmd)
+        local valid, reason = Scraper.isValidDownloadedBook(temp_file, ext, dl_ok)
+        if valid then
+            local f_sz = io.open(temp_file, "rb")
+            local sz = f_sz and (f_sz:seek("end") or 0) or 0
+            if f_sz then f_sz:close() end
+            os.rename(temp_file, filename)
+            logger.info("AnnasFetch: Download complete: " .. filename .. " (" .. sz .. " bytes)")
+            return filename
+        else
+            logger.warn("AnnasFetch: Server ticket download failed validation (" .. tostring(reason) .. "). Falling back to direct mirrors.")
+            pcall(os.remove, temp_file)
         end
     end
 
@@ -896,7 +935,7 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
                 pcall(os.remove, temp_file)
 
                 local dl_cmd = string.format(
-                    "curl -L -sS --max-time 180 %s -A %s -c %s -b %s -o %s -- %s 2>&1",
+                    "curl -L -sS --fail --connect-timeout 20 --speed-limit 1024 --speed-time 45 %s -A %s -c %s -b %s -o %s -- %s 2>&1",
                     curl_ca_flag(),
                     shell_quote(USER_AGENT),
                     shell_quote(COOKIE_JAR),
@@ -906,21 +945,17 @@ function Scraper.download_book(book, path, progress_callback, is_cancelled_func)
                 )
 
                 local dl_ok = os.execute(dl_cmd)
-                local f = io.open(temp_file, "rb")
-                if f then
-                    local head = f:read(512) or ""
-                    local sz = f:seek("end")
-                    f:close()
-
-                    local is_html = head:find("^%s*<!doctype html") or head:find("^%s*<html")
-                    if sz and sz > 1000 and not is_html then
-                        os.rename(temp_file, filename)
-                        logger.info("AnnasFetch: Download complete: " .. filename .. " (" .. sz .. " bytes)")
-                        return filename
-                    else
-                        logger.warn("AnnasFetch: Download from " .. base_url .. " returned HTML or invalid file.")
-                        pcall(os.remove, temp_file)
-                    end
+                local valid, reason = Scraper.isValidDownloadedBook(temp_file, ext, dl_ok)
+                if valid then
+                    local f_sz = io.open(temp_file, "rb")
+                    local sz = f_sz and (f_sz:seek("end") or 0) or 0
+                    if f_sz then f_sz:close() end
+                    os.rename(temp_file, filename)
+                    logger.info("AnnasFetch: Download complete: " .. filename .. " (" .. sz .. " bytes)")
+                    return filename
+                else
+                    logger.warn("AnnasFetch: Download from " .. base_url .. " failed validation (" .. tostring(reason) .. ").")
+                    pcall(os.remove, temp_file)
                 end
             end
         end
