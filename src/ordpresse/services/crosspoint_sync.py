@@ -336,7 +336,7 @@ class CrossPointSyncService:
                     and existing_snap is not None
                     and int(existing_snap.get("synced_to_goodreads") or 0) == 0
                     and not is_old_finished
-                    and (pct > start_thresh or is_finished)
+                    and (pct >= start_thresh or is_finished)
                 )
                 changed = (
                     force_all
@@ -368,7 +368,7 @@ class CrossPointSyncService:
                     continue
 
                 gr_synced_flag = 0
-                if gr_enabled and (pct > 0.0 or is_finished):
+                if gr_enabled and (pct >= start_thresh or is_finished):
                     event_date = format_utc_date_from_timestamp(remote_ts)
                     gr_res = await goodreads_service.sync_reading_event(
                         partial_md5=doc,

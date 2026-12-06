@@ -1,8 +1,10 @@
 --[[
-    Ordpresse Læse-Synk (v1.7.1)
+    Ordpresse Læse-Synk (v1.7.2)
     1-kliks læseposition-synkronisering mod Ordpresse-serveren (Kindle, Kobo, CrossPoint & mobil).
     Nul konfiguration: bruger automatisk ordpresse.koplugin/config.lua.
 --]]
+
+local AUTO_SYNC_MIN_PERCENT = 2.0
 
 local ButtonDialog = require("ui/widget/buttondialog")
 local ConfirmBox = require("ui/widget/confirmbox")
@@ -398,6 +400,12 @@ function OrdpresseKosync:getBookProgressState(is_close)
     }
 end
 
+function OrdpresseKosync:shouldAutoSync(state)
+    if type(state) ~= "table" then return false end
+    local pct = tonumber(state.percentage) or 0
+    return pct >= AUTO_SYNC_MIN_PERCENT
+end
+
 function OrdpresseKosync:pushProgress(interactive, is_close)
     local cfg = self:loadConfig()
     if not cfg then
@@ -408,6 +416,9 @@ function OrdpresseKosync:pushProgress(interactive, is_close)
     end
     local state = self:getBookProgressState(is_close)
     if not state then return end
+    if not interactive and not self:shouldAutoSync(state) then
+        return
+    end
 
     if NetworkMgr and NetworkMgr.isConnected and not NetworkMgr:isConnected() then
         self:enqueueOfflineState(state)
@@ -723,7 +734,7 @@ function OrdpresseKosync:onCloseDocument()
     else
         pcall(function()
             local state = self:getBookProgressState(true)
-            if state then self:enqueueOfflineState(state) end
+            if state and self:shouldAutoSync(state) then self:enqueueOfflineState(state) end
         end)
     end
 end
@@ -734,7 +745,7 @@ function OrdpresseKosync:onSuspend()
     else
         pcall(function()
             local state = self:getBookProgressState(false)
-            if state then self:enqueueOfflineState(state) end
+            if state and self:shouldAutoSync(state) then self:enqueueOfflineState(state) end
         end)
     end
 end

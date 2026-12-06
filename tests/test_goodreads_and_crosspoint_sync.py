@@ -1308,3 +1308,124 @@ async def _run_goodreads_edition_rebind_and_missing_shelf_self_healing(tmp_path)
         and p["data"].get("user_status[percent]") == "45"
         for p in posts
     )
+
+
+def test_luajit21_kosync_2pct_auto_sync_threshold(tmp_path, client):
+    """Auto-sync (close/suspend) skips books below 2.0%, while manual interactive Push still works."""
+    spec = importlib.util.spec_from_file_location("test_lua_vm_v160", Path(__file__).parent / "test_lua_vm_v160.py")
+    assert spec and spec.loader
+    vm_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vm_mod)
+    KOReaderTestEnv = vm_mod.KOReaderTestEnv
+
+    db = Database()
+    api_key, _ = db.create_api_key("Kindle 2pct Threshold")
+    env = KOReaderTestEnv(tmp_path, client=client, api_key=api_key, device_name="Kindle 2pct")
+
+    recorded_reqs: list[tuple[str, str]] = []
+    orig_request = client.request
+
+    def tracking_request(method, url, *args, **kwargs):
+        recorded_reqs.append((str(method), str(url)))
+        return orig_request(method, url, *args, **kwargs)
+
+    client.request = tracking_request
+    try:
+        kosync_cls = env.lua.eval('dofile("src/ordpresse/vendor/ordpresse-kosync.koplugin/main.lua")')
+        pct_holder = [0.01]  # 1.0% (below 2.0%)
+        inst = kosync_cls.new(kosync_cls, env.lua.table_from({
+            "ui": env.lua.table_from({
+                "document": env.lua.table_from({"file": "/books/hurtig_tjek.epub"}),
+                "doc_props": env.lua.table_from({"display_title": "Hurtig Tjek", "authors": "Test Forfatter"}),
+                "rolling": env.lua.table_from({"getLastPercent": lambda *a: pct_holder[0]}),
+            }),
+        }))
+
+        assert inst.shouldAutoSync(inst, env.lua.table_from({"percentage": 0.5})) is False
+        assert inst.shouldAutoSync(inst, env.lua.table_from({"percentage": 1.9})) is False
+        assert inst.shouldAutoSync(inst, env.lua.table_from({"percentage": 2.0})) is True
+        assert inst.shouldAutoSync(inst, env.lua.table_from({"percentage": 15.0})) is True
+
+        # Non-interactive close/suspend at 1.0% -> 0 HTTP requests, 0 offline queue items
+        inst.pushProgress(inst, False, True)
+        inst.onCloseDocument(inst)
+        inst.onSuspend(inst)
+        assert recorded_reqs == []
+        assert inst.getOfflineQueueCount(inst) == 0
+
+        # Manual interactive Push at 1.0% STILL works
+        inst.pushProgress(inst, True, False)
+        assert len(recorded_reqs) == 1
+        assert recorded_reqs[0][0] == "PUT"
+        assert "/api/v1/koreader/sync/progress" in recorded_reqs[0][1]
+        assert "[✓] Læseposition gemt (1.0 %)." in str(env.shown_widgets[-1]["widget"]["text"])
+
+        # Auto-sync at >= 2.0% pushes normally
+        pct_holder[0] = 0.025  # 2.5%
+        inst.pushProgress(inst, False, True)
+        assert len(recorded_reqs) == 2
+    finally:
+        client.request = orig_request
+
+
+def test_crosspoint_sync_skips_goodreads_below_start_threshold(tmp_path):
+    asyncio.run(_run_crosspoint_sync_skips_goodreads_below_start_threshold(tmp_path))
+
+
+async def _run_crosspoint_sync_skips_goodreads_below_start_threshold(tmp_path):
+    db = _isolated_db(tmp_path)
+    now_ts = int(time.time())
+    db.save_goodreads_config(
+        enabled=True,
+        cookie_header="session-id=ok",
+        user_id="424242",
+        session_valid=True,
+        crosspoint_enabled=True,
+        crosspoint_username="daniel",
+        crosspoint_auth_key="abcd" * 8,
+        start_threshold_pct=2.0,
+    )
+    db.upsert_goodreads_mapping({
+        "partial_md5": "doc_1pct",
+        "title": "Kort Kig Bog",
+        "author": "Test Forfatter",
+        "goodreads_book_id": "555",
+        "status": "matched",
+    })
+
+    gr_mock = MockGoodreadsRouter()
+    gr_svc = GoodreadsSyncService(
+        db=db,
+        transport=httpx.MockTransport(gr_mock.handler),
+        date_provider=lambda: "2026-12-06",
+    )
+
+    remote_pct = [0.01]  # 1.0% first, then 2.5%
+
+    def cp_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "document": "doc_1pct",
+                        "title": "Kort Kig Bog",
+                        "authors": "Test Forfatter",
+                        "percentage": remote_pct[0],
+                        "status": "reading",
+                        "device": "Kindle",
+                        "timestamp": now_ts if remote_pct[0] < 0.02 else now_ts + 60,
+                    }
+                ]
+            },
+        )
+
+    cp_svc = CrossPointSyncService(db=db, transport=httpx.MockTransport(cp_handler))
+    res1 = await cp_svc.poll_and_sync(gr_svc, now_ts=now_ts)
+    assert res1["synced_to_goodreads"] == 0
+    assert gr_mock.posts == []
+
+    remote_pct[0] = 0.025  # 2.5% -> reaches >= 2.0%
+    res2 = await cp_svc.poll_and_sync(gr_svc, now_ts=now_ts + 60)
+    assert res2["synced_to_goodreads"] == 1
+    assert len(gr_mock.posts) >= 1
