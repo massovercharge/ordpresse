@@ -226,11 +226,15 @@ window.renderBookSearchResults = function () {
         const safeDlPage = safeHttpUrl(b.download_page);
         const pagesTxt = _formatBookPagesText(b.pages, b.pages_estimated);
         const inArchive = b.md5 && window._archivedBookMd5s && window._archivedBookMd5s.has(String(b.md5).toLowerCase());
+        const isEpubHit = (b.format || 'epub').toLowerCase() === 'epub';
         const actionBtn = inArchive
             ? `<button type="button" data-tab-switch="tab-archive" class="px-2.5 py-1 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/40 rounded text-[11px] font-semibold transition-colors cursor-pointer flex items-center gap-1" title="Bogen ligger allerede i dit bogarkiv og OPDS"><span>✓</span><span>I arkivet</span></button>`
             : (b.md5
                 ? `<button type="button" data-action="queue-download" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 rounded text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1" title="Hent bogen i baggrunden til centralt arkiv og OPDS"><span>⬇</span><span>Hent til arkiv</span></button>`
                 : '');
+        const pdfBtn = (b.md5 && isEpubHit)
+            ? `<button type="button" data-action="queue-download-pdf" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1" title="Hent bogen og konvertér direkte til Kindle-optimeret PDF i baggrunden"><span>📄</span><span>Hent som PDF</span></button>`
+            : '';
         return `
         <div class="p-3.5 hover:bg-slate-800/50 transition-colors">
             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -252,6 +256,7 @@ window.renderBookSearchResults = function () {
                     <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${b.format === 'epub' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${escapeHtml((b.format || 'epub').toUpperCase())}</span>
                     <button type="button" data-action="book-details" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded text-[11px] font-medium transition-colors cursor-pointer">Detaljer</button>
                     ${actionBtn}
+                    ${pdfBtn}
                     ${safeDlPage ? `<a href="${escapeHtml(safeDlPage)}" target="_blank" rel="noopener" class="px-2 py-1 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded text-[11px] font-medium transition-colors" title="Åbn spejlside">↗</a>` : ''}
                 </div>
             </div>
@@ -275,7 +280,9 @@ window.renderBookSearchResults = function () {
             } else if (action === 'book-details-refresh') {
                 window.loadBookSearchDetails(idx, true);
             } else if (action === 'queue-download') {
-                window.queueBookDownload(idx, btn);
+                window.queueBookDownload(idx, btn, '');
+            } else if (action === 'queue-download-pdf') {
+                window.queueBookDownload(idx, btn, 'pdf');
             }
         });
     }
@@ -1471,7 +1478,7 @@ window.dismissBookJob = async function (jobId) {
     window.pollBookJobs(true);
 };
 
-window.queueBookDownload = async function (bookIdx, btnEl) {
+window.queueBookDownload = async function (bookIdx, btnEl, convertTo = '') {
     const b = (window._lastBookSearchResults || [])[bookIdx];
     if (!b || !b.md5) return;
     const origHtml = btnEl ? btnEl.innerHTML : '';
@@ -1488,20 +1495,27 @@ window.queueBookDownload = async function (bookIdx, btnEl) {
                 title: b.title || '',
                 author: b.author || '',
                 format: b.format || 'epub',
+                convert_to: convertTo || '',
             }),
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
         if (btnEl) {
-            btnEl.innerHTML = data.status === 'already_exists'
-                ? '<span>✓</span><span>I arkiv</span>'
-                : '<span>✓</span><span>I baggrundskø</span>';
+            if (convertTo === 'pdf') {
+                btnEl.innerHTML = data.status === 'already_exists'
+                    ? '<span>✓</span><span>PDF i arkiv</span>'
+                    : '<span>✓</span><span>PDF i kø</span>';
+            } else {
+                btnEl.innerHTML = data.status === 'already_exists'
+                    ? '<span>✓</span><span>I arkiv</span>'
+                    : '<span>✓</span><span>I baggrundskø</span>';
+            }
         }
         window.pollBookJobs(true);
     } catch (err) {
         if (btnEl) {
             btnEl.disabled = false;
-            btnEl.innerHTML = origHtml || '<span>⬇</span><span>Hent til arkiv</span>';
+            btnEl.innerHTML = origHtml || (convertTo === 'pdf' ? '<span>📄</span><span>Hent som PDF</span>' : '<span>⬇</span><span>Hent til arkiv</span>');
         }
         alert(`Kunne ikke sætte bogen i kø: ${err.message}`);
     }
@@ -1551,7 +1565,8 @@ window.pollBookJobs = async function (force = false) {
             const isDone = j.status === 'done';
             const isFailed = j.status === 'failed';
             const pct = Math.max(0, Math.min(100, Number(j.progress_pct || 0)));
-            const icon = j.job_type === 'convert' ? '🖼️' : '⬇️';
+            const icon = (j.job_type === 'convert' || j.convert_to) ? '📄' : '⬇️';
+            const fmtBadge = j.convert_to ? `${j.target_format || 'epub'} → ${j.convert_to}` : (j.target_format || '');
             const barClass = isFailed ? 'bg-red-500' : (isDone ? 'bg-emerald-500' : 'bg-amber-400');
             const stageColor = isFailed ? 'text-red-400' : (isDone ? 'text-emerald-400' : 'text-amber-200');
             return `
@@ -1560,7 +1575,7 @@ window.pollBookJobs = async function (force = false) {
                         <div class="flex items-center gap-2 min-w-0">
                             <span>${icon}</span>
                             <span class="font-semibold text-slate-100 truncate">${escapeHtml(j.title)}</span>
-                            <span class="px-1.5 py-0.5 rounded font-mono text-[9px] uppercase bg-slate-800 text-slate-300 border border-slate-700">${escapeHtml(j.target_format || '')}</span>
+                            <span class="px-1.5 py-0.5 rounded font-mono text-[9px] uppercase bg-slate-800 text-slate-300 border border-slate-700">${escapeHtml(fmtBadge)}</span>
                         </div>
                         <div class="flex items-center gap-2 shrink-0">
                             <span class="text-[11px] ${stageColor}">${escapeHtml(j.stage || j.status)}</span>

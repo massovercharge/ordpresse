@@ -188,3 +188,124 @@ def test_background_convert_job_and_koreader_queue_actions():
         assert k_status.status_code == 200
         assert k_status.json()["status"] == "ok"
         assert any(j["id"] == job_id for j in k_status.json()["jobs"])
+
+
+def test_background_direct_download_and_convert_to_pdf(monkeypatch):
+    import hashlib
+
+    book_job_queue._jobs.clear()
+    db = Database()
+    books_dir = get_books_dir()
+    books_dir.mkdir(parents=True, exist_ok=True)
+    epub_bytes = _make_valid_epub(title="Ronja Røverdatter", author="Lindgren, Astrid")
+    md5 = "c1c2c3d4e5f6c1c2c3d4e5f6c1c2c3d4"
+    fake_pdf = b"%PDF-1.4\n%direct-pdf-payload\n"
+    expected_pdf_md5 = hashlib.md5(fake_pdf).hexdigest()
+    fake_res = FxlConvertResult(
+        output_bytes=fake_pdf,
+        output_format="pdf",
+        page_count=12,
+        viewport_width=1000,
+        viewport_height=1333,
+        processing_ms=80,
+    )
+
+    stream_calls = 0
+
+    def mock_stream(self, method: str, url: str, **kwargs):
+        nonlocal stream_calls
+        stream_calls += 1
+        return _FakeStreamResponse(epub_bytes)
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", mock_stream)
+
+    with TestClient(app) as client:
+        client.cookies.set("ordpresse_session", create_session_token(db))
+        with (
+            patch.object(
+                book_job_queue.mirror_prober,
+                "resolve_download_ticket",
+                new=AsyncMock(return_value={"status": "ok", "download_url": "https://libgen.li/dl/999"}),
+            ),
+            patch.object(
+                book_job_queue.fxl_converter,
+                "convert_epub",
+                new=AsyncMock(return_value=fake_res),
+            ) as mock_conv,
+        ):
+            r1 = client.post(
+                "/api/books/jobs/download",
+                json={"md5": md5, "title": "Ronja Røverdatter", "author": "Lindgren, Astrid", "format": "epub", "convert_to": "pdf"},
+            )
+            assert r1.status_code == 202
+            job_data = r1.json()["job"]
+            assert job_data["convert_to"] == "pdf"
+            jobs = _wait_jobs_settled(client)
+
+            assert mock_conv.await_count == 1
+            assert mock_conv.await_args.args[0] == epub_bytes
+            assert mock_conv.await_args.kwargs.get("output_format") == "pdf"
+
+        done_job = next(j for j in jobs if j["id"] == job_data["id"])
+        assert done_job["status"] == "done"
+        assert done_job["result_book"]["format"] == "pdf"
+        assert done_job["result_book"]["md5"] == expected_pdf_md5
+        assert done_job["result_book"]["page_count"] == 12
+        assert stream_calls == 1
+
+        # Source EPUB must not be saved separately; only converted PDF is saved
+        assert db.get_downloaded_book(md5) is None
+        saved_pdf = db.get_downloaded_book(expected_pdf_md5)
+        assert saved_pdf is not None
+        assert saved_pdf["format"] == "pdf"
+        assert saved_pdf["download_source"] == f"fxl_convert:{md5}"
+        assert (books_dir / saved_pdf["filename"]).read_bytes() == fake_pdf
+
+        # Second POST with convert_to="pdf" returns already_exists cleanly
+        r_dup = client.post(
+            "/api/books/jobs/download",
+            json={"md5": md5, "title": "Ronja Røverdatter", "format": "epub", "convert_to": "pdf"},
+        )
+        assert r_dup.status_code == 200
+        assert r_dup.json()["status"] == "already_exists"
+
+        # Case 2: Source EPUB already in archive -> queues convert job directly without re-downloading
+        archived_md5 = "d1d2d3d4e5f6d1d2d3d4e5f6d1d2d3d4"
+        archived_epub = _make_valid_epub(title="Karlsson på taget", author="Lindgren, Astrid")
+        (books_dir / "Karlsson_src.epub").write_bytes(archived_epub)
+        db.save_downloaded_book(
+            md5=archived_md5,
+            title="Karlsson på taget",
+            author="Astrid Lindgren",
+            filename="Karlsson_src.epub",
+            size_bytes=len(archived_epub),
+            format="epub",
+        )
+        fake_pdf2 = b"%PDF-1.4\n%from-archive-epub\n"
+        fake_res2 = FxlConvertResult(
+            output_bytes=fake_pdf2,
+            output_format="pdf",
+            page_count=8,
+            viewport_width=1000,
+            viewport_height=1333,
+            processing_ms=40,
+        )
+        with patch.object(
+            book_job_queue.fxl_converter,
+            "convert_epub",
+            new=AsyncMock(return_value=fake_res2),
+        ) as mock_conv2:
+            r_arch = client.post(
+                "/api/books/jobs/download",
+                json={"md5": archived_md5, "title": "Karlsson på taget", "format": "epub", "convert_to": "pdf"},
+            )
+            assert r_arch.status_code == 202
+            arch_job = r_arch.json()["job"]
+            assert arch_job["job_type"] == "convert"
+            jobs2 = _wait_jobs_settled(client)
+            assert mock_conv2.await_count == 1
+            assert stream_calls == 1  # No extra mirror download!
+
+        done_arch = next(j for j in jobs2 if j["id"] == arch_job["id"])
+        assert done_arch["status"] == "done"
+        assert done_arch["result_book"]["format"] == "pdf"

@@ -74,6 +74,7 @@ class BookJob:
     title: str
     author: str
     target_format: str
+    convert_to: str = ""
     refetch_source: bool = False
     status: str = "queued"  # "queued" | "running" | "done" | "failed"
     stage: str = "I kø..."
@@ -94,6 +95,7 @@ class BookJob:
             "title": self.title,
             "author": self.author,
             "target_format": self.target_format,
+            "convert_to": self.convert_to,
             "refetch_source": self.refetch_source,
             "status": self.status,
             "stage": self.stage,
@@ -161,17 +163,24 @@ class BookJobQueueService:
         title: str = "",
         author: str = "",
         target_format: str = "epub",
+        convert_to: str = "",
     ) -> BookJob:
         cleaned_md5 = md5.strip().lower()
         fmt = (target_format or "epub").strip().lstrip(".").lower()
         if fmt not in ALLOWED_BOOK_FORMATS:
             fmt = "epub"
+        conv = (convert_to or "").strip().lstrip(".").lower()
+        if conv and conv not in ("pdf", "cbz"):
+            raise ValueError("Konvertering skal være 'pdf' eller 'cbz'.")
+        if conv and fmt != "epub":
+            raise ValueError("Kun EPUB-bøger kan konverteres direkte.")
 
         for job in reversed(self._jobs.values()):
             if (
                 job.job_type == "download"
                 and job.md5 == cleaned_md5
                 and job.target_format == fmt
+                and job.convert_to == conv
                 and job.status in ("queued", "running")
             ):
                 return job
@@ -186,7 +195,8 @@ class BookJobQueueService:
             title=clean_title,
             author=clean_author,
             target_format=fmt,
-            stage="I download-kø...",
+            convert_to=conv,
+            stage=f"I download + {conv.upper()}-kø..." if conv else "I download-kø...",
         )
         self._jobs[job.id] = job
         self._prune_old_jobs()
@@ -351,12 +361,103 @@ class BookJobQueueService:
         return data
 
     async def _run_download_job(self, job: BookJob) -> None:
-        from ordpresse.web.routers.books import extract_epub_metadata
+        from ordpresse.web.routers.books import extract_epub_cover_bytes, extract_epub_metadata
 
         db = Database()
         books_dir = get_books_dir()
         books_root = books_dir.resolve()
         ext = job.target_format
+        conv_fmt = (job.convert_to or "").strip().lower()
+
+        if conv_fmt in ("pdf", "cbz"):
+            raw_bytes = await self._stream_download_from_mirror(
+                job,
+                job.md5,
+                pct_start=10,
+                pct_end=50,
+                stage_prefix="Downloader EPUB",
+            )
+            if not raw_bytes.startswith(b"PK\x03\x04"):
+                raise ValueError("Downloadet fil er ikke en gyldig EPUB-arkivfil.")
+
+            final_title = normalize_book_title(job.title)
+            final_author = normalize_author_name(job.author)
+            opf_title, opf_author = extract_epub_metadata(raw_bytes, fallback_filename=job.title)
+            if opf_title != "Ukendt titel":
+                final_title = opf_title
+            if opf_author != "Ukendt forfatter":
+                final_author = opf_author
+
+            job.title = final_title
+            job.author = final_author
+            job.progress_pct = 55
+            job.stage = f"Renderer sider til {conv_fmt.upper()} med Chromium..."
+
+            conv_res = await self.fxl_converter.convert_epub(raw_bytes, output_format=conv_fmt)
+
+            out_md5 = hashlib.md5(conv_res.output_bytes).hexdigest()
+            out_fn = _collision_free_filename(db, final_title, final_author, conv_fmt, out_md5)
+            out_target = (books_dir / out_fn).resolve()
+            if not out_target.is_relative_to(books_root):
+                raise ValueError("Ugyldigt målfilnavn.")
+
+            job.progress_pct = 90
+            job.stage = "Gemmer i arkiv og OPDS..."
+            tmp_out = books_dir / f".{out_fn}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                tmp_out.write_bytes(conv_res.output_bytes)
+                os.replace(tmp_out, out_target)
+            except Exception:
+                tmp_out.unlink(missing_ok=True)
+                raise
+
+            db.save_downloaded_book(
+                md5=out_md5,
+                title=final_title,
+                author=final_author,
+                filename=out_fn,
+                size_bytes=len(conv_res.output_bytes),
+                format=conv_fmt,
+                download_source=f"fxl_convert:{job.md5}",
+            )
+
+            try:
+                from ordpresse.web.state import metadata_enricher
+
+                cover_dir = _get_cover_cache_dir()
+                dst_cover = cover_dir / f"book_{out_md5}.jpg"
+                if not dst_cover.exists():
+                    embedded = extract_epub_cover_bytes(raw_bytes)
+                    jpeg = metadata_enricher._normalize_cover_to_jpeg(embedded) if embedded else None
+                    if jpeg:
+                        tmp_cov = cover_dir / f".book_{out_md5}.{uuid.uuid4().hex[:8]}.tmp"
+                        try:
+                            tmp_cov.write_bytes(jpeg)
+                            os.replace(tmp_cov, dst_cover)
+                        except Exception:
+                            tmp_cov.unlink(missing_ok=True)
+                    else:
+                        src_cover = cover_dir / f"book_{job.md5}.jpg"
+                        if src_cover.is_file():
+                            shutil.copy2(src_cover, dst_cover)
+            except Exception:
+                pass
+
+            job.progress_pct = 100
+            job.status = "done"
+            job.stage = f"Færdig ({conv_res.page_count} sider {conv_fmt.upper()}) — klar i OPDS!"
+            job.finished_at = _now_iso()
+            job.result_book = {
+                "md5": out_md5,
+                "source_md5": job.md5,
+                "title": final_title,
+                "author": final_author,
+                "filename": out_fn,
+                "format": conv_fmt,
+                "size_bytes": len(conv_res.output_bytes),
+                "page_count": conv_res.page_count,
+            }
+            return
 
         raw_bytes = await self._stream_download_from_mirror(
             job,

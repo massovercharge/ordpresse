@@ -149,7 +149,64 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
         raw_title = request.query_params.get("title", "").strip()
         raw_author = request.query_params.get("author", "").strip()
         raw_fmt = request.query_params.get("format", "epub").strip().lower() or "epub"
+        conv = request.query_params.get("convert_to", "").strip().lstrip(".").lower()
+        if conv and conv not in ("pdf", "cbz"):
+            raise HTTPException(status_code=400, detail="Konvertering skal være 'pdf' eller 'cbz'.")
+
         books_dir = get_books_dir()
+        if conv:
+            target_src = f"fxl_convert:{md5}"
+            for b in db.list_downloaded_books():
+                if (
+                    str(b.get("download_source") or "").strip().lower() == target_src
+                    and str(b.get("format") or "").strip().lower() == conv
+                    and (books_dir / Path(str(b["filename"]).replace("\\", "/")).name).is_file()
+                ):
+                    return JSONResponse(
+                        content={
+                            "status": "already_exists",
+                            "message": f"Bogen ({conv.upper()}) findes allerede i dit OPDS-arkiv.",
+                            "book": b,
+                        }
+                    )
+            existing = db.get_downloaded_book(md5)
+            if (
+                existing
+                and str(existing.get("format") or "epub").strip().lower() == "epub"
+                and (books_dir / Path(str(existing["filename"]).replace("\\", "/")).name).is_file()
+            ):
+                job = book_job_queue.enqueue_convert(
+                    md5=md5,
+                    output_format=conv,
+                    refetch_source=False,
+                    title=str(existing.get("title") or raw_title or ""),
+                    author=str(existing.get("author") or raw_author or ""),
+                )
+                return JSONResponse(
+                    content={
+                        "status": "queued",
+                        "message": f"Konverteres til {conv.upper()} fra dit arkiv. Åbn OPDS om lidt.",
+                        "job": job.to_dict(),
+                    }
+                )
+            try:
+                job = book_job_queue.enqueue_download(
+                    md5=md5,
+                    title=raw_title,
+                    author=raw_author,
+                    target_format=raw_fmt,
+                    convert_to=conv,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return JSONResponse(
+                content={
+                    "status": "queued",
+                    "message": f"Sat i download + {conv.upper()}-kø på serveren. Åbn OPDS-kataloget om lidt.",
+                    "job": job.to_dict(),
+                }
+            )
+
         existing = db.get_downloaded_book(md5)
         if existing and (books_dir / Path(str(existing["filename"]).replace("\\", "/")).name).is_file():
             return JSONResponse(
