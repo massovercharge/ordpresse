@@ -186,6 +186,7 @@ class LaundryResult:
     images_optimized: int = 0
     calibre_polished: bool = False
     prewarmed_words_count: int = 0
+    is_fixed_layout: bool = False
     processing_ms: int = 0
 
 
@@ -329,6 +330,24 @@ class EpubLaundryService:
         if len(raw_bytes) > MAX_RAW_EPUB_BYTES:
             raise ValueError("EPUB-filen overstiger den maksimale tilladte størrelse (50 MB).")
         orig_kb = max(1, len(raw_bytes) // 1024)
+
+        from ordpresse.services.fxl_converter import is_fixed_layout_epub
+
+        if is_fixed_layout_epub(raw_bytes):
+            detected_lang = self._detect_book_language(raw_bytes)
+            logger.info(
+                f"Bogvask v2: Fixed-Layout EPUB (pre-paginated) detekteret — bevarer originalt layout og CSS intakt ({orig_kb} KB)."
+            )
+            return LaundryResult(
+                epub_bytes=raw_bytes,
+                book_md5=hashlib.md5(raw_bytes).hexdigest(),
+                detected_language=detected_lang,
+                original_size_kb=orig_kb,
+                polished_size_kb=orig_kb,
+                is_fixed_layout=True,
+                processing_ms=int((time.monotonic() - t0) * 1000),
+            )
+
         paragraphs_healed = 0
         images_optimized = 0
         toc_rebuilt_count = 0

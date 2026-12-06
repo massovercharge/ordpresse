@@ -95,7 +95,13 @@ def generate_opds_feed(
         fmt = str(b.get("format", "epub") or "epub").lower()
         size_str = format_size_human(b.get("size_bytes", 0))
 
-        mime_type = "application/epub+zip" if fmt == "epub" else "application/octet-stream"
+        _mime_map = {
+            "epub": "application/epub+zip",
+            "pdf": "application/pdf",
+            "cbz": "application/vnd.comicbook+zip",
+            "cbr": "application/vnd.comicbook-rar",
+        }
+        mime_type = _mime_map.get(fmt, "application/octet-stream")
 
         dl_href = _xml_clean(f"{clean_base}/opds/download/{quote(raw_md5, safe='')}{key_qs}")
 

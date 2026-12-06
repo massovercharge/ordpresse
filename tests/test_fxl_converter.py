@@ -1,0 +1,280 @@
+import asyncio
+import hashlib
+import io
+import zipfile
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from starlette.testclient import TestClient
+
+from ordpresse.db import Database
+from ordpresse.services.epub_laundry import EpubLaundryService, LaundryOptions
+from ordpresse.services.fxl_converter import (
+    FxlConvertResult,
+    extract_spine_pages,
+    is_fixed_layout_epub,
+    parse_viewport_dimensions,
+)
+from ordpresse.services.metadata_enrichment import _get_cover_cache_dir
+from ordpresse.services.opds_service import generate_opds_feed, get_books_dir
+from ordpresse.web.app import app
+from ordpresse.web.auth import create_session_token
+
+
+def _make_sample_epub(*, fxl: bool = False, ibooks_fxl: bool = False, viewport: str = "width=1117, height=1600") -> bytes:
+    buf = io.BytesIO()
+    meta_lines = []
+    if fxl:
+        meta_lines.append('<meta property="rendition:layout">pre-paginated</meta>')
+        meta_lines.append('<meta property="rendition:spread">landscape</meta>')
+    if ibooks_fxl:
+        meta_lines.append('<meta name="fixed-layout" content="true"/>')
+
+    opf = f"""<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>Tordenskjold Test</dc:title>
+    <dc:creator>Sebastian Klein</dc:creator>
+    <dc:language>da</dc:language>
+    {"".join(meta_lines)}
+  </metadata>
+  <manifest>
+    <item id="css1" href="styles/position.css" media-type="text/css"/>
+    <item id="p1" href="xhtml/page1.xhtml" media-type="application/xhtml+xml"/>
+  </manifest>
+  <spine>
+    <itemref idref="p1"/>
+  </spine>
+</package>
+"""
+    css = "body { width: 1117px; height: 1600px; font-size: 24px; color: #111; } .bubble { position: absolute; left: 100px; top: 200px; }\n"
+    xhtml = f"""<?xml version="1.0" encoding="utf-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <title>Side 1</title>
+  <meta name="viewport" content="{viewport}"/>
+  <link rel="stylesheet" type="text/css" href="../styles/position.css"/>
+</head>
+<body><div class="bubble"><p>Kanonslag!</p></div></body>
+</html>
+"""
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+        )
+        zf.writestr("OEBPS/content.opf", opf)
+        zf.writestr("OEBPS/styles/position.css", css)
+        zf.writestr("OEBPS/xhtml/page1.xhtml", xhtml)
+    return buf.getvalue()
+
+
+def test_is_fixed_layout_epub_detection():
+    assert is_fixed_layout_epub(_make_sample_epub(fxl=True)) is True
+    assert is_fixed_layout_epub(_make_sample_epub(ibooks_fxl=True)) is True
+    assert is_fixed_layout_epub(_make_sample_epub(fxl=False)) is False
+    assert is_fixed_layout_epub(b"") is False
+    assert is_fixed_layout_epub(b"not a zip") is False
+
+
+def test_parse_viewport_dimensions():
+    html = b'<head><meta name="viewport" content="width=1117, height=1600"/></head>'
+    assert parse_viewport_dimensions(html) == (1117, 1600)
+    assert parse_viewport_dimensions(b"<html><body>hi</body></html>") is None
+
+
+def test_extract_spine_pages_and_zip_slip_guard():
+    epub_bytes = _make_sample_epub(fxl=True)
+    files_map, spine_paths, dims = extract_spine_pages(epub_bytes)
+    assert spine_paths == ["OEBPS/xhtml/page1.xhtml"]
+    assert dims == (1117, 1600)
+    assert "OEBPS/styles/position.css" in files_map
+    assert files_map["OEBPS/styles/position.css"][1] == "text/css"
+
+    bad_buf = io.BytesIO()
+    with zipfile.ZipFile(bad_buf, "w") as zf:
+        zf.writestr("../evil.txt", b"boom")
+    with pytest.raises(ValueError, match="Ugyldig intern EPUB-sti"):
+        extract_spine_pages(bad_buf.getvalue())
+
+
+def test_laundry_preserves_fixed_layout_epub_intact():
+    raw_fxl = _make_sample_epub(fxl=True)
+    svc = EpubLaundryService(dictionary_service=None)
+    result = asyncio.run(svc.process_epub(raw_fxl, LaundryOptions()))
+
+    assert result.is_fixed_layout is True
+    assert result.epub_bytes == raw_fxl
+    assert result.book_md5 == hashlib.md5(raw_fxl).hexdigest()
+    assert result.calibre_polished is False
+    assert result.paragraphs_healed == 0
+
+
+def test_opds_feed_mime_types_for_pdf_and_cbz():
+    books = [
+        {
+            "md5": "a" * 32,
+            "title": "Tordenskjold PDF",
+            "author": "Sebastian Klein",
+            "filename": "Tordenskjold_Sebastian_Klein.pdf",
+            "size_bytes": 2_000_000,
+            "format": "pdf",
+            "downloaded_at": "2026-12-06T12:00:00Z",
+        },
+        {
+            "md5": "b" * 32,
+            "title": "Tordenskjold CBZ",
+            "author": "Sebastian Klein",
+            "filename": "Tordenskjold_Sebastian_Klein.cbz",
+            "size_bytes": 3_000_000,
+            "format": "cbz",
+            "downloaded_at": "2026-12-06T12:00:00Z",
+        },
+    ]
+    feed = generate_opds_feed(books, base_url="http://localhost:8088", api_key="ord_test")
+    assert 'type="application/pdf"' in feed
+    assert 'type="application/vnd.comicbook+zip"' in feed
+
+
+def test_books_list_annotates_is_fixed_layout_and_convert_endpoint():
+    db = Database()
+    books_dir = get_books_dir()
+    books_dir.mkdir(parents=True, exist_ok=True)
+
+    fxl_bytes = _make_sample_epub(fxl=True)
+    reflow_bytes = _make_sample_epub(fxl=False)
+    fxl_md5 = "1" * 32
+    reflow_md5 = "2" * 32
+
+    (books_dir / "tordenskjold.epub").write_bytes(fxl_bytes)
+    (books_dir / "roman.epub").write_bytes(reflow_bytes)
+    db.save_downloaded_book(
+        md5=fxl_md5,
+        title="Danmarks skurke og helte - Tordenskjold",
+        author="Sebastian Klein",
+        filename="tordenskjold.epub",
+        size_bytes=len(fxl_bytes),
+        format="epub",
+    )
+    db.save_downloaded_book(
+        md5=reflow_md5,
+        title="Almindelig Roman",
+        author="Forfatter",
+        filename="roman.epub",
+        size_bytes=len(reflow_bytes),
+        format="epub",
+    )
+
+    cover_dir = _get_cover_cache_dir()
+    cover_dir.mkdir(parents=True, exist_ok=True)
+    (cover_dir / f"book_{fxl_md5}.jpg").write_bytes(b"\xff\xd8\xff\xe0fakejpeg")
+
+    client = TestClient(app)
+    token = create_session_token(db)
+    client.cookies.set("ordpresse_session", token)
+
+    list_res = client.get("/api/books")
+    assert list_res.status_code == 200
+    by_md5 = {b["md5"]: b for b in list_res.json()}
+    assert by_md5[fxl_md5]["is_fixed_layout"] is True
+    assert by_md5[reflow_md5]["is_fixed_layout"] is False
+
+    fake_pdf = b"%PDF-1.4\n%fake pdf payload\n"
+    expected_out_md5 = hashlib.md5(fake_pdf).hexdigest()
+    fake_result = FxlConvertResult(
+        output_bytes=fake_pdf,
+        output_format="pdf",
+        page_count=1,
+        viewport_width=1117,
+        viewport_height=1600,
+        processing_ms=120,
+    )
+
+    with patch(
+        "ordpresse.web.routers.books.fxl_converter.convert_epub",
+        new=AsyncMock(return_value=fake_result),
+    ) as mock_conv:
+        conv_res = client.post(
+            f"/api/books/{fxl_md5}/convert",
+            json={"output_format": "pdf", "refetch_source": False},
+        )
+
+    assert conv_res.status_code == 200
+    data = conv_res.json()
+    assert data["status"] == "ok"
+    assert data["book"]["md5"] == expected_out_md5
+    assert data["book"]["format"] == "pdf"
+    assert data["book"]["page_count"] == 1
+    assert mock_conv.await_count == 1
+    assert (books_dir / data["book"]["filename"]).read_bytes() == fake_pdf
+    assert (cover_dir / f"book_{expected_out_md5}.jpg").is_file()
+    saved = db.get_downloaded_book(expected_out_md5)
+    assert saved is not None
+    assert saved["format"] == "pdf"
+
+    # OPDS download for converted PDF should serve application/pdf
+    dl_res = client.get(f"/opds/download/{expected_out_md5}")
+    assert dl_res.status_code == 200
+    assert dl_res.headers["content-type"].startswith("application/pdf")
+
+
+def test_convert_endpoint_with_refetch_source():
+    db = Database()
+    books_dir = get_books_dir()
+    books_dir.mkdir(parents=True, exist_ok=True)
+
+    old_damaged_md5 = "3" * 32
+    (books_dir / "damaged.epub").write_bytes(b"PK\x03\x04old-stripped-data")
+    db.save_downloaded_book(
+        md5=old_damaged_md5,
+        title="Skadet FXL Bog",
+        author="Forfatter",
+        filename="damaged.epub",
+        size_bytes=20,
+        format="epub",
+    )
+
+    intact_fxl = _make_sample_epub(fxl=True)
+    fake_cbz = b"PK\x03\x04cbz-bytes"
+    fake_result = FxlConvertResult(
+        output_bytes=fake_cbz,
+        output_format="cbz",
+        page_count=1,
+        viewport_width=1117,
+        viewport_height=1600,
+        processing_ms=90,
+    )
+
+    mock_http_resp = MagicMock()
+    mock_http_resp.status_code = 200
+    mock_http_resp.content = intact_fxl
+
+    mock_client_instance = AsyncMock()
+    mock_client_instance.__aenter__.return_value = mock_client_instance
+    mock_client_instance.get.return_value = mock_http_resp
+
+    client = TestClient(app)
+    client.cookies.set("ordpresse_session", create_session_token(db))
+
+    with (
+        patch(
+            "ordpresse.web.routers.books.mirror_prober.resolve_download_ticket",
+            new=AsyncMock(return_value={"status": "ok", "download_url": "https://annas-archive.li/dl/123"}),
+        ),
+        patch("ordpresse.web.routers.books.httpx.AsyncClient", return_value=mock_client_instance),
+        patch(
+            "ordpresse.web.routers.books.fxl_converter.convert_epub",
+            new=AsyncMock(return_value=fake_result),
+        ) as mock_conv,
+    ):
+        res = client.post(
+            f"/api/books/{old_damaged_md5}/convert",
+            json={"output_format": "cbz", "refetch_source": True},
+        )
+
+    assert res.status_code == 200
+    assert res.json()["book"]["format"] == "cbz"
+    assert res.json()["book"]["refetched_source"] is True
+    assert (books_dir / "damaged.epub").read_bytes() == intact_fxl
+    assert mock_conv.await_args.args[0] == intact_fxl

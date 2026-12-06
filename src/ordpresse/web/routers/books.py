@@ -2,10 +2,12 @@
 
 import hashlib
 import io
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import shutil
 import time
 from typing import Optional
 import urllib.parse
@@ -14,9 +16,13 @@ import zipfile
 
 from bs4 import BeautifulSoup
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
+import httpx
+from pydantic import BaseModel
 
 from ordpresse.db import Database
+from ordpresse.net_security import SSRFError, validate_outbound_url
 from ordpresse.services.epub_laundry import LaundryOptions
+from ordpresse.services.fxl_converter import is_fixed_layout_epub_file
 from ordpresse.services.goodreads_sync import normalize_isbn
 from ordpresse.services.metadata_enrichment import (
     COVER_CACHE_TTL_SECONDS,
@@ -30,7 +36,9 @@ from ordpresse.web.auth import (
     verify_api_key,
     verify_session_token,
 )
-from ordpresse.web.state import laundry_service, metadata_enricher
+from ordpresse.web.state import fxl_converter, laundry_service, metadata_enricher, mirror_prober
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -412,7 +420,182 @@ def api_list_books(request: Request):
     """List all downloaded books in the local archive (session or API key protected)."""
     db = Database()
     _authorize_books_request(request, db, "Log venligst ind for at se bogarkivet.")
-    return db.list_downloaded_books()
+    books = db.list_downloaded_books()
+    books_dir = get_books_dir()
+    books_root = books_dir.resolve()
+    enriched = []
+    for b in books:
+        item = dict(b)
+        fmt = str(item.get("format") or "epub").strip().lower()
+        fn = Path(str(item.get("filename") or "").replace("\\", "/")).name
+        is_fxl = False
+        if fmt == "epub" and fn:
+            epub_path = (books_dir / fn).resolve()
+            if epub_path.is_relative_to(books_root) and epub_path.is_file():
+                is_fxl = is_fixed_layout_epub_file(epub_path)
+        item["is_fixed_layout"] = is_fxl
+        enriched.append(item)
+    return enriched
+
+
+class ConvertBookPayload(BaseModel):
+    """Request body for on-demand Fixed-Layout EPUB conversion to PDF or CBZ."""
+
+    output_format: str = "pdf"
+    refetch_source: bool = False
+
+
+@router.post("/api/books/{md5}/convert")
+async def api_convert_book(md5: str, payload: ConvertBookPayload, request: Request):
+    """Convert an archived EPUB (e.g. Fixed-Layout/comic) into PDF or CBZ via Headless Chromium."""
+    db = Database()
+    _authorize_books_request(request, db, "Log venligst ind for at konvertere bøger.")
+
+    cleaned_md5 = md5.strip().lower()
+    if not re.match(r"^[0-9a-fA-F]{32}$", cleaned_md5):
+        raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
+
+    fmt = (payload.output_format or "pdf").strip().lower()
+    if fmt not in ("pdf", "cbz"):
+        raise HTTPException(status_code=400, detail="Formatet skal være 'pdf' eller 'cbz'.")
+
+    book = db.get_downloaded_book(cleaned_md5)
+    if not book:
+        raise HTTPException(status_code=404, detail="Bogen blev ikke fundet i arkivet.")
+
+    book_fmt = str(book.get("format") or "epub").strip().lower()
+    if book_fmt != "epub":
+        raise HTTPException(status_code=400, detail="Kun EPUB-bøger kan konverteres.")
+
+    books_dir = get_books_dir()
+    books_root = books_dir.resolve()
+    safe_fn = Path(str(book["filename"]).replace("\\", "/")).name
+    src_path = (books_dir / safe_fn).resolve()
+    if not src_path.is_relative_to(books_root):
+        raise HTTPException(status_code=400, detail="Ugyldigt filnavn.")
+
+    title = str(book.get("title") or Path(safe_fn).stem).strip() or "Bog"
+    author = str(book.get("author") or "Ukendt").strip() or "Ukendt"
+
+    if payload.refetch_source:
+        ticket = await mirror_prober.resolve_download_ticket(cleaned_md5)
+        if ticket.get("status") != "ok" or not ticket.get("download_url"):
+            raise HTTPException(
+                status_code=502,
+                detail=ticket.get("message") or "Kunne ikke finde spejl-kilde til at genhente rå EPUB.",
+            )
+        try:
+            safe_dl_url = validate_outbound_url(ticket["download_url"], resolve_dns=False)
+        except SSRFError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="Spejlets download-URL blev afvist af sikkerhedspolitik.",
+            ) from exc
+
+        from ordpresse.services.mirror_prober import BROWSER_UA
+
+        async with httpx.AsyncClient(
+            verify=True,
+            headers={"User-Agent": BROWSER_UA},
+            follow_redirects=True,
+            timeout=httpx.Timeout(300.0, connect=20.0),
+        ) as client:
+            resp = await client.get(safe_dl_url)
+
+        if resp.status_code != 200 or len(resp.content) < 100 or not resp.content.startswith(b"PK\x03\x04"):
+            raise HTTPException(
+                status_code=502,
+                detail=f"Genhentning fra spejl gav ingen gyldig EPUB (HTTP {resp.status_code}).",
+            )
+        raw_bytes = resp.content
+        tmp_src = books_dir / f".{safe_fn}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp_src.write_bytes(raw_bytes)
+            os.replace(tmp_src, src_path)
+        except Exception:
+            tmp_src.unlink(missing_ok=True)
+            raise
+        db.save_downloaded_book(
+            md5=cleaned_md5,
+            title=title,
+            author=author,
+            filename=safe_fn,
+            size_bytes=len(raw_bytes),
+            format="epub",
+            download_source=str(book.get("download_source") or "mirror_refetch"),
+        )
+    else:
+        if not src_path.is_file():
+            raise HTTPException(status_code=404, detail="EPUB-filen mangler på disken.")
+        raw_bytes = src_path.read_bytes()
+
+    try:
+        conv = await fxl_converter.convert_epub(raw_bytes, output_format=fmt)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(f"Fejl under FXL-konvertering for {cleaned_md5} -> {fmt}: {exc}")
+        raise HTTPException(status_code=500, detail=f"Konvertering fejlede: {exc}") from exc
+
+    out_md5 = hashlib.md5(conv.output_bytes).hexdigest()
+    out_fn = canonical_filename(title, author, ext=fmt)
+    out_target = (books_dir / out_fn).resolve()
+    if not out_target.is_relative_to(books_root):
+        raise HTTPException(status_code=400, detail="Ugyldigt output-filnavn.")
+
+    if out_target.exists():
+        existing_conflict = any(
+            str(b.get("filename") or "") == out_fn and str(b.get("md5") or "").lower() != out_md5
+            for b in db.list_downloaded_books()
+        )
+        if existing_conflict:
+            out_fn = f"{Path(out_fn).stem}_{out_md5[:8]}.{fmt}"
+            out_target = (books_dir / out_fn).resolve()
+
+    tmp_out = books_dir / f".{out_fn}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp_out.write_bytes(conv.output_bytes)
+        os.replace(tmp_out, out_target)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        raise
+
+    db.save_downloaded_book(
+        md5=out_md5,
+        title=title,
+        author=author,
+        filename=out_fn,
+        size_bytes=len(conv.output_bytes),
+        format=fmt,
+        download_source=f"fxl_convert:{cleaned_md5}",
+    )
+
+    try:
+        cover_dir = _get_cover_cache_dir()
+        src_cover = cover_dir / f"book_{cleaned_md5}.jpg"
+        dst_cover = cover_dir / f"book_{out_md5}.jpg"
+        if src_cover.is_file() and not dst_cover.exists():
+            shutil.copy2(src_cover, dst_cover)
+    except Exception:
+        pass
+
+    return {
+        "status": "ok",
+        "message": f"Konverterede '{title}' til {fmt.upper()} ({conv.page_count} sider).",
+        "book": {
+            "md5": out_md5,
+            "title": title,
+            "author": author,
+            "filename": out_fn,
+            "format": fmt,
+            "size_bytes": len(conv.output_bytes),
+            "page_count": conv.page_count,
+            "viewport_width": conv.viewport_width,
+            "viewport_height": conv.viewport_height,
+            "processing_ms": conv.processing_ms,
+            "refetched_source": payload.refetch_source,
+        },
+    }
 
 
 @router.post("/api/books/upload")

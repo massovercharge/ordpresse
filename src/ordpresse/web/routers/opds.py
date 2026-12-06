@@ -110,9 +110,16 @@ async def opds_download_book_endpoint(md5: str, request: Request):
 
     if book and (books_dir / book["filename"]).is_file():
         file_path = books_dir / book["filename"]
+        fmt = str(book.get("format") or Path(book["filename"]).suffix.lstrip(".") or "epub").lower()
+        dl_mime = {
+            "epub": "application/epub+zip",
+            "pdf": "application/pdf",
+            "cbz": "application/vnd.comicbook+zip",
+            "cbr": "application/vnd.comicbook-rar",
+        }.get(fmt, "application/octet-stream")
         return FileResponse(
             file_path,
-            media_type="application/epub+zip",
+            media_type=dl_mime,
             filename=book["filename"],
             headers={
                 "X-MD5": cleaned_md5,

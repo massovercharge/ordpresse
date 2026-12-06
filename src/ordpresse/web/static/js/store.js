@@ -361,12 +361,13 @@ async function loadBooksArchive() {
                         ${escapeHtml(b.filename)}
                     </td>
                     <td class="py-3 px-4">
-                        <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${fmt === 'EPUB' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${escapeHtml(fmt)}</span>
+                        <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${fmt === 'EPUB' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : (fmt === 'PDF' ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30' : (fmt === 'CBZ' ? 'bg-violet-500/15 text-violet-300 border border-violet-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'))}">${escapeHtml(fmt)}</span>${b.is_fixed_layout ? '<span class="ml-1 px-1.5 py-0.5 rounded font-mono text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40" title="Fixed-Layout EPUB">FXL</span>' : ''}
                     </td>
                     <td class="py-3 px-4 text-slate-300 font-mono text-[11px]">${escapeHtml(sizeStr)}</td>
                     <td class="py-3 px-4 text-slate-400 text-[11px]">${escapeHtml(dateStr)}</td>
                     <td class="py-3 px-4 text-right">
                         <div class="flex items-center justify-end gap-2">
+                            ${fmt === 'EPUB' ? `<button type="button" data-action="convert" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" data-fxl="${b.is_fixed_layout ? '1' : '0'}" class="px-2.5 py-1 ${b.is_fixed_layout ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40' : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'} rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95 cursor-pointer" title="Konvertér til PDF eller CBZ"><span>🖼️</span><span>Konvertér</span></button>` : ''}
                             ${fmt === 'EPUB' ? `<button type="button" data-action="librarian" data-md5="${escapeHtml(b.md5)}" class="px-2.5 py-1 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95 cursor-pointer" title="Udtræk EPUB-metadata til Goodreads Librarian"><span>📚</span><span>Librarian</span></button>` : ''}
                             <a href="/opds/download/${encodeURIComponent(String(b.md5 || ''))}" class="px-2.5 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95" title="Hent fil">
                                 <span>⬇</span> <span>Hent</span>
@@ -387,6 +388,12 @@ async function loadBooksArchive() {
                 const action = btn.dataset.action;
                 if (action === 'librarian') {
                     window.showLibrarianMetadata(btn.dataset.md5 || '');
+                } else if (action === 'convert') {
+                    window.openBookConvertModal(
+                        btn.dataset.md5 || '',
+                        btn.dataset.title || '',
+                        btn.dataset.fxl === '1'
+                    );
                 } else if (action === 'delete-book') {
                     window.deleteArchivedBook(btn.dataset.md5 || '', btn.dataset.title || '');
                 }
@@ -1259,6 +1266,89 @@ window.showLibrarianMetadata = async function (md5) {
         }
     } catch (err) {
         body.innerHTML = `<div class="py-4 text-red-400">Fejl: ${escapeHtml(err.message)}</div>`;
+    }
+};
+
+let activeConvertBookMd5 = '';
+
+window.openBookConvertModal = function (md5, title, isFxl) {
+    activeConvertBookMd5 = md5 || '';
+    const modal = document.getElementById('book-convert-modal');
+    const titleEl = document.getElementById('convert-book-title');
+    const hintEl = document.getElementById('convert-fxl-hint');
+    const refetchEl = document.getElementById('convert-refetch-source');
+    const statusEl = document.getElementById('convert-modal-status');
+    const submitBtn = document.getElementById('convert-submit-btn');
+    if (!modal) return;
+    if (titleEl) titleEl.textContent = title || md5;
+    if (hintEl) hintEl.classList.toggle('hidden', !isFxl);
+    if (refetchEl) refetchEl.checked = false;
+    const pdfRadio = document.querySelector('input[name="convert-output-format"][value="pdf"]');
+    if (pdfRadio) pdfRadio.checked = true;
+    if (statusEl) {
+        statusEl.className = 'text-[11px] text-slate-400 min-h-[1rem]';
+        statusEl.textContent = '';
+    }
+    if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Konvertér nu';
+    }
+    modal.classList.remove('hidden');
+};
+
+window.closeBookConvertModal = function () {
+    const modal = document.getElementById('book-convert-modal');
+    if (modal) modal.classList.add('hidden');
+};
+
+window.submitBookConversion = async function () {
+    if (!activeConvertBookMd5) return;
+    const statusEl = document.getElementById('convert-modal-status');
+    const submitBtn = document.getElementById('convert-submit-btn');
+    const refetchEl = document.getElementById('convert-refetch-source');
+    const fmtRadio = document.querySelector('input[name="convert-output-format"]:checked');
+    const outputFormat = fmtRadio ? fmtRadio.value : 'pdf';
+    const refetchSource = !!(refetchEl && refetchEl.checked);
+
+    if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Konverterer...';
+    }
+    if (statusEl) {
+        statusEl.className = 'text-[11px] text-amber-300 min-h-[1rem]';
+        statusEl.textContent = refetchSource
+            ? 'Henter rå kilde fra spejl og renderer sider med Chromium... Dette kan tage 30-120 sekunder.'
+            : 'Renderer sider med Chromium... Dette kan tage 15-60 sekunder.';
+    }
+
+    try {
+        const res = await fetch(`/api/books/${encodeURIComponent(activeConvertBookMd5)}/convert`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                output_format: outputFormat,
+                refetch_source: refetchSource,
+            }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            throw new Error(data.detail || `HTTP ${res.status}`);
+        }
+        if (statusEl) {
+            statusEl.className = 'text-[11px] text-emerald-400 min-h-[1rem]';
+            statusEl.textContent = `✓ ${data.message || 'Konvertering fuldført!'}`;
+        }
+        await loadBooksArchive();
+    } catch (err) {
+        if (statusEl) {
+            statusEl.className = 'text-[11px] text-red-400 min-h-[1rem]';
+            statusEl.textContent = `⚠️ Fejl: ${err.message}`;
+        }
+    } finally {
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = 'Konvertér nu';
+        }
     }
 };
 
