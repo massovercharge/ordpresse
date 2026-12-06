@@ -285,6 +285,14 @@ function Ui.showSettingsDialog()
                 Ui.showDownloadDirectoryDialog()
             end,
             }},{{
+            text = "[Q] " .. T("Server Download Queue"),
+            callback = function()
+                _closeAndUntrackDialog(dialog)
+                if _plugin_instance and _plugin_instance.showServerQueueStatus then
+                    _plugin_instance:showServerQueueStatus()
+                end
+            end,
+            }},{{
             text = T("Check for Updates"),
             keep_menu_open = false,
             separator = true,
@@ -876,6 +884,15 @@ function Ui.showBookDetails(parent_annas, book, clear_cache_callback)
                 parent_annas:downloadBook(book)
             end,
         })
+        if Scraper.getOrdpresseEndpoint and Scraper.getOrdpresseEndpoint() then
+            table.insert(details_menu_items, {
+                text = "[Q] " .. T("Queue on Server (OPDS)"),
+                mandatory = "\u{25B7}",
+                callback = function()
+                    parent_annas:queueBookOnServer(book)
+                end,
+            })
+        end
     end
 
     if ((book.cover and book.cover ~= "") or (book.isbn and book.isbn ~= "")) and (book.hash or book.md5 or book.isbn) then

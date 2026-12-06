@@ -641,6 +641,8 @@ function Scraper.search(query, options)
         end
     end
 
+    local topics_qs = table.concat(topic_params, "&")
+
     for _, base_url in ipairs(mirrors.libgen or DEFAULT_MIRRORS.libgen) do
         local combined = {}
         local seen = {}
@@ -656,16 +658,14 @@ function Scraper.search(query, options)
                 end
             end
             for _, code in ipairs(gmode_codes) do
-                for _, tp in ipairs(topic_params) do
-                    local g_url = string.format(
-                        "%s/index.php?req=%s&gmode=on&%s&res=100",
-                        base_url,
-                        url_encode(query .. " lang:" .. code),
-                        tp
-                    )
-                    local html = Scraper.execCurl(g_url, 15)
-                    filter_and_dedup_hits(Scraper.parseLibgenHtml(html, base_url), seen, combined)
-                end
+                local g_url = string.format(
+                    "%s/index.php?req=%s&gmode=on&%s&res=100",
+                    base_url,
+                    url_encode(query .. " lang:" .. code),
+                    topics_qs
+                )
+                local html = Scraper.execCurl(g_url, 20)
+                filter_and_dedup_hits(Scraper.parseLibgenHtml(html, base_url), seen, combined)
             end
             if #combined > 0 then
                 logger.info("AnnasFetch: Found " .. #combined .. " language-matched hits via Libgen gmode mirror " .. base_url)
@@ -673,18 +673,16 @@ function Scraper.search(query, options)
             end
         end
 
-        for _, tp in ipairs(topic_params) do
-            local search_urls = {
-                string.format("%s/index.php?req=%s&columns%%5B%%5D=t&columns%%5B%%5D=a&%s&res=50", base_url, encoded_q, tp),
-                string.format("%s/index.php?req=%s&%s&res=50", base_url, encoded_q, tp),
-            }
-            for _, s_url in ipairs(search_urls) do
-                local html = Scraper.execCurl(s_url, 15)
-                filter_and_dedup_hits(Scraper.parseLibgenHtml(html, base_url), seen, combined)
-                if #combined > 0 and (not languages or #languages == 0) then
-                    logger.info("AnnasFetch: Found " .. #combined .. " hits via Libgen mirror " .. base_url .. " (" .. tp .. ")")
-                    return Scraper.sortResults(combined, order_val)
-                end
+        local search_urls = {
+            string.format("%s/index.php?req=%s&columns%%5B%%5D=t&columns%%5B%%5D=a&%s&res=50", base_url, encoded_q, topics_qs),
+            string.format("%s/index.php?req=%s&%s&res=50", base_url, encoded_q, topics_qs),
+        }
+        for _, s_url in ipairs(search_urls) do
+            local html = Scraper.execCurl(s_url, 20)
+            filter_and_dedup_hits(Scraper.parseLibgenHtml(html, base_url), seen, combined)
+            if #combined > 0 and (not languages or #languages == 0) then
+                logger.info("AnnasFetch: Found " .. #combined .. " hits via Libgen mirror " .. base_url)
+                return Scraper.sortResults(combined, order_val)
             end
         end
         if #combined > 0 then
@@ -911,6 +909,83 @@ function Scraper.isValidDownloadedBook(filepath, ext, exec_ok)
     end
     f:close()
     return true, nil
+end
+
+function Scraper.queue_book_on_server(book)
+    if type(book) ~= "table" then
+        return false, "Invalid book metadata.", nil
+    end
+    local cfg = Scraper.getOrdpresseConfig()
+    if not (cfg and cfg.endpoint_url and is_safe_http_url(cfg.endpoint_url)) then
+        return false, "Ordpresse server endpoint is not configured.", nil
+    end
+    local md5 = tostring(book.md5 or book.hash or "")
+    if #md5 ~= 32 then
+        return false, "Book is missing a valid 32-char MD5 hash.", nil
+    end
+    local sep = string.find(cfg.endpoint_url, "?", 1, true) and "&" or "?"
+    local api_url = cfg.endpoint_url
+        .. sep .. "action=annas_queue_download"
+        .. "&md5=" .. url_encode(md5)
+        .. "&title=" .. url_encode(tostring(book.title or ""))
+        .. "&author=" .. url_encode(tostring(book.author or ""))
+        .. "&format=" .. url_encode(tostring(book.format or "epub"))
+    local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
+    local cmd = string.format(
+        "curl -L -sS --max-time 20 %s %s -A %s -- %s 2>&1",
+        curl_ca_flag(),
+        extra_header,
+        shell_quote(USER_AGENT),
+        shell_quote(api_url)
+    )
+    local handle = io.popen(cmd, "r")
+    local raw = nil
+    if handle then
+        raw = handle:read("*a")
+        handle:close()
+    end
+    if not raw or #raw == 0 then
+        return false, "No response from Ordpresse server.", nil
+    end
+    local ok, payload = pcall(json.decode, raw)
+    if not ok or type(payload) ~= "table" then
+        return false, "Invalid JSON response from Ordpresse server.", nil
+    end
+    if payload.status == "queued" or payload.status == "already_exists" then
+        return true, tostring(payload.message or "Queued on server."), payload
+    end
+    return false, tostring(payload.detail or payload.message or "Server queue failed."), payload
+end
+
+function Scraper.get_server_queue_status()
+    local cfg = Scraper.getOrdpresseConfig()
+    if not (cfg and cfg.endpoint_url and is_safe_http_url(cfg.endpoint_url)) then
+        return false, nil, "Ordpresse server endpoint is not configured."
+    end
+    local sep = string.find(cfg.endpoint_url, "?", 1, true) and "&" or "?"
+    local api_url = cfg.endpoint_url .. sep .. "action=annas_queue_status"
+    local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
+    local cmd = string.format(
+        "curl -L -sS --max-time 20 %s %s -A %s -- %s 2>&1",
+        curl_ca_flag(),
+        extra_header,
+        shell_quote(USER_AGENT),
+        shell_quote(api_url)
+    )
+    local handle = io.popen(cmd, "r")
+    local raw = nil
+    if handle then
+        raw = handle:read("*a")
+        handle:close()
+    end
+    if not raw or #raw == 0 then
+        return false, nil, "No response from Ordpresse server."
+    end
+    local ok, payload = pcall(json.decode, raw)
+    if not ok or type(payload) ~= "table" then
+        return false, nil, "Invalid JSON response from Ordpresse server."
+    end
+    return true, payload, nil
 end
 
 function Scraper.download_book(book, path, progress_callback, is_cancelled_func)

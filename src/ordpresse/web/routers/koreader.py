@@ -34,7 +34,7 @@ from ordpresse.web.plugin_store import (
     get_plugin_by_id,
     get_plugin_zip,
 )
-from ordpresse.web.state import goodreads_service, laundry_service, metadata_enricher, mirror_prober
+from ordpresse.web.state import book_job_queue, goodreads_service, laundry_service, metadata_enricher, mirror_prober
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +138,44 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
         md5 = request.query_params.get("md5", "").strip()
         payload = await mirror_prober.resolve_download_ticket(md5)
         return JSONResponse(content=payload)
+    elif action == "annas_queue_download":
+        md5 = request.query_params.get("md5", "").strip().lower()
+        if not re.match(r"^[0-9a-fA-F]{32}$", md5):
+            raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
+        raw_title = request.query_params.get("title", "").strip()
+        raw_author = request.query_params.get("author", "").strip()
+        raw_fmt = request.query_params.get("format", "epub").strip().lower() or "epub"
+        books_dir = get_books_dir()
+        existing = db.get_downloaded_book(md5)
+        if existing and (books_dir / Path(str(existing["filename"]).replace("\\", "/")).name).is_file():
+            return JSONResponse(
+                content={
+                    "status": "already_exists",
+                    "message": "Bogen findes allerede i dit OPDS-arkiv.",
+                    "book": existing,
+                }
+            )
+        job = book_job_queue.enqueue_download(
+            md5=md5,
+            title=raw_title,
+            author=raw_author,
+            target_format=raw_fmt,
+        )
+        return JSONResponse(
+            content={
+                "status": "queued",
+                "message": "Sat i download-kø på serveren. Åbn OPDS-kataloget om lidt.",
+                "job": job.to_dict(),
+            }
+        )
+    elif action == "annas_queue_status":
+        return JSONResponse(
+            content={
+                "status": "ok",
+                "active_count": book_job_queue.active_count(),
+                "jobs": book_job_queue.list_jobs(limit=15),
+            }
+        )
     elif action == "annas_download":
         md5 = request.query_params.get("md5", "").strip().lower()
         if not re.match(r"^[0-9a-fA-F]{32}$", md5):

@@ -423,54 +423,80 @@ class MirrorProberService:
             topic_params = ["topics%5B%5D=f", "topics%5B%5D=l"]
 
         lang_codes = list(dict.fromkeys(LIBGEN_LANG_CODES[l] for l in clean_langs if l in LIBGEN_LANG_CODES))
+        topics_qs = "&".join(topic_params)
 
         results: list[dict[str, Any]] = []
+        seen_md5s: set[str] = set()
+        overall_ok = False
         async with httpx.AsyncClient(
-            timeout=10.0,
+            timeout=20.0,
             headers={"User-Agent": BROWSER_UA},
             verify=True,
         ) as client:
-            async def _fetch_and_parse(urls: list[str], base_url: str) -> None:
-                responses = await asyncio.gather(
-                    *(
-                        self._fetch_bounded(
+            async def _fetch_one(s_url: str, base_url: str) -> tuple[bool, list[dict[str, Any]]]:
+                for attempt in range(2):
+                    try:
+                        status_code, _, _, _, page_text = await self._fetch_bounded(
                             client, s_url, follow_redirects=True, max_bytes=MAX_PAGE_BYTES
                         )
-                        for s_url in urls
-                    ),
+                        if status_code == 200:
+                            parsed: list[dict[str, Any]] = []
+                            if "<tr" in page_text:
+                                self._parse_libgen_table(page_text, base_url, parsed)
+                            return True, parsed
+                        if status_code not in (429, 500, 502, 503, 504):
+                            return False, []
+                    except Exception:
+                        pass
+                    if attempt == 0:
+                        await asyncio.sleep(0.5)
+                return False, []
+
+            async def _fetch_and_parse(urls: list[str], base_url: str) -> bool:
+                outcomes = await asyncio.gather(
+                    *(_fetch_one(s_url, base_url) for s_url in urls),
                     return_exceptions=True,
                 )
-                for resp_item in responses:
-                    if isinstance(resp_item, Exception) or not isinstance(resp_item, tuple):
+                all_ok = True
+                for outcome in outcomes:
+                    if isinstance(outcome, Exception) or not isinstance(outcome, tuple):
+                        all_ok = False
                         continue
-                    status_code, _, _, _, page_text = resp_item
-                    if status_code == 200 and "<tr" in page_text:
-                        self._parse_libgen_table(page_text, base_url, results)
+                    ok, parsed = outcome
+                    if not ok:
+                        all_ok = False
+                    for item in parsed:
+                        item_md5 = str(item.get("md5") or "").strip().lower()
+                        if item_md5 and item_md5 in seen_md5s:
+                            continue
+                        if item_md5:
+                            seen_md5s.add(item_md5)
+                        results.append(item)
+                return all_ok
 
             for base_url in libgen_mirrors:
+                mirror_ok = True
                 if lang_codes:
                     gmode_urls = [
-                        f"{base_url}/index.php?req={urllib.parse.quote_plus(f'{cleaned_query} lang:{code}')}&gmode=on&{tp}&res=100"
+                        f"{base_url}/index.php?req={urllib.parse.quote_plus(f'{cleaned_query} lang:{code}')}&gmode=on&{topics_qs}&res=100"
                         for code in lang_codes
-                        for tp in topic_params
                     ]
-                    await _fetch_and_parse(gmode_urls, base_url)
+                    mirror_ok = await _fetch_and_parse(gmode_urls, base_url)
 
                 if not results:
                     encoded_q = urllib.parse.quote_plus(cleaned_query)
                     primary_urls = [
-                        f"{base_url}/index.php?req={encoded_q}&columns[]=t&columns[]=a&{tp}&res=50"
-                        for tp in topic_params
+                        f"{base_url}/index.php?req={encoded_q}&columns[]=t&columns[]=a&{topics_qs}&res=50"
                     ]
-                    await _fetch_and_parse(primary_urls, base_url)
+                    mirror_ok = await _fetch_and_parse(primary_urls, base_url)
 
                     if not results:
                         broad_urls = [
-                            f"{base_url}/index.php?req={encoded_q}&{tp}&res=50"
-                            for tp in topic_params
+                            f"{base_url}/index.php?req={encoded_q}&{topics_qs}&res=50"
                         ]
-                        await _fetch_and_parse(broad_urls, base_url)
-                if results:
+                        mirror_ok = await _fetch_and_parse(broad_urls, base_url)
+                if results and mirror_ok:
+                    overall_ok = True
                     break
 
         if clean_langs:
@@ -526,16 +552,25 @@ class MirrorProberService:
             results = filtered
 
         format_priority = {"epub": 1, "azw3": 2, "mobi": 3, "pdf": 4, "cbz": 5, "cbr": 6}
-        results.sort(key=lambda r: format_priority.get(r.get("format", "").lower(), 10))
+        query_tokens = [t for t in re.findall(r"\w+", cleaned_query.lower()) if len(t) >= 2]
 
-        # Evict expired entries and enforce bounded LRU cap (500)
-        for k in list(self._search_cache.keys()):
-            if (now - self._search_cache[k][0]) >= self.ttl_seconds:
-                self._search_cache.pop(k, None)
-        while len(self._search_cache) >= MAX_SEARCH_CACHE_ENTRIES:
-            self._search_cache.popitem(last=False)
-        self._search_cache[cache_key] = (now, results)
-        self._search_cache.move_to_end(cache_key)
+        def _sort_key(r: dict[str, Any]) -> tuple[int, int]:
+            fmt_score = format_priority.get(str(r.get("format") or "").lower(), 10)
+            author_str = (r.get("author") or "").lower()
+            author_rank = 0 if (query_tokens and all(tok in author_str for tok in query_tokens)) else 1
+            return (fmt_score, author_rank)
+
+        results.sort(key=_sort_key)
+
+        # Never cache partial or failed mirror results; evict expired entries and enforce bounded LRU cap (500)
+        if overall_ok and results:
+            for k in list(self._search_cache.keys()):
+                if (now - self._search_cache[k][0]) >= self.ttl_seconds:
+                    self._search_cache.pop(k, None)
+            while len(self._search_cache) >= MAX_SEARCH_CACHE_ENTRIES:
+                self._search_cache.popitem(last=False)
+            self._search_cache[cache_key] = (now, results)
+            self._search_cache.move_to_end(cache_key)
         enriched_results = [dict(r) for r in results]
         BookMetadataEnricher(mirror_prober=self).overlay_cached_metadata(enriched_results)
         return {

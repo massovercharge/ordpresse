@@ -246,7 +246,8 @@ window.runBookSearch = async function (query) {
                         <div class="flex items-center gap-2 self-start sm:self-center shrink-0">
                             <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${b.format === 'epub' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${escapeHtml((b.format || 'epub').toUpperCase())}</span>
                             <button type="button" data-action="book-details" data-book-idx="${idx}" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded text-[11px] font-medium transition-colors cursor-pointer">Detaljer</button>
-                            ${safeDlPage ? `<a href="${escapeHtml(safeDlPage)}" target="_blank" rel="noopener" class="px-2.5 py-1 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded text-[11px] font-medium transition-colors">Hent</a>` : ''}
+                            ${b.md5 ? `<button type="button" data-action="queue-download" data-book-idx="${idx}" class="px-2.5 py-1 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 rounded text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1" title="Hent bogen i baggrunden til centralt arkiv og OPDS"><span>⬇</span><span>Hent til arkiv</span></button>` : ''}
+                            ${safeDlPage ? `<a href="${escapeHtml(safeDlPage)}" target="_blank" rel="noopener" class="px-2 py-1 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded text-[11px] font-medium transition-colors" title="Åbn spejlside">↗</a>` : ''}
                         </div>
                     </div>
                     <div id="book-details-panel-${idx}" class="hidden mt-3"></div>
@@ -266,6 +267,8 @@ window.runBookSearch = async function (query) {
                         window.loadBookSearchDetails(idx, false);
                     } else if (action === 'book-details-refresh') {
                         window.loadBookSearchDetails(idx, true);
+                    } else if (action === 'queue-download') {
+                        window.queueBookDownload(idx, btn);
                     }
                 });
             }
@@ -543,6 +546,7 @@ function initStore() {
 
     // Initial load
     loadStoreMirrors();
+    pollBookJobs();
     loadBooksArchive();
     loadSavedArticles();
     loadUdklipData();
@@ -1338,13 +1342,11 @@ window.submitBookConversion = async function () {
 
     if (submitBtn) {
         submitBtn.disabled = true;
-        submitBtn.textContent = 'Konverterer...';
+        submitBtn.textContent = 'Sætter i kø...';
     }
     if (statusEl) {
         statusEl.className = 'text-[11px] text-amber-300 min-h-[1rem]';
-        statusEl.textContent = refetchSource
-            ? 'Henter rå kilde fra spejl og renderer sider med Chromium... Dette kan tage 30-120 sekunder.'
-            : 'Renderer sider med Chromium... Dette kan tage 15-60 sekunder.';
+        statusEl.textContent = 'Tilføjer konvertering til baggrundskøen...';
     }
 
     try {
@@ -1354,6 +1356,7 @@ window.submitBookConversion = async function () {
             body: JSON.stringify({
                 output_format: outputFormat,
                 refetch_source: refetchSource,
+                background: true,
             }),
         });
         const data = await res.json().catch(() => ({}));
@@ -1362,9 +1365,10 @@ window.submitBookConversion = async function () {
         }
         if (statusEl) {
             statusEl.className = 'text-[11px] text-emerald-400 min-h-[1rem]';
-            statusEl.textContent = `✓ ${data.message || 'Konvertering fuldført!'}`;
+            statusEl.textContent = `✓ ${data.message || 'Sat i baggrundskø — du kan frit fortsætte.'}`;
         }
-        await loadBooksArchive();
+        window.pollBookJobs(true);
+        setTimeout(() => window.closeBookConvertModal(), 700);
     } catch (err) {
         if (statusEl) {
             statusEl.className = 'text-[11px] text-red-400 min-h-[1rem]';
@@ -1376,6 +1380,127 @@ window.submitBookConversion = async function () {
             submitBtn.textContent = 'Konvertér nu';
         }
     }
+};
+
+const _seenBookJobStatuses = new Map();
+let _bookJobsPollTimer = null;
+
+window.dismissBookJob = async function (jobId) {
+    if (!jobId) return;
+    try {
+        await fetch(`/api/books/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
+    } catch (e) { }
+    window.pollBookJobs(true);
+};
+
+window.queueBookDownload = async function (bookIdx, btnEl) {
+    const b = (window._lastBookSearchResults || [])[bookIdx];
+    if (!b || !b.md5) return;
+    const origHtml = btnEl ? btnEl.innerHTML : '';
+    if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.innerHTML = '<span>⏳</span><span>Sætter i kø...</span>';
+    }
+    try {
+        const res = await fetch('/api/books/jobs/download', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                md5: b.md5,
+                title: b.title || '',
+                author: b.author || '',
+                format: b.format || 'epub',
+            }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        if (btnEl) {
+            btnEl.innerHTML = data.status === 'already_exists'
+                ? '<span>✓</span><span>I arkiv</span>'
+                : '<span>✓</span><span>I baggrundskø</span>';
+        }
+        window.pollBookJobs(true);
+    } catch (err) {
+        if (btnEl) {
+            btnEl.disabled = false;
+            btnEl.innerHTML = origHtml || '<span>⬇</span><span>Hent til arkiv</span>';
+        }
+        alert(`Kunne ikke sætte bogen i kø: ${err.message}`);
+    }
+};
+
+window.pollBookJobs = async function (force = false) {
+    if (force && _bookJobsPollTimer) {
+        clearTimeout(_bookJobsPollTimer);
+        _bookJobsPollTimer = null;
+    }
+    const tray = document.getElementById('book-jobs-tray');
+    const listEl = document.getElementById('book-jobs-list');
+    const badgeEl = document.getElementById('book-jobs-active-badge');
+    if (!tray || !listEl) return;
+
+    try {
+        const res = await fetch('/api/books/jobs');
+        if (!res.ok) return;
+        const data = await res.json();
+        const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+        const activeCount = Number(data.active_count || 0);
+
+        let anyNewlyDone = false;
+        for (const j of jobs) {
+            const prev = _seenBookJobStatuses.get(j.id);
+            if (prev && prev !== 'done' && j.status === 'done') {
+                anyNewlyDone = true;
+            }
+            _seenBookJobStatuses.set(j.id, j.status);
+        }
+        if (anyNewlyDone) {
+            loadBooksArchive();
+        }
+
+        if (jobs.length === 0) {
+            tray.classList.add('hidden');
+            listEl.innerHTML = '';
+            return;
+        }
+
+        tray.classList.remove('hidden');
+        if (badgeEl) {
+            badgeEl.textContent = `${activeCount} aktive`;
+        }
+
+        listEl.innerHTML = jobs.slice(0, 8).map(j => {
+            const isDone = j.status === 'done';
+            const isFailed = j.status === 'failed';
+            const pct = Math.max(0, Math.min(100, Number(j.progress_pct || 0)));
+            const icon = j.job_type === 'convert' ? '🖼️' : '⬇️';
+            const barClass = isFailed ? 'bg-red-500' : (isDone ? 'bg-emerald-500' : 'bg-amber-400');
+            const stageColor = isFailed ? 'text-red-400' : (isDone ? 'text-emerald-400' : 'text-amber-200');
+            return `
+                <div class="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-1.5">
+                    <div class="flex items-center justify-between gap-2">
+                        <div class="flex items-center gap-2 min-w-0">
+                            <span>${icon}</span>
+                            <span class="font-semibold text-slate-100 truncate">${escapeHtml(j.title)}</span>
+                            <span class="px-1.5 py-0.5 rounded font-mono text-[9px] uppercase bg-slate-800 text-slate-300 border border-slate-700">${escapeHtml(j.target_format || '')}</span>
+                        </div>
+                        <div class="flex items-center gap-2 shrink-0">
+                            <span class="text-[11px] ${stageColor}">${escapeHtml(j.stage || j.status)}</span>
+                            ${(isDone || isFailed) ? `<button type="button" onclick="dismissBookJob('${escapeHtml(j.id)}')" class="text-slate-500 hover:text-white px-1 cursor-pointer" title="Fjern">&times;</button>` : ''}
+                        </div>
+                    </div>
+                    <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                        <div class="${barClass} h-full transition-all duration-300" style="width: ${pct}%"></div>
+                    </div>
+                </div>
+            `;
+        }).join('');
+
+        if (activeCount > 0) {
+            if (_bookJobsPollTimer) clearTimeout(_bookJobsPollTimer);
+            _bookJobsPollTimer = setTimeout(() => window.pollBookJobs(false), 2000);
+        }
+    } catch (e) { }
 };
 
 function initGoodreadsPanel() {

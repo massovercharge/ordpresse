@@ -12,6 +12,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
 from ordpresse.pipeline import BuildResult
+from ordpresse.services.book_jobs import BookJobQueueService
 from ordpresse.services.crosspoint_sync import CrossPointSyncService
 from ordpresse.services.epub_laundry import EpubLaundryService
 from ordpresse.services.fxl_converter import FxlConverterService
@@ -38,6 +39,11 @@ mirror_prober = MirrorProberService()
 metadata_enricher = BookMetadataEnricher(mirror_prober=mirror_prober)
 laundry_service = EpubLaundryService()
 fxl_converter = FxlConverterService()
+book_job_queue = BookJobQueueService(
+    mirror_prober=mirror_prober,
+    laundry_service=laundry_service,
+    fxl_converter=fxl_converter,
+)
 goodreads_service = GoodreadsSyncService()
 crosspoint_service = CrossPointSyncService()
 

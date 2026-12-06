@@ -16,6 +16,7 @@ import zipfile
 
 from bs4 import BeautifulSoup
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
 import httpx
 from pydantic import BaseModel
 
@@ -41,7 +42,7 @@ from ordpresse.web.auth import (
     verify_api_key,
     verify_session_token,
 )
-from ordpresse.web.state import fxl_converter, laundry_service, metadata_enricher, mirror_prober
+from ordpresse.web.state import book_job_queue, fxl_converter, laundry_service, metadata_enricher, mirror_prober
 
 logger = logging.getLogger(__name__)
 
@@ -449,6 +450,7 @@ class ConvertBookPayload(BaseModel):
 
     output_format: str = "pdf"
     refetch_source: bool = False
+    background: bool = False
 
 
 @router.post("/api/books/{md5}/convert")
@@ -482,6 +484,25 @@ async def api_convert_book(md5: str, payload: ConvertBookPayload, request: Reque
 
     title = str(book.get("title") or Path(safe_fn).stem).strip() or "Bog"
     author = str(book.get("author") or "Ukendt").strip() or "Ukendt"
+
+    if payload.background:
+        if not payload.refetch_source and not src_path.is_file():
+            raise HTTPException(status_code=404, detail="EPUB-filen mangler på disken.")
+        job = book_job_queue.enqueue_convert(
+            md5=cleaned_md5,
+            output_format=fmt,
+            refetch_source=payload.refetch_source,
+            title=title,
+            author=author,
+        )
+        return JSONResponse(
+            status_code=202,
+            content={
+                "status": "queued",
+                "message": f"Konvertering af '{title}' til {fmt.upper()} er sat i baggrundskø.",
+                "job": job.to_dict(),
+            },
+        )
 
     if payload.refetch_source:
         ticket = await mirror_prober.resolve_download_ticket(cleaned_md5)
@@ -758,6 +779,71 @@ def api_normalize_books(request: Request):
     db = Database()
     _authorize_books_request(request, db, "Log venligst ind for at normalisere bogarkivet.")
     return normalize_archive_books(db)
+
+
+class QueueDownloadPayload(BaseModel):
+    """Request body for queuing a background book download from mirrors into OPDS."""
+
+    md5: str
+    title: str = ""
+    author: str = ""
+    format: str = "epub"
+
+
+@router.post("/api/books/jobs/download")
+async def api_queue_book_download(payload: QueueDownloadPayload, request: Request):
+    """Queue a book download from mirrors into the background worker (returns HTTP 202)."""
+    db = Database()
+    _authorize_books_request(request, db, "Log venligst ind for at sætte bøger i download-kø.")
+
+    cleaned_md5 = payload.md5.strip().lower()
+    if not re.match(r"^[0-9a-fA-F]{32}$", cleaned_md5):
+        raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
+
+    books_dir = get_books_dir()
+    existing = db.get_downloaded_book(cleaned_md5)
+    if existing and (books_dir / Path(str(existing["filename"]).replace("\\", "/")).name).is_file():
+        return {
+            "status": "already_exists",
+            "message": f"'{existing['title']}' findes allerede i bogarkivet og OPDS.",
+            "book": existing,
+        }
+
+    job = book_job_queue.enqueue_download(
+        md5=cleaned_md5,
+        title=payload.title,
+        author=payload.author,
+        target_format=payload.format,
+    )
+    return JSONResponse(
+        status_code=202,
+        content={
+            "status": "queued",
+            "message": f"'{job.title}' er sat i baggrunds-downloadkøen.",
+            "job": job.to_dict(),
+        },
+    )
+
+
+@router.get("/api/books/jobs")
+def api_list_book_jobs(request: Request):
+    """List background download and conversion jobs."""
+    db = Database()
+    _authorize_books_request(request, db, "Log venligst ind for at se baggrundsjobs.")
+    return {
+        "status": "ok",
+        "active_count": book_job_queue.active_count(),
+        "jobs": book_job_queue.list_jobs(),
+    }
+
+
+@router.delete("/api/books/jobs/{job_id}")
+def api_delete_book_job(job_id: str, request: Request):
+    """Dismiss a finished/failed job or cancel a queued job."""
+    db = Database()
+    _authorize_books_request(request, db, "Log venligst ind for at håndtere baggrundsjobs.")
+    removed = book_job_queue.remove_or_cancel_job(job_id.strip())
+    return {"status": "ok", "removed": removed}
 
 
 @router.post("/api/books/upload")

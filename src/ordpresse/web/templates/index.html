@@ -1,6 +1,17 @@
 {% extends "base.html" %}
 
 {% block content %}
+    <div id="book-jobs-tray" class="hidden bg-slate-900/95 border border-amber-500/30 rounded-2xl p-4 shadow-xl space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+                <span class="text-sm">⏳</span>
+                <h4 class="text-xs font-bold uppercase tracking-wider text-amber-300">Baggrundskø (Downloads &amp; Konverteringer)</h4>
+                <span id="book-jobs-active-badge" class="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-500/20 text-amber-200 border border-amber-500/30">0 aktive</span>
+            </div>
+        </div>
+        <div id="book-jobs-list" class="space-y-2 text-xs"></div>
+    </div>
+
     {% include "tabs/tab_dictionary.html" %}
     {% include "tabs/tab_build.html" %}
     {% include "tabs/tab_devices.html" %}

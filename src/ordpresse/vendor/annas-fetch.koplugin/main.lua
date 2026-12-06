@@ -387,6 +387,65 @@ function Annas:downloadBook(book)
     end)
 end
 
+function Annas:queueBookOnServer(book)
+    if type(book) ~= "table" then return end
+    local loading_msg = Ui.showLoadingMessage(T("Sending book to server queue..."))
+    AsyncHelper.run(
+        function()
+            local ok, msg = Scraper.queue_book_on_server(book)
+            return { ok = ok, msg = msg }
+        end,
+        function(res)
+            Ui.closeMessage(loading_msg)
+            if res and res.ok then
+                Ui.showInfoMessage(res.msg or T("Queued on server. Open OPDS catalog shortly."))
+            else
+                Ui.showErrorMessage((res and res.msg) or T("Could not queue book on server."))
+            end
+        end,
+        function(err)
+            Ui.closeMessage(loading_msg)
+            Ui.showErrorMessage(tostring(err or T("Failed to contact server.")))
+        end,
+        loading_msg
+    )
+end
+
+function Annas:showServerQueueStatus()
+    local loading_msg = Ui.showLoadingMessage(T("Fetching server download queue..."))
+    AsyncHelper.run(
+        function()
+            local ok, payload, err = Scraper.get_server_queue_status()
+            return { ok = ok, payload = payload, err = err }
+        end,
+        function(res)
+            Ui.closeMessage(loading_msg)
+            if not (res and res.ok and type(res.payload) == "table") then
+                Ui.showErrorMessage((res and res.err) or T("Could not fetch server queue."))
+                return
+            end
+            local jobs = res.payload.jobs or {}
+            if #jobs == 0 then
+                Ui.showInfoMessage(T("Server download queue is empty."))
+                return
+            end
+            local lines = {}
+            for _, j in ipairs(jobs) do
+                local fmt = string.upper(tostring(j.target_format or "EPUB"))
+                local status = string.upper(tostring(j.status or ""))
+                local stage = tostring(j.stage or "")
+                table.insert(lines, string.format("[%s] %s (%s) - %s", status, tostring(j.title or ""), fmt, stage))
+            end
+            Ui.showFullTextDialog(T("Server Download Queue"), table.concat(lines, "\n\n"))
+        end,
+        function(err)
+            Ui.closeMessage(loading_msg)
+            Ui.showErrorMessage(tostring(err or T("Failed to fetch server queue.")))
+        end,
+        loading_msg
+    )
+end
+
 function Annas:downloadAndShowCover(book)
     if type(book) ~= "table" then
         return
