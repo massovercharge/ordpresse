@@ -1,5 +1,10 @@
 FROM python:3.12-slim
 
+# Pin ordpresse to UID/GID 999 before apt-get creates system users (dbus/avahi/etc.)
+# so bind-mounted /app/data retains writable ownership across rebuilds.
+RUN groupadd -r -g 999 ordpresse && \
+    useradd -r -u 999 -g ordpresse -d /app -s /usr/sbin/nologin ordpresse
+
 # Install system dependencies including dictzip and headless Chromium for FXL EPUB rendering
 RUN apt-get update && apt-get install -y --no-install-recommends \
     dictzip \
@@ -18,10 +23,8 @@ COPY src/ ./src/
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir .
 
-# Create non-root user and persistent data directories
-RUN groupadd -r ordpresse && \
-    useradd -r -g ordpresse -d /app -s /usr/sbin/nologin ordpresse && \
-    mkdir -p /app/data/raw /app/data/output && \
+# Create persistent data directories and set ownership
+RUN mkdir -p /app/data/raw /app/data/output && \
     chown -R ordpresse:ordpresse /app
 
 ENV ORDPRESSE_DATA_DIR=/app/data
