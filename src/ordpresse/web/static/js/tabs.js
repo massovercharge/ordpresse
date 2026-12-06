@@ -7,12 +7,14 @@ const VALID_TABS = [
     'tab-build',
     'tab-devices',
     'tab-store',
+    'tab-search',
     'tab-archive',
     'tab-admin'
 ];
 
 const LEGACY_HASH_MAP = {
     '#plugin-store-section': 'tab-store',
+    '#annas-search-section': 'tab-search',
     '#books-archive-section': 'tab-archive',
     '#articles-and-udklip-section': 'tab-archive',
     '#goodreads-sync-section': 'tab-archive',
@@ -77,6 +79,9 @@ function switchTab(tabId, updateHash = true) {
         loadApiKeys();
     } else if (tabId === 'tab-store') {
         if (typeof loadStoreMirrors === 'function') loadStoreMirrors();
+    } else if (tabId === 'tab-search') {
+        if (typeof loadBooksArchive === 'function') loadBooksArchive();
+        if (typeof pollBookJobs === 'function') pollBookJobs();
     } else if (tabId === 'tab-archive') {
         if (typeof loadBooksArchive === 'function') loadBooksArchive();
         if (typeof loadSavedArticles === 'function') loadSavedArticles();

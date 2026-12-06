@@ -33,6 +33,7 @@ def test_index_page_contains_all_five_tabs(auth_client):
     assert 'data-target="tab-build"' in html
     assert 'data-target="tab-devices"' in html
     assert 'data-target="tab-store"' in html
+    assert 'data-target="tab-search"' in html
     assert 'data-target="tab-archive"' in html
     assert 'data-target="tab-admin"' in html
 
@@ -41,14 +42,18 @@ def test_index_page_contains_all_five_tabs(auth_client):
     assert 'id="tab-build"' in html
     assert 'id="tab-devices"' in html
     assert 'id="tab-store"' in html
+    assert 'id="tab-search"' in html
     assert 'id="tab-archive"' in html
     assert 'id="tab-admin"' in html
 
-    # Ensure sections live in their dedicated tabs
+    # Ensure sections live in their dedicated tabs (and no duplicate search inputs)
     store_pos = html.index('id="tab-store"')
+    search_pos = html.index('id="tab-search"')
     archive_pos = html.index('id="tab-archive"')
     admin_pos = html.index('id="tab-admin"')
-    assert store_pos < html.index('id="plugin-store-section"') < archive_pos
+    assert store_pos < html.index('id="plugin-store-section"') < search_pos
+    assert search_pos < html.index('id="annas-search-section"') < archive_pos
+    assert html.count('id="book-search-input"') == 1
     assert archive_pos < html.index('id="books-archive-section"') < admin_pos
     assert archive_pos < html.index('id="goodreads-sync-section"') < admin_pos
     assert admin_pos < html.index('id="goodreads-crosspoint-settings-section"')
@@ -65,7 +70,15 @@ def test_index_page_contains_all_five_tabs(auth_client):
 
     # Parity check: every tab button target in HTML must exist in tabs.js VALID_TABS
     targets = re.findall(r'data-target="([^"]+)"', html)
-    assert set(targets) == {"tab-dictionary", "tab-build", "tab-devices", "tab-store", "tab-archive", "tab-admin"}
+    assert set(targets) == {
+        "tab-dictionary",
+        "tab-build",
+        "tab-devices",
+        "tab-store",
+        "tab-search",
+        "tab-archive",
+        "tab-admin",
+    }
     for t in targets:
         assert f"'{t}'" in js_resp.text
 
@@ -115,11 +128,19 @@ global.document = {
     addEventListener: () => {},
 };
 eval(fs.readFileSync('src/ordpresse/web/static/js/tabs.js', 'utf8'));
+window.switchTab('tab-search');
+const searchPanel = panels.find(p => p.id === 'tab-search');
+if (searchPanel.classList.contains('hidden')) {
+    throw new Error('tab-search remained hidden after switchTab!');
+}
 window.switchTab('tab-archive');
 const archivePanel = panels.find(p => p.id === 'tab-archive');
 const dictPanel = panels.find(p => p.id === 'tab-dictionary');
 if (archivePanel.classList.contains('hidden')) {
     throw new Error('tab-archive remained hidden after switchTab!');
+}
+if (!searchPanel.classList.contains('hidden')) {
+    throw new Error('tab-search remained visible after switching to tab-archive!');
 }
 if (!dictPanel.classList.contains('hidden')) {
     throw new Error('tab-dictionary remained visible (fell back to front page)!');

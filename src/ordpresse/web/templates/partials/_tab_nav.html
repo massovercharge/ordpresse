@@ -50,6 +50,17 @@
             <button type="button"
                 role="tab"
                 class="tab-btn px-3.5 py-1.5 text-xs font-semibold rounded-lg border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 transition-all flex items-center gap-2 cursor-pointer select-none whitespace-nowrap"
+                data-target="tab-search"
+                id="btn-tab-search"
+                aria-selected="false"
+                aria-controls="tab-search">
+                <span>🔍</span>
+                <span>Bogsøgning</span>
+            </button>
+
+            <button type="button"
+                role="tab"
+                class="tab-btn px-3.5 py-1.5 text-xs font-semibold rounded-lg border border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/60 transition-all flex items-center gap-2 cursor-pointer select-none whitespace-nowrap"
                 data-target="tab-archive"
                 id="btn-tab-archive"
                 aria-selected="false"
@@ -85,6 +96,7 @@
                 <option value="tab-build">⚙️ Byg ordbog</option>
                 <option value="tab-devices">🔌 Enheder & Nøgler</option>
                 <option value="tab-store">🛍️ Butik</option>
+                <option value="tab-search">🔍 Bogsøgning</option>
                 <option value="tab-archive">📚 Bogarkiv</option>
                 <option value="tab-admin">⚡ Admin</option>
             </select>

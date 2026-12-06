@@ -178,6 +178,107 @@ window.loadBookSearchDetails = async function (idx, forceRefresh = false) {
     }
 };
 
+window._archivedBookMd5s = window._archivedBookMd5s || new Set();
+window._lastBookSearchQuery = window._lastBookSearchQuery || '';
+window._lastBookSearchLatency = null;
+
+window.renderBookSearchResults = function () {
+    const bookSearchResultsBox = document.getElementById('book-search-results-box');
+    const bookSearchCount = document.getElementById('book-search-count');
+    const bookSearchLatency = document.getElementById('book-search-latency');
+    const bookSearchResultsList = document.getElementById('book-search-results-list');
+    const fmtSelect = document.getElementById('book-search-format');
+    if (!bookSearchResultsList) return;
+
+    const results = Array.isArray(window._lastBookSearchResults) ? window._lastBookSearchResults : [];
+    const fmtFilter = (fmtSelect ? fmtSelect.value : 'all').toLowerCase();
+    const filtered = results
+        .map((b, origIdx) => ({ b, origIdx }))
+        .filter(({ b }) => {
+            if (fmtFilter === 'all') return true;
+            const fmt = String(b.format || '').toLowerCase();
+            if (fmtFilter === 'cbz') return fmt === 'cbz' || fmt === 'cbr';
+            return fmt === fmtFilter;
+        });
+
+    if (bookSearchCount) {
+        const q = window._lastBookSearchQuery || '';
+        if (fmtFilter === 'all') {
+            bookSearchCount.textContent = `Fundet ${results.length} ${results.length === 1 ? 'bog' : 'bøger'} for "${q}"`;
+        } else {
+            bookSearchCount.textContent = `Viser ${filtered.length} af ${results.length} resultater (${fmtFilter.toUpperCase()}) for "${q}"`;
+        }
+    }
+    if (bookSearchLatency && window._lastBookSearchLatency !== null) {
+        bookSearchLatency.textContent = `⚡ ${window._lastBookSearchLatency} ms`;
+    }
+
+    if (filtered.length === 0) {
+        bookSearchResultsList.innerHTML = results.length === 0
+            ? '<div class="p-4 text-center text-slate-500 italic">Ingen bøger fundet for denne søgning.</div>'
+            : `<div class="p-4 text-center text-slate-500 italic">Ingen ${escapeHtml(fmtFilter.toUpperCase())}-resultater fundet for denne søgning. Prøv "Alle formater".</div>`;
+        return;
+    }
+
+    bookSearchResultsList.innerHTML = filtered.map(({ b, origIdx }) => {
+        const safeDlPage = safeHttpUrl(b.download_page);
+        const pagesTxt = _formatBookPagesText(b.pages, b.pages_estimated);
+        const inArchive = b.md5 && window._archivedBookMd5s && window._archivedBookMd5s.has(String(b.md5).toLowerCase());
+        const actionBtn = inArchive
+            ? `<button type="button" data-tab-switch="tab-archive" class="px-2.5 py-1 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/40 rounded text-[11px] font-semibold transition-colors cursor-pointer flex items-center gap-1" title="Bogen ligger allerede i dit bogarkiv og OPDS"><span>✓</span><span>I arkivet</span></button>`
+            : (b.md5
+                ? `<button type="button" data-action="queue-download" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 rounded text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1" title="Hent bogen i baggrunden til centralt arkiv og OPDS"><span>⬇</span><span>Hent til arkiv</span></button>`
+                : '');
+        return `
+        <div class="p-3.5 hover:bg-slate-800/50 transition-colors">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div class="space-y-1 max-w-2xl">
+                    <div class="flex items-center gap-2 flex-wrap">
+                        <span class="font-bold text-white text-xs">${escapeHtml(b.title)}</span>
+                        <span id="book-row-year-${origIdx}" class="text-slate-400 text-[11px]">${b.year ? `(${escapeHtml(b.year)})` : ''}</span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-x-3 text-[11px] text-slate-400">
+                        <span>Forfatter: <strong class="text-slate-300">${escapeHtml(b.author)}</strong></span>
+                        ${b.language ? `<span>Sprog: <span class="text-slate-300">${escapeHtml(b.language)}</span></span>` : ''}
+                        <span id="book-row-pages-${origIdx}">${pagesTxt ? `Sidetal: <span class="text-slate-300">${escapeHtml(pagesTxt)}</span>` : ''}</span>
+                        ${b.size ? `<span>Størrelse: <span class="text-slate-300">${escapeHtml(b.size)}</span></span>` : ''}
+                        ${b.series ? `<span>Serie: <span class="text-slate-300">${escapeHtml(b.series)}</span></span>` : ''}
+                        ${b.isbn ? `<span>ISBN: <span class="text-slate-300 font-mono">${escapeHtml(b.isbn)}</span></span>` : ''}
+                    </div>
+                </div>
+                <div class="flex items-center gap-2 self-start sm:self-center shrink-0">
+                    <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${b.format === 'epub' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${escapeHtml((b.format || 'epub').toUpperCase())}</span>
+                    <button type="button" data-action="book-details" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded text-[11px] font-medium transition-colors cursor-pointer">Detaljer</button>
+                    ${actionBtn}
+                    ${safeDlPage ? `<a href="${escapeHtml(safeDlPage)}" target="_blank" rel="noopener" class="px-2 py-1 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded text-[11px] font-medium transition-colors" title="Åbn spejlside">↗</a>` : ''}
+                </div>
+            </div>
+            <div id="book-details-panel-${origIdx}" class="hidden mt-3"></div>
+        </div>
+    `;
+    }).join('');
+
+    if (bookSearchResultsBox) bookSearchResultsBox.classList.remove('hidden');
+
+    if (!bookSearchResultsList.dataset.bound) {
+        bookSearchResultsList.dataset.bound = '1';
+        bookSearchResultsList.addEventListener('click', (ev) => {
+            const btn = ev.target.closest('button[data-action]');
+            if (!btn) return;
+            const action = btn.dataset.action;
+            const idx = Number(btn.dataset.bookIdx);
+            if (!Number.isInteger(idx)) return;
+            if (action === 'book-details') {
+                window.loadBookSearchDetails(idx, false);
+            } else if (action === 'book-details-refresh') {
+                window.loadBookSearchDetails(idx, true);
+            } else if (action === 'queue-download') {
+                window.queueBookDownload(idx, btn);
+            }
+        });
+    }
+};
+
 window.runBookSearch = async function (query) {
     const bookSearchInput = document.getElementById('book-search-input');
     const bookSearchSubmitBtn = document.getElementById('book-search-submit-btn');
@@ -213,66 +314,9 @@ window.runBookSearch = async function (query) {
 
         const results = Array.isArray(data.results) ? data.results : [];
         window._lastBookSearchResults = results;
-        const count = results.length;
-        if (bookSearchCount) bookSearchCount.textContent = `Fundet ${count} ${count === 1 ? 'bog' : 'bøger'} for "${data.query || ''}"`;
-        if (bookSearchLatency) bookSearchLatency.textContent = `⚡ ${latency} ms`;
-
-        if (count === 0) {
-            if (bookSearchResultsList) bookSearchResultsList.innerHTML = '<div class="p-4 text-center text-slate-500 italic">Ingen bøger fundet for denne søgning.</div>';
-            return;
-        }
-
-        if (bookSearchResultsList) {
-            bookSearchResultsList.innerHTML = results.map((b, idx) => {
-                const safeDlPage = safeHttpUrl(b.download_page);
-                const pagesTxt = _formatBookPagesText(b.pages, b.pages_estimated);
-                return `
-                <div class="p-3.5 hover:bg-slate-800/50 transition-colors">
-                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                        <div class="space-y-1 max-w-2xl">
-                            <div class="flex items-center gap-2 flex-wrap">
-                                <span class="font-bold text-white text-xs">${escapeHtml(b.title)}</span>
-                                <span id="book-row-year-${idx}" class="text-slate-400 text-[11px]">${b.year ? `(${escapeHtml(b.year)})` : ''}</span>
-                            </div>
-                            <div class="flex flex-wrap items-center gap-x-3 text-[11px] text-slate-400">
-                                <span>Forfatter: <strong class="text-slate-300">${escapeHtml(b.author)}</strong></span>
-                                ${b.language ? `<span>Sprog: <span class="text-slate-300">${escapeHtml(b.language)}</span></span>` : ''}
-                                <span id="book-row-pages-${idx}">${pagesTxt ? `Sidetal: <span class="text-slate-300">${escapeHtml(pagesTxt)}</span>` : ''}</span>
-                                ${b.size ? `<span>Størrelse: <span class="text-slate-300">${escapeHtml(b.size)}</span></span>` : ''}
-                                ${b.series ? `<span>Serie: <span class="text-slate-300">${escapeHtml(b.series)}</span></span>` : ''}
-                                ${b.isbn ? `<span>ISBN: <span class="text-slate-300 font-mono">${escapeHtml(b.isbn)}</span></span>` : ''}
-                            </div>
-                        </div>
-                        <div class="flex items-center gap-2 self-start sm:self-center shrink-0">
-                            <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${b.format === 'epub' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${escapeHtml((b.format || 'epub').toUpperCase())}</span>
-                            <button type="button" data-action="book-details" data-book-idx="${idx}" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded text-[11px] font-medium transition-colors cursor-pointer">Detaljer</button>
-                            ${b.md5 ? `<button type="button" data-action="queue-download" data-book-idx="${idx}" class="px-2.5 py-1 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 rounded text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1" title="Hent bogen i baggrunden til centralt arkiv og OPDS"><span>⬇</span><span>Hent til arkiv</span></button>` : ''}
-                            ${safeDlPage ? `<a href="${escapeHtml(safeDlPage)}" target="_blank" rel="noopener" class="px-2 py-1 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded text-[11px] font-medium transition-colors" title="Åbn spejlside">↗</a>` : ''}
-                        </div>
-                    </div>
-                    <div id="book-details-panel-${idx}" class="hidden mt-3"></div>
-                </div>
-            `;
-            }).join('');
-
-            if (!bookSearchResultsList.dataset.bound) {
-                bookSearchResultsList.dataset.bound = '1';
-                bookSearchResultsList.addEventListener('click', (ev) => {
-                    const btn = ev.target.closest('button[data-action]');
-                    if (!btn) return;
-                    const action = btn.dataset.action;
-                    const idx = Number(btn.dataset.bookIdx);
-                    if (!Number.isInteger(idx)) return;
-                    if (action === 'book-details') {
-                        window.loadBookSearchDetails(idx, false);
-                    } else if (action === 'book-details-refresh') {
-                        window.loadBookSearchDetails(idx, true);
-                    } else if (action === 'queue-download') {
-                        window.queueBookDownload(idx, btn);
-                    }
-                });
-            }
-        }
+        window._lastBookSearchQuery = data.query || query.trim();
+        window._lastBookSearchLatency = latency;
+        window.renderBookSearchResults();
     } catch (err) {
         if (bookSearchCount) bookSearchCount.textContent = 'Fejl under søgning';
         if (bookSearchResultsList) bookSearchResultsList.innerHTML = `<div class="p-4 text-red-400">Fejl: ${escapeHtml(err.message)}</div>`;
@@ -315,6 +359,14 @@ async function loadBooksArchive() {
         }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const books = await res.json();
+        window._archivedBookMd5s = new Set(
+            (Array.isArray(books) ? books : [])
+                .map(b => String(b.md5 || '').toLowerCase())
+                .filter(Boolean)
+        );
+        if (Array.isArray(window._lastBookSearchResults) && window._lastBookSearchResults.length > 0) {
+            window.renderBookSearchResults();
+        }
 
         if (!Array.isArray(books) || books.length === 0) {
             booksTbody.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-slate-500 italic">Ingen bøger i arkivet endnu. Hent en bog via Anna Fetch på din e-bogslæser eller søgefeltet ovenfor!</td></tr>';
@@ -474,6 +526,29 @@ function initStore() {
         });
     }
 
+    const searchLangSelect = document.getElementById('book-search-language');
+    const searchCatSelect = document.getElementById('book-search-category');
+    const searchFmtSelect = document.getElementById('book-search-format');
+    try {
+        if (searchLangSelect) {
+            const savedLang = localStorage.getItem('ordpresse_search_lang');
+            if (savedLang) searchLangSelect.value = savedLang;
+            searchLangSelect.addEventListener('change', () => {
+                try { localStorage.setItem('ordpresse_search_lang', searchLangSelect.value); } catch (e) { }
+            });
+        }
+        if (searchCatSelect) {
+            const savedCat = localStorage.getItem('ordpresse_search_cat');
+            if (savedCat) searchCatSelect.value = savedCat;
+            searchCatSelect.addEventListener('change', () => {
+                try { localStorage.setItem('ordpresse_search_cat', searchCatSelect.value); } catch (e) { }
+            });
+        }
+    } catch (e) { }
+    if (searchFmtSelect) {
+        searchFmtSelect.addEventListener('change', () => window.renderBookSearchResults());
+    }
+
     document.querySelectorAll('input[name="opds-host-mode"]').forEach(r => {
         r.addEventListener('change', updateOpdsUrl);
     });
@@ -546,6 +621,7 @@ function initStore() {
 
     // Initial load
     loadStoreMirrors();
+    loadBooksArchive();
     pollBookJobs();
     loadBooksArchive();
     loadSavedArticles();
