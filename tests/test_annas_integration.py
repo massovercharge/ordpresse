@@ -97,7 +97,7 @@ def test_api_store_download_annas_fetch():
     assert res.status_code == 200
     assert res.headers["content-type"] == "application/zip"
     assert res.headers["x-plugin-id"] == "annas-fetch"
-    assert res.headers["x-plugin-version"] == "1.2.9-ordpresse"
+    assert res.headers["x-plugin-version"] == "1.2.10-ordpresse"
     assert 'filename="annas-fetch.koplugin.zip"' in res.headers["content-disposition"]
 
     with zipfile.ZipFile(io.BytesIO(res.content), "r") as zf:
@@ -108,7 +108,7 @@ def test_api_store_download_annas_fetch():
         assert "annas-fetch.koplugin/src/scraper.lua" in names
 
         meta = zf.read("annas-fetch.koplugin/_meta.lua").decode("utf-8")
-        assert "1.2.9-ordpresse" in meta
+        assert "1.2.10-ordpresse" in meta
         ota = zf.read("annas-fetch.koplugin/annas/ota.lua").decode("utf-8")
         assert 'normalized_path:match("plugins/annas%-fetch%.koplugin$")' in ota
         scraper = zf.read("annas-fetch.koplugin/src/scraper.lua").decode("utf-8")
@@ -362,6 +362,74 @@ def test_annas_ota_start_update_process_accepts_koplugin_paths(tmp_path):
         assert(_G._TEST_OTA_MSGS[1].text:find("Unsupported plugin path", 1, true) ~= nil)
         """
     )
+
+
+def test_mirror_prober_uses_libgen_gmode_lang_codes(monkeypatch):
+    prober = MirrorProberService(ttl_seconds=3600, timeout=1.0)
+    prober._cache = {
+        "status": "ok",
+        "updated_at": 9999999999,
+        "ttl_seconds": 3600,
+        "sources": {"libgen": [{"url": "https://libgen.li", "latency_ms": 50, "healthy": True}], "annas": []},
+        "flat_mirrors": {"libgen": ["https://libgen.li"], "annas": []},
+    }
+    prober._last_updated = 9999999999
+
+    seen_urls: list[str] = []
+
+    fiction_html = """
+    <table id="tablelibgen">
+      <tr><th>Title</th><th>Author</th><th>Publisher</th><th>Year</th><th>Lang</th><th>Pages</th><th>Size</th><th>Ext</th><th>Mirrors</th></tr>
+      <tr>
+        <td><a href="edition.php?id=1">Emil fra Lønneberg</a></td>
+        <td>Astrid Lindgren</td>
+        <td>Gyldendal</td>
+        <td>2012</td>
+        <td>Danish</td>
+        <td>87</td>
+        <td>7 MB</td>
+        <td>epub</td>
+        <td><a href="ads.php?md5=11111111111111111111111111111111">get</a></td>
+      </tr>
+    </table>
+    """
+    nonfiction_html = """
+    <table id="tablelibgen">
+      <tr><th>Title</th><th>Author</th><th>Publisher</th><th>Year</th><th>Lang</th><th>Pages</th><th>Size</th><th>Ext</th><th>Mirrors</th></tr>
+      <tr>
+        <td><a href="edition.php?id=2">Denne dag, et liv</a></td>
+        <td>Jens Andersen</td>
+        <td>Gyldendal</td>
+        <td>2014</td>
+        <td>Danish</td>
+        <td>400</td>
+        <td>3 MB</td>
+        <td>epub</td>
+        <td><a href="ads.php?md5=22222222222222222222222222222222">get</a></td>
+      </tr>
+    </table>
+    """
+
+    async def mock_get(self, url: str, **kwargs):
+        seen_urls.append(url)
+        if "lang%3Adan" in url and "topics%5B%5D=f" in url:
+            return httpx.Response(200, text=fiction_html)
+        if "lang%3Adan" in url and "topics%5B%5D=l" in url:
+            return httpx.Response(200, text=nonfiction_html)
+        return httpx.Response(200, text="<table></table>")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+
+    res_da = asyncio.run(prober.search_books("Astrid Lindgren", category="all_books", languages=["danish"]))
+    assert res_da["count"] == 2
+    assert {b["title"] for b in res_da["results"]} == {"Emil fra Lønneberg", "Denne dag, et liv"}
+    assert any("gmode=on" in u and "lang%3Adan" in u and "topics%5B%5D=f" in u for u in seen_urls)
+    assert any("gmode=on" in u and "lang%3Adan" in u and "topics%5B%5D=l" in u for u in seen_urls)
+
+    for lang_in, expected_code in [("de", "ger"), ("fr", "fre"), ("dutch", "dut")]:
+        seen_urls.clear()
+        asyncio.run(prober.search_books("Pippi", category="fiction", languages=[lang_in]))
+        assert any("gmode=on" in u and f"lang%3A{expected_code}" in u for u in seen_urls), f"Expected {expected_code} for {lang_in}, got {seen_urls}"
 
 
 

@@ -439,7 +439,64 @@ function Scraper.search(query, options)
         topic_params = { "topics%5B%5D=f", "topics%5B%5D=l" }
     end
 
+    local lang_to_libgen = {
+        danish = "dan", da = "dan", dan = "dan",
+        english = "eng", ["en"] = "eng", eng = "eng",
+        norwegian = "nor", no = "nor", nb = "nor", nn = "nor", nor = "nor",
+        swedish = "swe", sv = "swe", swe = "swe",
+        german = "ger", de = "ger", deu = "ger", ger = "ger",
+        french = "fre", fr = "fre", fra = "fre", fre = "fre",
+        spanish = "spa", sp = "spa", es = "spa", spa = "spa",
+        italian = "ita", it = "ita", ita = "ita",
+        dutch = "dut", nl = "dut", nld = "dut", dut = "dut",
+        polish = "pol", pl = "pol", pol = "pol",
+        russian = "rus", ru = "rus", rus = "rus",
+        portuguese = "por", pt = "por", por = "por",
+    }
+
+    local function filter_and_dedup_hits(hits, seen, out)
+        for _, h in ipairs(hits) do
+            if h.md5 and not seen[h.md5] then
+                if not languages or #languages == 0 or match_lang(h.language, languages) then
+                    seen[h.md5] = true
+                    table.insert(out, h)
+                end
+            end
+        end
+    end
+
     for _, base_url in ipairs(mirrors.libgen or DEFAULT_MIRRORS.libgen) do
+        local combined = {}
+        local seen = {}
+
+        if languages and #languages > 0 then
+            local gmode_codes = {}
+            local seen_codes = {}
+            for _, l in ipairs(languages) do
+                local c = lang_to_libgen[tostring(l):lower()]
+                if c and not seen_codes[c] then
+                    seen_codes[c] = true
+                    table.insert(gmode_codes, c)
+                end
+            end
+            for _, code in ipairs(gmode_codes) do
+                for _, tp in ipairs(topic_params) do
+                    local g_url = string.format(
+                        "%s/index.php?req=%s&gmode=on&%s&res=100",
+                        base_url,
+                        url_encode(query .. " lang:" .. code),
+                        tp
+                    )
+                    local html = Scraper.execCurl(g_url, 15)
+                    filter_and_dedup_hits(Scraper.parseLibgenHtml(html, base_url), seen, combined)
+                end
+            end
+            if #combined > 0 then
+                logger.info("AnnasFetch: Found " .. #combined .. " language-matched hits via Libgen gmode mirror " .. base_url)
+                return combined
+            end
+        end
+
         for _, tp in ipairs(topic_params) do
             local search_urls = {
                 string.format("%s/index.php?req=%s&columns%%5B%%5D=t&columns%%5B%%5D=a&%s&res=50", base_url, encoded_q, tp),
@@ -447,25 +504,16 @@ function Scraper.search(query, options)
             }
             for _, s_url in ipairs(search_urls) do
                 local html = Scraper.execCurl(s_url, 15)
-                local hits = Scraper.parseLibgenHtml(html, base_url)
-                if #hits > 0 then
-                    if languages and #languages > 0 then
-                        local filtered = {}
-                        for _, h in ipairs(hits) do
-                            if match_lang(h.language, languages) then
-                                table.insert(filtered, h)
-                            end
-                        end
-                        if #filtered > 0 then
-                            logger.info("AnnasFetch: Found " .. #filtered .. " language-matched hits via Libgen mirror " .. base_url .. " (" .. tp .. ")")
-                            return filtered
-                        end
-                    else
-                        logger.info("AnnasFetch: Found " .. #hits .. " hits via Libgen mirror " .. base_url .. " (" .. tp .. ")")
-                        return hits
-                    end
+                filter_and_dedup_hits(Scraper.parseLibgenHtml(html, base_url), seen, combined)
+                if #combined > 0 and (not languages or #languages == 0) then
+                    logger.info("AnnasFetch: Found " .. #combined .. " hits via Libgen mirror " .. base_url .. " (" .. tp .. ")")
+                    return combined
                 end
             end
+        end
+        if #combined > 0 then
+            logger.info("AnnasFetch: Found " .. #combined .. " language-matched hits via Libgen mirror " .. base_url)
+            return combined
         end
     end
 

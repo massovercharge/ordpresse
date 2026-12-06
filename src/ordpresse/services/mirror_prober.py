@@ -42,6 +42,41 @@ BROWSER_UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
+LIBGEN_LANG_CODES: dict[str, str] = {
+    "danish": "dan", "da": "dan", "dan": "dan",
+    "english": "eng", "en": "eng", "eng": "eng",
+    "norwegian": "nor", "no": "nor", "nb": "nor", "nn": "nor", "nor": "nor",
+    "swedish": "swe", "sv": "swe", "swe": "swe",
+    "german": "ger", "de": "ger", "deu": "ger", "ger": "ger",
+    "french": "fre", "fr": "fre", "fra": "fre", "fre": "fre",
+    "spanish": "spa", "sp": "spa", "es": "spa", "spa": "spa",
+    "italian": "ita", "it": "ita", "ita": "ita",
+    "dutch": "dut", "nl": "dut", "nld": "dut", "dut": "dut",
+    "polish": "pol", "pl": "pol", "pol": "pol",
+    "russian": "rus", "ru": "rus", "rus": "rus",
+    "arabic": "ara", "ar": "ara", "ara": "ara",
+    "armenian": "arm", "hy": "arm", "hye": "arm", "arm": "arm",
+    "azerbaijani": "aze", "az": "aze", "aze": "aze",
+    "bengali": "ben", "bn": "ben", "ben": "ben",
+    "chinese": "chi", "traditional chinese": "chi", "zh": "chi", "zho": "chi", "chi": "chi",
+    "georgian": "geo", "ka": "geo", "kat": "geo", "geo": "geo",
+    "greek": "gre", "el": "gre", "ell": "gre", "gre": "gre",
+    "hindi": "hin", "hi": "hin", "hin": "hin",
+    "indonesian": "ind", "id": "ind", "ind": "ind",
+    "japanese": "jpn", "ja": "jpn", "jpn": "jpn",
+    "korean": "kor", "ko": "kor", "kor": "kor",
+    "malaysian": "may", "malay": "may", "ms": "may", "msa": "may", "may": "may",
+    "pashto": "pus", "ps": "pus", "pus": "pus",
+    "portuguese": "por", "pt": "por", "por": "por",
+    "serbian": "srp", "sr": "srp", "srp": "srp",
+    "telugu": "tel", "te": "tel", "tel": "tel",
+    "thai": "tha", "th": "tha", "tha": "tha",
+    "turkish": "tur", "tr": "tur", "tur": "tur",
+    "ukrainian": "ukr", "uk": "ukr", "ukr": "ukr",
+    "urdu": "urd", "ur": "urd", "urd": "urd",
+    "vietnamese": "vie", "vi": "vie", "vie": "vie",
+}
+
 
 class MirrorProberService:
     def __init__(self, ttl_seconds: int = 3600, timeout: float = 3.5) -> None:
@@ -233,6 +268,53 @@ class MirrorProberService:
             }
             return self._cache
 
+    def _parse_libgen_table(self, page_text: str, base_url: str, results: list[dict[str, Any]]) -> None:
+        soup = BeautifulSoup(page_text, "html.parser")
+        table = soup.find("table", {"id": "tablelibgen"}) or soup.find("table")
+        if not table:
+            return
+        for tr in table.find_all("tr"):
+            tds = tr.find_all("td")
+            if len(tds) < 8:
+                continue
+            md5_match = re.search(r"md5=([0-9a-fA-F]{32})", str(tr))
+            if not md5_match:
+                continue
+            md5 = md5_match.group(1).lower()
+            if any(r["md5"] == md5 for r in results):
+                continue
+            title_a = tds[0].find("a", href=re.compile(r"edition\.php"))
+            title = title_a.get_text(strip=True) if title_a else tds[0].get_text(strip=True)
+            title = re.sub(r"\s+", " ", title).strip()
+
+            author = tds[1].get_text(strip=True) if len(tds) > 1 else "Unknown Author"
+            author = re.sub(r"\s*\((?:Author|author|auth\.)\)", "", author).strip()
+            author = re.sub(r"\s+", " ", author).strip()
+
+            publisher = tds[2].get_text(strip=True) if len(tds) > 2 else ""
+            year = tds[3].get_text(strip=True) if len(tds) > 3 else ""
+            lang = tds[4].get_text(strip=True) if len(tds) > 4 else ""
+            pages = tds[5].get_text(strip=True) if len(tds) > 5 else ""
+            size = tds[6].get_text(strip=True) if len(tds) > 6 else ""
+            ext = tds[7].get_text(strip=True).lower() if len(tds) > 7 else "epub"
+
+            results.append({
+                "title": title or "Unknown Title",
+                "author": author or "Unknown Author",
+                "year": year,
+                "format": ext,
+                "extension": ext,
+                "size": size,
+                "language": lang,
+                "pages": pages,
+                "publisher": publisher,
+                "md5": md5,
+                "source": "libgen",
+                "download": "lgli",
+                "mirror": base_url,
+                "download_page": f"{base_url}/ads.php?md5={md5}",
+            })
+
     async def search_books(
         self,
         query: str,
@@ -277,6 +359,8 @@ class MirrorProberService:
         else:  # all_books (default: novels, literature, textbooks, general non-fiction)
             topic_params = ["topics%5B%5D=f", "topics%5B%5D=l"]
 
+        lang_codes = list(dict.fromkeys(LIBGEN_LANG_CODES[l] for l in clean_langs if l in LIBGEN_LANG_CODES))
+
         results: list[dict[str, Any]] = []
         async with httpx.AsyncClient(
             timeout=10.0,
@@ -284,63 +368,41 @@ class MirrorProberService:
             verify=True,
         ) as client:
             for base_url in libgen_mirrors:
-                encoded_q = urllib.parse.quote_plus(cleaned_query)
-                search_urls: list[str] = []
-                for tp in topic_params:
-                    search_urls.append(f"{base_url}/index.php?req={encoded_q}&columns[]=t&columns[]=a&{tp}&res=50")
-                    search_urls.append(f"{base_url}/index.php?req={encoded_q}&{tp}&res=50")
-                for s_url in search_urls:
-                    try:
-                        status_code, _, _, _, page_text = await self._fetch_bounded(
-                            client, s_url, follow_redirects=True, max_bytes=MAX_PAGE_BYTES
-                        )
-                        if status_code == 200 and "<tr" in page_text:
-                            soup = BeautifulSoup(page_text, "html.parser")
-                            table = soup.find("table", {"id": "tablelibgen"}) or soup.find("table")
-                            if table:
-                                for tr in table.find_all("tr"):
-                                    tds = tr.find_all("td")
-                                    if len(tds) >= 8:
-                                        md5_match = re.search(r"md5=([0-9a-fA-F]{32})", str(tr))
-                                        if md5_match:
-                                            md5 = md5_match.group(1).lower()
-                                            if any(r["md5"] == md5 for r in results):
-                                                continue
-                                            title_a = tds[0].find("a", href=re.compile(r"edition\.php"))
-                                            title = title_a.get_text(strip=True) if title_a else tds[0].get_text(strip=True)
-                                            title = re.sub(r"\s+", " ", title).strip()
+                if lang_codes:
+                    gmode_urls = [
+                        f"{base_url}/index.php?req={urllib.parse.quote_plus(f'{cleaned_query} lang:{code}')}&gmode=on&{tp}&res=100"
+                        for code in lang_codes
+                        for tp in topic_params
+                    ]
+                    for s_url in gmode_urls:
+                        try:
+                            status_code, _, _, _, page_text = await self._fetch_bounded(
+                                client, s_url, follow_redirects=True, max_bytes=MAX_PAGE_BYTES
+                            )
+                            if status_code == 200 and "<tr" in page_text:
+                                self._parse_libgen_table(page_text, base_url, results)
+                            if len(results) >= 50:
+                                break
+                        except Exception:
+                            continue
 
-                                            author = tds[1].get_text(strip=True) if len(tds) > 1 else "Unknown Author"
-                                            author = re.sub(r"\s*\((?:Author|author|auth\.)\)", "", author).strip()
-                                            author = re.sub(r"\s+", " ", author).strip()
-
-                                            publisher = tds[2].get_text(strip=True) if len(tds) > 2 else ""
-                                            year = tds[3].get_text(strip=True) if len(tds) > 3 else ""
-                                            lang = tds[4].get_text(strip=True) if len(tds) > 4 else ""
-                                            pages = tds[5].get_text(strip=True) if len(tds) > 5 else ""
-                                            size = tds[6].get_text(strip=True) if len(tds) > 6 else ""
-                                            ext = tds[7].get_text(strip=True).lower() if len(tds) > 7 else "epub"
-
-                                            results.append({
-                                                "title": title or "Unknown Title",
-                                                "author": author or "Unknown Author",
-                                                "year": year,
-                                                "format": ext,
-                                                "extension": ext,
-                                                "size": size,
-                                                "language": lang,
-                                                "pages": pages,
-                                                "publisher": publisher,
-                                                "md5": md5,
-                                                "source": "libgen",
-                                                "download": "lgli",
-                                                "mirror": base_url,
-                                                "download_page": f"{base_url}/ads.php?md5={md5}",
-                                            })
-                        if len(results) >= 20:
-                            break
-                    except Exception:
-                        continue
+                if not results:
+                    encoded_q = urllib.parse.quote_plus(cleaned_query)
+                    search_urls: list[str] = []
+                    for tp in topic_params:
+                        search_urls.append(f"{base_url}/index.php?req={encoded_q}&columns[]=t&columns[]=a&{tp}&res=50")
+                        search_urls.append(f"{base_url}/index.php?req={encoded_q}&{tp}&res=50")
+                    for s_url in search_urls:
+                        try:
+                            status_code, _, _, _, page_text = await self._fetch_bounded(
+                                client, s_url, follow_redirects=True, max_bytes=MAX_PAGE_BYTES
+                            )
+                            if status_code == 200 and "<tr" in page_text:
+                                self._parse_libgen_table(page_text, base_url, results)
+                            if len(results) >= 30:
+                                break
+                        except Exception:
+                            continue
                 if results:
                     break
 
@@ -353,25 +415,40 @@ class MirrorProberService:
                     continue
                 matched = False
                 for tl in clean_langs:
-                    if tl in ("danish", "da") and ("dan" in bl or bl == "da"):
+                    if tl in ("danish", "da", "dan") and ("dan" in bl or bl == "da"):
                         matched = True
                         break
-                    elif tl in ("swedish", "sv") and ("swe" in bl or bl == "sv"):
+                    elif tl in ("swedish", "sv", "swe") and ("swe" in bl or bl == "sv"):
                         matched = True
                         break
-                    elif tl in ("norwegian", "no") and ("nor" in bl or bl == "no"):
+                    elif tl in ("norwegian", "no", "nb", "nn", "nor") and ("nor" in bl or bl == "no"):
                         matched = True
                         break
-                    elif tl in ("english", "en") and ("eng" in bl or bl == "en"):
+                    elif tl in ("english", "en", "eng") and ("eng" in bl or bl == "en"):
                         matched = True
                         break
-                    elif tl in ("german", "de") and ("ger" in bl or "deu" in bl or bl == "de"):
+                    elif tl in ("german", "de", "deu", "ger") and ("ger" in bl or "deu" in bl or bl == "de"):
                         matched = True
                         break
-                    elif tl in ("french", "fr") and ("fre" in bl or "fra" in bl or bl == "fr"):
+                    elif tl in ("french", "fr", "fra", "fre") and ("fre" in bl or "fra" in bl or bl == "fr"):
                         matched = True
                         break
-                    elif tl in ("spanish", "sp", "es") and ("spa" in bl or bl in ("es", "sp")):
+                    elif tl in ("spanish", "sp", "es", "spa") and ("spa" in bl or bl in ("es", "sp")):
+                        matched = True
+                        break
+                    elif tl in ("dutch", "nl", "nld", "dut") and ("dut" in bl or "nld" in bl or bl == "nl"):
+                        matched = True
+                        break
+                    elif tl in ("italian", "it", "ita") and ("ita" in bl or bl == "it"):
+                        matched = True
+                        break
+                    elif tl in ("polish", "pl", "pol") and ("pol" in bl or bl == "pl"):
+                        matched = True
+                        break
+                    elif tl in ("russian", "ru", "rus") and ("rus" in bl or bl == "ru"):
+                        matched = True
+                        break
+                    elif tl in ("portuguese", "pt", "por") and ("por" in bl or bl == "pt"):
                         matched = True
                         break
                     elif tl in bl:
