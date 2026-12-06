@@ -942,3 +942,106 @@ def test_fetch_cover_jpeg_falls_back_to_apple_books_by_title_author(monkeypatch)
     )
     assert jpeg is not None
     assert jpeg.startswith(b"\xff\xd8\xff")
+
+
+def test_fetch_cover_jpeg_sends_referer_for_libgen_mirror(monkeypatch):
+    buf = io.BytesIO()
+    Image.new("RGB", (300, 450), color=(90, 40, 20)).save(buf, format="JPEG")
+    valid_jpg = buf.getvalue()
+
+    seen_headers: list[dict] = []
+
+    async def mock_get(self, url: str, **kwargs):
+        hdrs = dict(kwargs.get("headers") or {})
+        seen_headers.append(hdrs)
+        if url == "https://libgen.li/covers/1/test.jpg":
+            if hdrs.get("Referer") == "https://libgen.li/":
+                return httpx.Response(200, content=valid_jpg)
+            return httpx.Response(200, content=b"")
+        return httpx.Response(404, content=b"")
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+
+    db = Database()
+    enricher = BookMetadataEnricher()
+    jpeg = asyncio.run(
+        enricher.fetch_cover_jpeg(
+            cover_url="https://libgen.li/covers/1/test.jpg",
+            db=db,
+        )
+    )
+    assert jpeg is not None
+    assert jpeg.startswith(b"\xff\xd8\xff")
+    assert any(h.get("Referer") == "https://libgen.li/" for h in seen_headers)
+
+
+def test_apple_books_matches_when_author_is_in_series_title(monkeypatch):
+    async def mock_get(self, url: str, **kwargs):
+        if "itunes.apple.com/search" in url and "country=dk" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "trackName": "Læs med Sebastian Klein - Verdens farligste bjørne",
+                            "artistName": "Tomas Bolme",
+                            "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Pub/v4/aa/bb/cc/100x100bb.jpg",
+                            "description": "Om verdens farligste bjørne.",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404, json={})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+
+    db = Database()
+    enricher = BookMetadataEnricher()
+    res = asyncio.run(
+        enricher.enrich_book(
+            md5="dddd4444dddd4444dddd4444dddd4444",
+            title="Verdens farligste bjørne",
+            author="Sebastian Klein",
+            language="Danish",
+            db=db,
+        )
+    )
+    assert "apple_books" in res["sources"]
+    assert res["metadata"]["cover"] == "https://is1-ssl.mzstatic.com/image/thumb/Pub/v4/aa/bb/cc/600x600bb.jpg"
+
+
+def test_google_books_429_triggers_cooldown(monkeypatch):
+    gb_calls: list[str] = []
+
+    async def mock_get(self, url: str, **kwargs):
+        if "googleapis.com" in url:
+            gb_calls.append(url)
+            return httpx.Response(429, json={"error": {"code": 429}})
+        return httpx.Response(404, json={})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get)
+
+    enricher = BookMetadataEnricher()
+
+    async def _run():
+        async with httpx.AsyncClient() as client:
+            r1 = await enricher._query_google_books(
+                client,
+                title="Test Bog",
+                author="Test Forfatter",
+                isbn13="",
+                language="Danish",
+            )
+            r2 = await enricher._query_google_books(
+                client,
+                title="En Anden Bog",
+                author="Test Forfatter",
+                isbn13="",
+                language="Danish",
+            )
+            return r1, r2
+
+    r1, r2 = asyncio.run(_run())
+    assert r1 == {}
+    assert r2 == {}
+    assert len(gb_calls) == 1

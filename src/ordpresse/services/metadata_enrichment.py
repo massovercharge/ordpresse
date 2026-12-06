@@ -325,8 +325,12 @@ def _score_candidate(
                 last_name_hit = True
             best_a = max(best_a, SequenceMatcher(None, qa, ca_norm).ratio())
         if not last_name_hit and best_a < 0.55:
-            return 0.0
-        author_score = max(best_a, 0.8 if last_name_hit else 0.0)
+            if qa_last and len(qa_last) >= 3 and qa_last in ct.split():
+                author_score = 0.75
+            else:
+                return 0.0
+        else:
+            author_score = max(best_a, 0.8 if last_name_hit else 0.0)
 
     lang_bonus = 0.0
     ql_norm = _normalize_language_label(query_lang).lower()
@@ -360,6 +364,7 @@ class BookMetadataEnricher:
     def __init__(self, timeout: float = 4.5, mirror_prober: Any = None) -> None:
         self.timeout = timeout
         self.mirror_prober = mirror_prober
+        self._gb_rate_limited_until: float = 0.0
 
     def overlay_cached_metadata(
         self,
@@ -587,6 +592,8 @@ class BookMetadataEnricher:
         language: str,
     ) -> dict[str, Any]:
         """Query Google Books API and pick the best validated volume match."""
+        if time.monotonic() < self._gb_rate_limited_until:
+            return {}
         api_key = os.getenv("GOOGLE_BOOKS_API_KEY", "").strip()
 
         async def _search_expr(q_expr: str, match_isbn: str) -> Optional[dict[str, Any]]:
@@ -598,6 +605,9 @@ class BookMetadataEnricher:
             try:
                 resp = await client.get(url, follow_redirects=True)
             except Exception:
+                return None
+            if resp.status_code == 429:
+                self._gb_rate_limited_until = time.monotonic() + 300.0
                 return None
             if resp.status_code != 200:
                 return None
@@ -1385,7 +1395,9 @@ class BookMetadataEnricher:
                     return None
                 tried.add(cand_url)
                 try:
-                    resp = await client.get(cand_url, follow_redirects=True)
+                    cand_host = (urllib.parse.urlsplit(cand_url).hostname or "").rstrip(".").lower()
+                    req_headers = {"Referer": f"https://{cand_host}/"} if cand_host and cand_host in extra_hosts else None
+                    resp = await client.get(cand_url, follow_redirects=True, headers=req_headers)
                     if resp.status_code != 200 or not resp.content:
                         return None
                     jpeg_bytes = self._normalize_cover_to_jpeg(resp.content)
