@@ -343,22 +343,28 @@ async def _run_dates_debounce_finish_rating_and_reread(tmp_path):
         date_provider=lambda: "2026-11-30",
     )
 
-    # <= 2% browsing does not start reading on Goodreads
+    # <= 2% browsing and < 10% non-WTR short session do not start reading on Goodreads
     r0 = await svc.sync_reading_event(partial_md5="md5_dune_life", percentage=1.5)
     assert r0["action"] == "debounced"
+    assert r0["status"] == "skipped"
     assert len(mock.posts) == 0
 
-    # > 2% starts reading with started_at + user_status[percent]
-    r1 = await svc.sync_reading_event(partial_md5="md5_dune_life", percentage=5.0)
+    r_peek = await svc.sync_reading_event(partial_md5="md5_dune_life", percentage=5.0)
+    assert r_peek["action"] == "debounced"
+    assert r_peek["status"] == "skipped"
+    assert len(mock.posts) == 0
+
+    # >= 10% starts reading with started_at + user_status[percent]
+    r1 = await svc.sync_reading_event(partial_md5="md5_dune_life", percentage=12.0)
     assert "started" in r1["action"]
     assert r1["started_at"] == "2026-11-30"
     assert any(p["path"] == "/shelf/add_to_shelf" and p["data"]["name"] == "currently-reading" for p in mock.posts)
     assert any(p["path"] == "/review/update/88001" and p["data"]["read_status[started_at]"] == "2026-11-30" for p in mock.posts)
-    assert any(p["path"] == "/user_status" and p["data"]["user_status[percent]"] == "5" for p in mock.posts)
+    assert any(p["path"] == "/user_status" and p["data"]["user_status[percent]"] == "12" for p in mock.posts)
 
     # Small delta (< 5%) is debounced
     post_count_before = len(mock.posts)
-    r2 = await svc.sync_reading_event(partial_md5="md5_dune_life", percentage=7.0)
+    r2 = await svc.sync_reading_event(partial_md5="md5_dune_life", percentage=14.0)
     assert r2["action"] == "debounced"
     assert len(mock.posts) == post_count_before
 
@@ -1429,3 +1435,382 @@ async def _run_crosspoint_sync_skips_goodreads_below_start_threshold(tmp_path):
     res2 = await cp_svc.poll_and_sync(gr_svc, now_ts=now_ts + 60)
     assert res2["synced_to_goodreads"] == 1
     assert len(gr_mock.posts) >= 1
+
+
+def test_smart_auto_sync_rules_wtr_session_pdf_and_force(tmp_path):
+    asyncio.run(_run_smart_auto_sync_rules_wtr_session_pdf_and_force(tmp_path))
+
+
+async def _run_smart_auto_sync_rules_wtr_session_pdf_and_force(tmp_path):
+    db = _isolated_db(tmp_path)
+    db.save_goodreads_config(
+        enabled=True,
+        cookie_header="session-id=ok",
+        user_id="424242",
+        session_valid=True,
+    )
+    db.replace_goodreads_want_to_read([
+        {
+            "goodreads_book_id": "777111",
+            "title": "Lykke-Per",
+            "author": "Henrik Pontoppidan",
+            "isbn13": "9788702325416",
+        }
+    ])
+
+    mock = MockGoodreadsRouter()
+    svc = GoodreadsSyncService(
+        db=db,
+        transport=httpx.MockTransport(mock.handler),
+        date_provider=lambda: "2026-12-09",
+    )
+
+    # 1. < 10% non-WTR short session -> skipped before Goodreads HTTP or mapping creation
+    r_skip = await svc.sync_reading_event(
+        partial_md5="md5_emil_peek",
+        title="Emil fra Lønneberg",
+        author="Astrid Lindgren",
+        percentage=5.0,
+        session_seconds=30,
+    )
+    assert r_skip["status"] == "skipped"
+    assert r_skip["reason"] == "below_threshold"
+    assert mock.posts == []
+    assert db.get_goodreads_mapping(partial_md5="md5_emil_peek") is None
+
+    # 2. Want-to-Read book at 4% -> syncs automatically
+    r_wtr = await svc.sync_reading_event(
+        partial_md5="md5_lykke_wtr",
+        title="Lykke-Per",
+        author="Henrik Pontoppidan",
+        percentage=4.0,
+        session_seconds=20,
+    )
+    assert r_wtr["status"] == "synced"
+    assert any(p["path"] == "/user_status" and p["data"]["user_status[percent]"] == "4" for p in mock.posts)
+
+    # 3. KOReader session >= 300s at 4% -> syncs automatically
+    db.upsert_goodreads_mapping({
+        "partial_md5": "md5_long_sess",
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "goodreads_book_id": "102",
+        "status": "matched",
+    })
+    r_sess = await svc.sync_reading_event(
+        partial_md5="md5_long_sess",
+        title="Dune",
+        author="Frank Herbert",
+        percentage=4.0,
+        session_seconds=320,
+    )
+    assert r_sess["status"] == "synced"
+    assert r_sess["shelf"] == "currently-reading"
+
+    # 4. PDF book follows exact same rule (>= 10% -> syncs automatically)
+    db.upsert_goodreads_mapping({
+        "partial_md5": "md5_pdf_book",
+        "title": "Sebastian Klein - [PDF] Verdens farligste fortidsøgler",
+        "author": "Sebastian Klein",
+        "goodreads_book_id": "102",
+        "status": "matched",
+    })
+    r_pdf = await svc.sync_reading_event(
+        partial_md5="md5_pdf_book",
+        title="Sebastian Klein - [PDF] Verdens farligste fortidsøgler",
+        author="Sebastian Klein",
+        percentage=12.0,
+    )
+    assert r_pdf["status"] == "synced"
+    assert r_pdf["shelf"] == "currently-reading"
+
+    # 5. Manual force=True at 1% starts reading and posts 1%
+    db.upsert_goodreads_mapping({
+        "partial_md5": "md5_force_1pct",
+        "title": "Mio, min Mio",
+        "author": "Astrid Lindgren",
+        "goodreads_book_id": "102",
+        "status": "matched",
+    })
+    r_force = await svc.sync_reading_event(
+        partial_md5="md5_force_1pct",
+        title="Mio, min Mio",
+        author="Astrid Lindgren",
+        percentage=1.0,
+        force=True,
+    )
+    assert r_force["status"] == "synced"
+    assert any(p["path"] == "/user_status" and p["data"]["user_status[percent]"] == "1" for p in mock.posts)
+
+
+def test_unified_books_api_dedup_and_book_actions(auth_client, monkeypatch):
+    import ordpresse.web.routers.goodreads as gr_router
+
+    db = Database()
+    prev_cfg = db.get_goodreads_config()
+    now_ts = int(time.time())
+    mock = MockGoodreadsRouter()
+    test_gr_svc = GoodreadsSyncService(
+        transport=httpx.MockTransport(mock.handler),
+        date_provider=lambda: "2026-12-09",
+    )
+    monkeypatch.setattr(gr_router, "goodreads_service", test_gr_svc)
+    db.save_goodreads_config(
+        enabled=True,
+        cookie_header="session-id=ok",
+        user_id="424242",
+        session_valid=True,
+        start_threshold_pct=10.0,
+    )
+
+    test_keys = [
+        "test_uni_reading",
+        "test_uni_finished",
+        "test_uni_ignored",
+        "test_uni_local_cp",
+        "test_uni_old_cp",
+        "test_uni_koreader_only",
+    ]
+    try:
+        # 1. Active reading book (mapping + CrossPoint + mirrored reading_progress -> deduplicated to 1)
+        db.upsert_goodreads_mapping({
+            "partial_md5": "test_uni_reading",
+            "title": "Nybyggere",
+            "author": "Vilhelm Moberg",
+            "goodreads_book_id": "102",
+            "matched_title": "Nybyggere",
+            "last_synced_shelf": "currently-reading",
+            "last_synced_pct": 80.0,
+            "status": "matched",
+        })
+        db.upsert_crosspoint_snapshot({
+            "document": "test_uni_reading",
+            "title": "Nybyggere",
+            "authors": "Vilhelm Moberg",
+            "percentage": 80.0,
+            "status": "reading",
+            "device": "CrossPoint",
+            "remote_timestamp": now_ts - 60,
+            "synced_to_goodreads": 1,
+        })
+        db.upsert_reading_progress(
+            partial_md5="test_uni_reading",
+            title="Nybyggere",
+            author="Vilhelm Moberg",
+            percentage=80.0,
+            device_name="CrossPoint",
+        )
+
+        # 2. Finished book -> ui_section == "finished"
+        db.upsert_goodreads_mapping({
+            "partial_md5": "test_uni_finished",
+            "title": "Mod nye hjem",
+            "author": "Vilhelm Moberg",
+            "goodreads_book_id": "102",
+            "matched_title": "Mod nye hjem",
+            "last_synced_shelf": "read",
+            "last_synced_pct": 100.0,
+            "finished_at": "2026-11-28",
+            "status": "matched",
+        })
+
+        # 3. Ignored book (with bound edition) -> ui_section == "ignored"
+        db.upsert_goodreads_mapping({
+            "partial_md5": "test_uni_ignored",
+            "title": "Pippi Langstrømpe",
+            "author": "Astrid Lindgren",
+            "goodreads_book_id": "102",
+            "status": "ignored",
+        })
+
+        # 4. Unmapped CrossPoint book at 5% -> ui_section == "local" with below_threshold
+        db.upsert_crosspoint_snapshot({
+            "document": "test_uni_local_cp",
+            "title": "Emil fra Lønneberg",
+            "authors": "Astrid Lindgren",
+            "percentage": 5.0,
+            "status": "reading",
+            "device": "CrossPoint",
+            "remote_timestamp": now_ts - 120,
+            "synced_to_goodreads": 0,
+        })
+
+        # 5. Old finished CrossPoint book -> ui_section == "local" with old_baseline
+        db.upsert_crosspoint_snapshot({
+            "document": "test_uni_old_cp",
+            "title": "Opbrud fra bygden",
+            "authors": "Vilhelm Moberg",
+            "percentage": 72.0,
+            "status": "finished",
+            "device": "KindlePaperWhite5",
+            "remote_timestamp": now_ts - (14 * 86400),
+            "synced_to_goodreads": 0,
+        })
+
+        # 6. KOReader-only book at 1% -> ui_section == "local" with just_opened & source == "KOReader"
+        db.upsert_reading_progress(
+            partial_md5="test_uni_koreader_only",
+            title="Mio, min Mio",
+            author="Astrid Lindgren",
+            percentage=1.0,
+            device_name="KindleKOReader",
+        )
+
+        st_res = auth_client.get("/api/v1/goodreads/status")
+        assert st_res.status_code == 200
+        payload = st_res.json()
+        assert "books" in payload
+        assert "smart_sync_rules" in payload
+        by_key = {b["book_key"]: b for b in payload["books"]}
+
+        assert by_key["test_uni_reading"]["ui_section"] == "reading"
+        assert by_key["test_uni_reading"]["source"] == "CrossPoint Sync"
+        assert by_key["test_uni_finished"]["ui_section"] == "finished"
+        assert by_key["test_uni_ignored"]["ui_section"] == "ignored"
+        assert by_key["test_uni_local_cp"]["ui_section"] == "local"
+        assert by_key["test_uni_local_cp"]["reason_code"] == "below_threshold"
+        assert by_key["test_uni_old_cp"]["ui_section"] == "local"
+        assert by_key["test_uni_old_cp"]["reason_code"] == "old_baseline"
+        assert by_key["test_uni_koreader_only"]["ui_section"] == "local"
+        assert by_key["test_uni_koreader_only"]["source"] == "KOReader"
+        assert by_key["test_uni_koreader_only"]["reason_code"] == "just_opened"
+
+        # Ignore an unmapped local book & verify queued items are cleared
+        db.enqueue_goodreads_sync("test_uni_local_cp", "sync_progress", {"partial_md5": "test_uni_local_cp"}, status="needs_match")
+        ign_res = auth_client.post(
+            "/api/v1/goodreads/books/ignore",
+            json={
+                "book_key": "test_uni_local_cp",
+                "partial_md5": "test_uni_local_cp",
+                "title": "Emil fra Lønneberg",
+                "author": "Astrid Lindgren",
+            },
+        )
+        assert ign_res.status_code == 200
+        assert db.get_goodreads_mapping(book_key="test_uni_local_cp")["status"] == "ignored"
+        assert not any(q["book_key"] == "test_uni_local_cp" for q in db.list_goodreads_queue(statuses=["needs_match"]))
+
+        # Restore unbound ignored book -> deleted back to local
+        rest_local = auth_client.post(
+            "/api/v1/goodreads/books/restore",
+            json={"book_key": "test_uni_local_cp"},
+        )
+        assert rest_local.status_code == 200
+        assert rest_local.json()["restored_to"] == "local"
+        assert db.get_goodreads_mapping(book_key="test_uni_local_cp") is None
+
+        # Restore bound ignored book -> restored to matched
+        rest_bound = auth_client.post(
+            "/api/v1/goodreads/books/restore",
+            json={"book_key": "test_uni_ignored"},
+        )
+        assert rest_bound.status_code == 200
+        assert rest_bound.json()["restored_to"] == "matched"
+        assert db.get_goodreads_mapping(book_key="test_uni_ignored")["status"] == "matched"
+
+        # Force-sync a local 1% KOReader book (pre-mapped to Dune 102)
+        db.upsert_goodreads_mapping({
+            "partial_md5": "test_uni_koreader_only",
+            "title": "Mio, min Mio",
+            "author": "Astrid Lindgren",
+            "goodreads_book_id": "102",
+            "status": "matched",
+        })
+        sync_res = auth_client.post(
+            "/api/v1/goodreads/books/sync",
+            json={
+                "book_key": "test_uni_koreader_only",
+                "partial_md5": "test_uni_koreader_only",
+                "title": "Mio, min Mio",
+                "author": "Astrid Lindgren",
+                "percentage": 1.0,
+            },
+        )
+        assert sync_res.status_code == 200
+        assert sync_res.json()["status"] == "synced"
+        assert any(p["path"] == "/user_status" and p["data"]["user_status[percent]"] == "1" for p in mock.posts)
+    finally:
+        with db._write_lock:
+            with db.cache_conn as conn:
+                for k in test_keys:
+                    conn.execute("DELETE FROM goodreads_book_mappings WHERE book_key = ? OR partial_md5 = ?", (k, k))
+                    conn.execute("DELETE FROM crosspoint_snapshots WHERE document = ?", (k,))
+                    conn.execute("DELETE FROM reading_progress WHERE book_key = ? OR partial_md5 = ?", (k, k))
+                    conn.execute("DELETE FROM goodreads_sync_queue WHERE book_key = ?", (k,))
+        db.save_goodreads_config(
+            enabled=prev_cfg["enabled"],
+            cookie_header=prev_cfg["cookie_header"],
+            user_id=prev_cfg["user_id"],
+            session_valid=prev_cfg["session_valid"],
+            start_threshold_pct=prev_cfg["start_threshold_pct"],
+        )
+
+
+def test_goodreads_smart_sync_migration_upgrades_default_2pct_once(tmp_path):
+    import sqlite3
+
+    # 1. Legacy DB with old 2.0% default -> upgraded once to 10.0%
+    legacy_cache = tmp_path / "legacy_cache.sqlite3"
+    conn = sqlite3.connect(legacy_cache)
+    conn.execute(
+        """
+        CREATE TABLE goodreads_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER NOT NULL DEFAULT 0,
+            cookie_header TEXT NOT NULL DEFAULT '',
+            user_id TEXT NOT NULL DEFAULT '',
+            user_name TEXT NOT NULL DEFAULT '',
+            session_valid INTEGER NOT NULL DEFAULT 0,
+            last_verified_at TEXT NOT NULL DEFAULT '',
+            last_error TEXT NOT NULL DEFAULT '',
+            notify_webhook_url TEXT NOT NULL DEFAULT '',
+            min_progress_delta REAL NOT NULL DEFAULT 5.0,
+            start_threshold_pct REAL NOT NULL DEFAULT 2.0,
+            finish_threshold_pct REAL NOT NULL DEFAULT 98.0,
+            updated_at TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.execute("INSERT INTO goodreads_config (id, enabled, start_threshold_pct) VALUES (1, 1, 2.0)")
+    conn.commit()
+    conn.close()
+
+    db = Database(datasets_path=tmp_path / "datasets.sqlite3", cache_path=legacy_cache)
+    assert db.get_goodreads_config()["start_threshold_pct"] == pytest.approx(10.0)
+
+    # Once migrated, explicit user override back to 2.0 is preserved on reopen
+    db.save_goodreads_config(start_threshold_pct=2.0)
+    db.close()
+    db_reopened = Database(datasets_path=tmp_path / "datasets.sqlite3", cache_path=legacy_cache)
+    assert db_reopened.get_goodreads_config()["start_threshold_pct"] == pytest.approx(2.0)
+    db_reopened.close()
+
+    # 2. Legacy DB with custom 6.0% -> preserved during migration
+    custom_cache = tmp_path / "custom_cache.sqlite3"
+    conn2 = sqlite3.connect(custom_cache)
+    conn2.execute(
+        """
+        CREATE TABLE goodreads_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER NOT NULL DEFAULT 0,
+            cookie_header TEXT NOT NULL DEFAULT '',
+            user_id TEXT NOT NULL DEFAULT '',
+            user_name TEXT NOT NULL DEFAULT '',
+            session_valid INTEGER NOT NULL DEFAULT 0,
+            last_verified_at TEXT NOT NULL DEFAULT '',
+            last_error TEXT NOT NULL DEFAULT '',
+            notify_webhook_url TEXT NOT NULL DEFAULT '',
+            min_progress_delta REAL NOT NULL DEFAULT 5.0,
+            start_threshold_pct REAL NOT NULL DEFAULT 2.0,
+            finish_threshold_pct REAL NOT NULL DEFAULT 98.0,
+            updated_at TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn2.execute("INSERT INTO goodreads_config (id, enabled, start_threshold_pct) VALUES (1, 1, 6.0)")
+    conn2.commit()
+    conn2.close()
+
+    db_custom = Database(datasets_path=tmp_path / "datasets2.sqlite3", cache_path=custom_cache)
+    assert db_custom.get_goodreads_config()["start_threshold_pct"] == pytest.approx(6.0)
+    db_custom.close()

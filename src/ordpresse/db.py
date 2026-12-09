@@ -415,7 +415,7 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 last_error TEXT NOT NULL DEFAULT '',
                 notify_webhook_url TEXT NOT NULL DEFAULT '',
                 min_progress_delta REAL NOT NULL DEFAULT 5.0,
-                start_threshold_pct REAL NOT NULL DEFAULT 2.0,
+                start_threshold_pct REAL NOT NULL DEFAULT 10.0,
                 finish_threshold_pct REAL NOT NULL DEFAULT 98.0,
                 crosspoint_enabled INTEGER NOT NULL DEFAULT 0,
                 crosspoint_url TEXT NOT NULL DEFAULT 'https://sync.crosspointreader.com',
@@ -538,10 +538,17 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
             ("crosspoint_poll_seconds", "INTEGER NOT NULL DEFAULT 300"),
             ("crosspoint_last_poll_at", "TEXT NOT NULL DEFAULT ''"),
             ("crosspoint_last_error", "TEXT NOT NULL DEFAULT ''"),
+            ("smart_sync_migrated", "INTEGER NOT NULL DEFAULT 0"),
         ]
         for col_name, col_def in migrations:
             if col_name not in cols:
                 conn.execute(f"ALTER TABLE goodreads_config ADD COLUMN {col_name} {col_def}")
+        if "smart_sync_migrated" not in cols:
+            conn.execute(
+                "UPDATE goodreads_config SET start_threshold_pct = 10.0, smart_sync_migrated = 1 "
+                "WHERE id = 1 AND start_threshold_pct = 2.0"
+            )
+            conn.execute("UPDATE goodreads_config SET smart_sync_migrated = 1 WHERE id = 1")
     clean_corrupted_cached_definitions(conn)
 
 
@@ -1861,7 +1868,7 @@ class Database:
                 "last_error": "",
                 "notify_webhook_url": "",
                 "min_progress_delta": 5.0,
-                "start_threshold_pct": 2.0,
+                "start_threshold_pct": 10.0,
                 "finish_threshold_pct": 98.0,
                 "crosspoint_enabled": False,
                 "crosspoint_url": "https://sync.crosspointreader.com",
@@ -2306,6 +2313,19 @@ class Database:
                         "UPDATE goodreads_sync_queue SET status = ?, last_error = ?, processed_at = ? WHERE id = ?",
                         (status, last_error, now, item_id),
                     )
+
+    def clear_goodreads_queue_for_book(self, book_key: str) -> int:
+        """Delete any pending/auth/match queue items for book_key (e.g., when ignored)."""
+        clean_key = (book_key or "").strip()
+        if not clean_key:
+            return 0
+        with self._write_lock:
+            with self.cache_conn as conn:
+                cur = conn.execute(
+                    "DELETE FROM goodreads_sync_queue WHERE book_key = ? AND status IN ('pending', 'needs_auth', 'needs_match')",
+                    (clean_key,),
+                )
+                return int(cur.rowcount or 0)
 
     # -----------------------------------------------------------------
     # Book Metadata Enrichment Cache

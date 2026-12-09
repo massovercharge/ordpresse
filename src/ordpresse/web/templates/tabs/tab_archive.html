@@ -427,6 +427,17 @@
             </div>
         </div>
 
+        <!-- Smart Auto-Sync Rule Strip -->
+        <div id="gr-rules-strip"
+            class="px-4 py-2.5 rounded-xl bg-slate-950/50 border border-slate-800/90 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+            <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-semibold text-slate-200">Auto-synk til Goodreads:</span>
+                <span id="gr-rules-summary">Starter automatisk ved ≥ 10 % (≥ 3 % hvis Want-to-Read eller ≥ 5 min. i KOReader).</span>
+            </div>
+            <button type="button" data-tab-switch="tab-admin" data-scroll-to="goodreads-crosspoint-settings-section"
+                class="text-slate-400 hover:text-amber-300 underline shrink-0 cursor-pointer">Tilpas grænser</button>
+        </div>
+
         <!-- Silent Auth Expiry Warning Banner -->
         <div id="gr-auth-warning" class="hidden p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-200 flex items-start justify-between gap-4">
             <div class="space-y-1">
@@ -456,24 +467,91 @@
             <div id="gr-pending-reviews-list" class="space-y-4"></div>
         </div>
 
-        <!-- Bound Mappings & CrossPoint Books -->
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div class="space-y-2">
-                <h4 class="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-                    Bundne Goodreads-bøger ("Bind én gang")
-                </h4>
-                <div id="gr-mappings-list" class="divide-y divide-slate-800/70 border border-slate-800 rounded-xl bg-slate-950/60 max-h-72 overflow-y-auto text-xs text-slate-300 px-4">
-                    <div class="py-4 text-slate-500 italic">Ingen bøger matchet endnu.</div>
+        <!-- Filter Pills -->
+        <div id="gr-book-filters" class="flex flex-wrap items-center gap-2 text-xs">
+            <button type="button" data-gr-filter="all"
+                class="gr-filter-btn px-3 py-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 font-semibold cursor-pointer">
+                Alle aktive (0)
+            </button>
+            <button type="button" data-gr-filter="reading"
+                class="gr-filter-btn px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-800/70 text-slate-300 hover:text-white font-semibold cursor-pointer">
+                Læser nu (0)
+            </button>
+            <button type="button" data-gr-filter="local"
+                class="gr-filter-btn px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-800/70 text-slate-300 hover:text-white font-semibold cursor-pointer">
+                Kun på læserne (0)
+            </button>
+        </div>
+
+        <!-- Unified Lifecycle Lists -->
+        <div id="gr-unified-books-container" class="space-y-4">
+            <!-- 1. Active Goodreads Books ("Læser nu") -->
+            <div id="gr-reading-section" class="border border-slate-800 rounded-xl bg-slate-950/60 overflow-hidden">
+                <div class="px-4 py-3 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex items-center gap-2">
+                        <h4 class="text-xs font-bold text-emerald-300 uppercase tracking-wider">
+                            Læser nu · Synker med Goodreads
+                        </h4>
+                        <span id="gr-reading-count"
+                            class="text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full font-mono">0</span>
+                    </div>
+                    <span class="text-[11px] text-slate-500">Opdateres løbende fra CrossPoint &amp; KOReader</span>
+                </div>
+                <div id="gr-reading-list" class="divide-y divide-slate-800/70 text-xs text-slate-300 px-4">
+                    <div class="py-4 text-slate-500 italic">Ingen aktive bøger synkes med Goodreads endnu.</div>
                 </div>
             </div>
-            <div class="space-y-2">
-                <h4 class="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-                    Seneste bøger fra CrossPoint Sync
-                </h4>
-                <div id="cp-books-list" class="divide-y divide-slate-800/70 border border-slate-800 rounded-xl bg-slate-950/60 max-h-72 overflow-y-auto text-xs text-slate-300 px-4">
-                    <div class="py-4 text-slate-500 italic">Ingen CrossPoint-bøger hentet endnu.</div>
+
+            <!-- 2. Reader-only Books ("Kun på dine læsere") -->
+            <div id="gr-local-section" class="border border-slate-800 rounded-xl bg-slate-950/60 overflow-hidden">
+                <div class="px-4 py-3 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex items-center gap-2">
+                        <h4 class="text-xs font-bold text-slate-200 uppercase tracking-wider">
+                            Kun på dine læsere · Ikke på Goodreads
+                        </h4>
+                        <span id="gr-local-count"
+                            class="text-[10px] bg-slate-800 text-slate-300 border border-slate-700 px-2 py-0.5 rounded-full font-mono">0</span>
+                    </div>
+                    <span class="text-[11px] text-slate-500">Smugkig og ældre bøger — intet sendt til Goodreads</span>
+                </div>
+                <div id="gr-local-list" class="divide-y divide-slate-800/70 text-xs text-slate-300 px-4">
+                    <div class="py-4 text-slate-500 italic">Ingen bøger venter på dine læsere.</div>
                 </div>
             </div>
+
+            <!-- 3. Collapsible Finished Books ("Færdiglæste på Goodreads") -->
+            <details id="gr-finished-section" class="border border-slate-800 rounded-xl bg-slate-950/40 overflow-hidden">
+                <summary class="px-4 py-3 flex items-center justify-between gap-2 cursor-pointer select-none hover:bg-slate-900/40">
+                    <div class="flex items-center gap-2">
+                        <span class="text-xs font-semibold text-slate-300 uppercase tracking-wider">
+                            Færdiglæste på Goodreads
+                        </span>
+                        <span id="gr-finished-count"
+                            class="text-[10px] bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 px-2 py-0.5 rounded-full font-mono">0</span>
+                    </div>
+                    <span class="text-[11px] text-slate-500">Skjult fra aktiv liste · vækkes automatisk ved genlæsning</span>
+                </summary>
+                <div id="gr-finished-list" class="divide-y divide-slate-800/70 border-t border-slate-800/70 text-xs text-slate-300 px-4">
+                    <div class="py-4 text-slate-500 italic">Ingen færdiglæste bøger endnu.</div>
+                </div>
+            </details>
+
+            <!-- 4. Collapsible Ignored Books ("Ignorerede bøger") -->
+            <details id="gr-ignored-section" class="border border-slate-800 rounded-xl bg-slate-950/40 overflow-hidden">
+                <summary class="px-4 py-3 flex items-center justify-between gap-2 cursor-pointer select-none hover:bg-slate-900/40">
+                    <div class="flex items-center gap-2">
+                        <span class="text-xs font-semibold text-slate-400 uppercase tracking-wider">
+                            Ignorerede bøger
+                        </span>
+                        <span id="gr-ignored-count"
+                            class="text-[10px] bg-slate-800 text-slate-400 border border-slate-700 px-2 py-0.5 rounded-full font-mono">0</span>
+                    </div>
+                    <span class="text-[11px] text-slate-500">Sendes aldrig til Goodreads — klik for at gendanne</span>
+                </summary>
+                <div id="gr-ignored-list" class="divide-y divide-slate-800/70 border-t border-slate-800/70 text-xs text-slate-300 px-4">
+                    <div class="py-4 text-slate-500 italic">Ingen ignorerede bøger.</div>
+                </div>
+            </details>
         </div>
     </div>
 

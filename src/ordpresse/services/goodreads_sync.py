@@ -54,6 +54,51 @@ PREFERRED_FORMAT_KEYWORDS = (
     "mass market",
 )
 
+WTR_START_THRESHOLD_PCT = 3.0
+SESSION_START_THRESHOLD_PCT = 3.0
+MIN_SESSION_SECONDS = 300
+
+
+def evaluate_auto_sync_eligibility(
+    *,
+    percentage: float,
+    cfg: dict,
+    finished: bool = False,
+    rating: Optional[int] = None,
+    force: bool = False,
+    session_seconds: int = 0,
+    is_in_wtr: bool = False,
+    already_active_on_goodreads: bool = False,
+) -> tuple[bool, str, str]:
+    """
+    Determine whether a reading progress event should trigger Goodreads sync.
+    Applies identically to EPUB and PDF files (no format exclusion).
+    """
+    pct = max(0.0, min(100.0, float(percentage or 0.0)))
+    start_thresh = float(cfg.get("start_threshold_pct", 10.0))
+    finish_thresh = float(cfg.get("finish_threshold_pct", 98.0))
+    wtr_thresh = min(WTR_START_THRESHOLD_PCT, start_thresh)
+    session_pct_thresh = min(SESSION_START_THRESHOLD_PCT, start_thresh)
+
+    if force or finished or rating is not None:
+        return True, "explicit", ""
+    if already_active_on_goodreads:
+        return True, "active", ""
+    if pct >= finish_thresh:
+        return True, "finished_threshold", ""
+    if pct >= start_thresh:
+        return True, "threshold_met", ""
+    if is_in_wtr and pct >= wtr_thresh:
+        return True, "want_to_read", ""
+    if int(session_seconds or 0) >= MIN_SESSION_SECONDS and pct >= session_pct_thresh:
+        return True, "session_duration", ""
+
+    if pct <= 2.0:
+        return False, "just_opened", f"Bare åbnet ({int(round(pct))} %)"
+    if is_in_wtr:
+        return False, "below_wtr_threshold", f"På Want-to-Read · starter ved {wtr_thresh:g} %"
+    return False, "below_threshold", f"Under startgrænse · starter ved {start_thresh:g} %"
+
 
 class GoodreadsAuthError(Exception):
     """Raised when Goodreads returns a login wall or invalidates the session cookie."""
@@ -1148,6 +1193,21 @@ class GoodreadsSyncService:
             self._persist_client_cookies(client, cookie)
             return self.db.list_goodreads_want_to_read()
 
+    def is_book_in_want_to_read_cache(self, *, isbn: str = "", title: str = "", author: str = "") -> bool:
+        """Check locally cached Want-to-Read shelf without performing HTTP requests."""
+        wtr_items = self.db.list_goodreads_want_to_read()
+        if not wtr_items:
+            return False
+        isbn13, _ = normalize_isbn(isbn)
+        return bool(
+            self._match_in_want_to_read(
+                wtr_items,
+                isbn13=isbn13,
+                title=(title or "").strip(),
+                author=(author or "").strip(),
+            )
+        )
+
     def _match_in_want_to_read(
         self,
         wtr_items: list[dict],
@@ -1659,7 +1719,7 @@ class GoodreadsSyncService:
                 title=mapping.get("title", ""),
                 author=mapping.get("author", ""),
             )
-            if prog and float(prog.get("percentage") or 0.0) > float(cfg.get("start_threshold_pct", 2.0)):
+            if prog and float(prog.get("percentage") or 0.0) > 0.0:
                 try:
                     await self.sync_reading_event(
                         partial_md5=mapping.get("partial_md5", ""),
@@ -1928,6 +1988,7 @@ class GoodreadsSyncService:
         finished: bool = False,
         rating: Optional[int] = None,
         force: bool = False,
+        eligible_to_start: bool = False,
         event_date: Optional[str] = None,
         cfg: Optional[dict] = None,
     ) -> dict:
@@ -1939,18 +2000,32 @@ class GoodreadsSyncService:
 
         book_id = str(mapping["goodreads_book_id"])
         pct = max(0.0, min(100.0, float(percentage)))
-        start_thresh = float(cfg.get("start_threshold_pct", 2.0))
+        start_thresh = float(cfg.get("start_threshold_pct", 10.0))
         finish_thresh = float(cfg.get("finish_threshold_pct", 98.0))
         min_delta = float(cfg.get("min_progress_delta", 5.0))
         today = event_date or self.today_str()
 
+        effective_start_ok = bool(
+            force
+            or eligible_to_start
+            or pct >= start_thresh
+            or (
+                session_seconds >= MIN_SESSION_SECONDS
+                and pct >= min(SESSION_START_THRESHOLD_PCT, start_thresh)
+            )
+        )
+
         should_finish = bool(finished or pct >= finish_thresh)
-        should_start = (not should_finish) and (pct > start_thresh) and mapping.get("last_synced_shelf") not in ("currently-reading", "read")
+        should_start = (
+            (not should_finish)
+            and effective_start_ok
+            and mapping.get("last_synced_shelf") not in ("currently-reading", "read")
+        )
         last_pct = float(mapping.get("last_synced_pct") or 0.0)
         delta = abs(pct - last_pct)
         should_send_progress = (
             not should_finish
-            and pct > start_thresh
+            and effective_start_ok
             and (
                 force
                 or should_start
@@ -1989,7 +2064,8 @@ class GoodreadsSyncService:
                 current_shelf == "read"
                 and bool(finished_at)
                 and not should_finish
-                and start_thresh < pct < 50.0
+                and effective_start_ok
+                and pct < 50.0
                 and last_pct >= finish_thresh
             ):
                 is_reread = True
@@ -2219,6 +2295,44 @@ class GoodreadsSyncService:
             "event_date": event_date or self.today_str(),
         }
 
+        existing = self.db.get_goodreads_mapping(
+            partial_md5=event_payload["partial_md5"],
+            title=event_payload["title"],
+            author=event_payload["author"],
+        )
+        if existing and existing.get("status") == "ignored":
+            return {"status": "ignored", "mapping": existing}
+
+        already_active = bool(
+            existing
+            and existing.get("status") == "matched"
+            and existing.get("last_synced_shelf") == "currently-reading"
+        )
+        is_in_wtr = self.is_book_in_want_to_read_cache(
+            isbn=event_payload["isbn"],
+            title=event_payload["title"],
+            author=event_payload["author"],
+        )
+        eligible, reason_code, reason_label = evaluate_auto_sync_eligibility(
+            percentage=event_payload["percentage"],
+            cfg=cfg,
+            finished=event_payload["finished"],
+            rating=event_payload["rating"],
+            force=event_payload["force"],
+            session_seconds=event_payload["session_seconds"],
+            is_in_wtr=is_in_wtr,
+            already_active_on_goodreads=already_active,
+        )
+        if not eligible:
+            return {
+                "status": "skipped",
+                "action": "debounced",
+                "reason": reason_code,
+                "reason_label": reason_label,
+                "percentage": event_payload["percentage"],
+                "mapping": existing,
+            }
+
         if not cfg.get("cookie_header"):
             fallback_key = event_payload["partial_md5"] or self.db.normalize_book_key(
                 event_payload["title"], event_payload["author"]
@@ -2284,6 +2398,7 @@ class GoodreadsSyncService:
                 finished=event_payload["finished"],
                 rating=event_payload["rating"],
                 force=event_payload["force"],
+                eligible_to_start=eligible,
                 event_date=event_payload["event_date"],
                 cfg=cfg,
             )

@@ -918,6 +918,9 @@ function _applyStatusDot(dotEl, cardEl, mode) {
     }
 }
 
+let _grActiveFilter = 'all';
+let _grUnifiedBooks = [];
+
 async function loadGoodreadsStatus() {
     try {
         const res = await fetch('/api/v1/goodreads/status');
@@ -1049,13 +1052,31 @@ async function loadGoodreadsStatus() {
                 : (cfg.crosspoint_last_poll_at ? `Sidst hentet: ${cfg.crosspoint_last_poll_at.slice(0, 19).replace('T', ' ')}` : (cfg.crosspoint_has_key ? 'Klar (ikke pollet endnu)' : 'Ikke forbundet'));
         }
 
-        const mappings = data.mappings || [];
-        renderGoodreadsPendingReviews(mappings.filter(m => m.status === 'needs_review'));
-        renderGoodreadsMappings(mappings.filter(m => m.status !== 'needs_review'));
-        renderCrossPointBooks(data.crosspoint_books || []);
+        const rulesEl = document.getElementById('gr-rules-summary');
+        if (rulesEl) {
+            const r = data.smart_sync_rules || {};
+            const sPct = r.start_threshold_pct ?? cfg.start_threshold_pct ?? 10;
+            const wPct = r.wtr_start_threshold_pct ?? Math.min(3, sPct);
+            const mMin = r.min_session_minutes ?? 5;
+            rulesEl.textContent = `Starter automatisk ved ≥ ${sPct} % (≥ ${wPct} % hvis Want-to-Read eller ≥ ${mMin} min. i KOReader).`;
+        }
+
+        _grUnifiedBooks = Array.isArray(data.books) ? data.books : [];
+        renderGoodreadsPendingReviews(_grUnifiedBooks.filter(b => b.ui_section === 'needs_review'));
+        renderUnifiedGoodreadsBooks(_grUnifiedBooks);
     } catch (e) { }
 }
 window.loadGoodreadsStatus = loadGoodreadsStatus;
+
+function _setGoodreadsActionStatus(text, tone = 'muted') {
+    const el = document.getElementById('archive-cp-action-status');
+    if (!el) return;
+    if (tone === 'ok') el.className = 'text-[11px] text-emerald-400 shrink-0';
+    else if (tone === 'warn') el.className = 'text-[11px] text-amber-300 shrink-0';
+    else if (tone === 'err') el.className = 'text-[11px] text-red-400 shrink-0';
+    else el.className = 'text-[11px] text-slate-400 shrink-0';
+    el.textContent = text || '';
+}
 
 function renderGoodreadsPendingReviews(pending) {
     const box = document.getElementById('gr-pending-reviews-box');
@@ -1104,10 +1125,13 @@ function renderGoodreadsPendingReviews(pending) {
                         <div class="text-sm font-bold text-white">${escapeHtml(m.title || m.book_key)}</div>
                         <div class="text-[11px] text-slate-400">${escapeHtml(m.author || 'Ukendt forfatter')}</div>
                     </div>
-                    <button type="button" data-action="gr-ignore" data-book-key="${escapeHtml(m.book_key)}"
-                        class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-400 rounded text-[11px] cursor-pointer">
-                        Ignorer
-                    </button>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                        ${m.has_bound_edition ? `<button type="button" data-action="gr-restore-key" data-book-key="${escapeHtml(m.book_key)}" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] cursor-pointer">Annuller</button>` : ''}
+                        <button type="button" data-action="gr-ignore" data-book-key="${escapeHtml(m.book_key)}"
+                            class="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 rounded text-[11px] cursor-pointer">
+                            Ignorer
+                        </button>
+                    </div>
                 </div>
                 <div class="space-y-2">${candHtml || '<div class="text-xs text-slate-500 italic">Ingen automatiske kandidater fundet.</div>'}</div>
                 <div class="flex items-center gap-2 pt-1">
@@ -1132,6 +1156,8 @@ function renderGoodreadsPendingReviews(pending) {
                 window.resolveGoodreadsCandidate(bookKey, btn.dataset.bookId || '');
             } else if (action === 'gr-ignore') {
                 window.ignoreGoodreadsMapping(bookKey);
+            } else if (action === 'gr-restore-key') {
+                window.restoreUnifiedBook({ book_key: bookKey });
             } else if (action === 'gr-manual') {
                 const card = btn.closest('[data-gr-pending-card]');
                 const input = card ? card.querySelector('.gr-manual-id-input') : null;
@@ -1141,87 +1167,267 @@ function renderGoodreadsPendingReviews(pending) {
     }
 }
 
-function renderGoodreadsMappings(mappings) {
-    const list = document.getElementById('gr-mappings-list');
-    if (!list) return;
-    if (mappings.length === 0) {
-        list.innerHTML = '<div class="py-4 text-slate-500 italic">Ingen bøger matchet endnu.</div>';
-        return;
+function _formatBookMetaLine(b) {
+    const pct = Math.round(b.display_pct || 0);
+    const parts = [escapeHtml(b.author || b.matched_author || 'Ukendt forfatter'), `${pct}%`];
+    if (b.device) {
+        const src = b.source ? ` (${b.source})` : '';
+        parts.push(escapeHtml(`${b.device}${src}`));
     }
-    list.innerHTML = mappings.map(m => `
-        <div class="py-3 flex items-center justify-between gap-3">
-            <div class="min-w-0 space-y-0.5">
-                <div class="font-semibold text-white truncate">
-                    ${escapeHtml(m.matched_title || m.title)}
-                    ${m.status === 'ignored' ? '<span class="ml-1 text-[10px] bg-slate-800 text-slate-400 px-1.5 py-0.5 rounded">Ignoreret</span>' : ''}
-                    ${m.last_synced_shelf ? `<span class="ml-1 text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-1.5 py-0.5 rounded">${escapeHtml(m.last_synced_shelf)}</span>` : ''}
-                    ${m.is_reread ? '<span class="ml-1 text-[10px] bg-purple-500/15 text-purple-300 px-1.5 py-0.5 rounded">Genlæsning</span>' : ''}
+    if (b.matched_pages) parts.push(`${Number(b.matched_pages)} s.`);
+    if (b.started_at) parts.push(`Start: ${escapeHtml(b.started_at)}`);
+    if (b.finished_at) parts.push(`Slut: ${escapeHtml(b.finished_at)}`);
+    if (b.rating) parts.push(`${b.rating}/5 ★`);
+    return parts.join(' · ');
+}
+
+function renderUnifiedGoodreadsBooks(books) {
+    const readingList = document.getElementById('gr-reading-list');
+    const localList = document.getElementById('gr-local-list');
+    const finishedList = document.getElementById('gr-finished-list');
+    const ignoredList = document.getElementById('gr-ignored-list');
+    if (!readingList || !localList || !finishedList || !ignoredList) return;
+
+    const indexed = books.map((b, idx) => ({ ...b, _idx: idx }));
+    const reading = indexed.filter(b => b.ui_section === 'reading');
+    const local = indexed.filter(b => b.ui_section === 'local');
+    const finished = indexed.filter(b => b.ui_section === 'finished');
+    const ignored = indexed.filter(b => b.ui_section === 'ignored');
+
+    const countEl = (id, n) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = String(n);
+    };
+    countEl('gr-reading-count', reading.length);
+    countEl('gr-local-count', local.length);
+    countEl('gr-finished-count', finished.length);
+    countEl('gr-ignored-count', ignored.length);
+
+    // Filter pills
+    const filterContainer = document.getElementById('gr-book-filters');
+    if (filterContainer) {
+        const labels = {
+            all: `Alle aktive (${reading.length + local.length})`,
+            reading: `Læser nu (${reading.length})`,
+            local: `Kun på læserne (${local.length})`,
+        };
+        filterContainer.querySelectorAll('.gr-filter-btn').forEach(btn => {
+            const key = btn.dataset.grFilter || 'all';
+            if (labels[key]) btn.textContent = labels[key];
+            const active = _grActiveFilter === key;
+            btn.className = active
+                ? 'gr-filter-btn px-3 py-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 font-semibold cursor-pointer'
+                : 'gr-filter-btn px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-800/70 text-slate-300 hover:text-white font-semibold cursor-pointer';
+        });
+        if (!filterContainer.dataset.bound) {
+            filterContainer.dataset.bound = '1';
+            filterContainer.addEventListener('click', (ev) => {
+                const btn = ev.target.closest('.gr-filter-btn');
+                if (!btn) return;
+                _grActiveFilter = btn.dataset.grFilter || 'all';
+                renderUnifiedGoodreadsBooks(_grUnifiedBooks);
+            });
+        }
+    }
+
+    const readingSec = document.getElementById('gr-reading-section');
+    const localSec = document.getElementById('gr-local-section');
+    if (readingSec) readingSec.classList.toggle('hidden', _grActiveFilter === 'local');
+    if (localSec) localSec.classList.toggle('hidden', _grActiveFilter === 'reading');
+
+    const renderMatchedRow = (b, isFinished) => {
+        const pct = Math.max(0, Math.min(100, Math.round(b.display_pct || 0)));
+        const shelfBadge = isFinished
+            ? '<span class="text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full shrink-0">Læst</span>'
+            : '<span class="text-[10px] bg-blue-500/15 text-blue-300 border border-blue-500/30 px-2 py-0.5 rounded-full shrink-0">Læser nu</span>';
+        const barColor = isFinished ? 'bg-emerald-500' : 'bg-blue-400';
+        return `
+            <div class="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div class="min-w-0 flex-1 space-y-1.5">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="font-semibold text-white">${escapeHtml(b.matched_title || b.title)}</span>
+                        ${shelfBadge}
+                        ${b.is_reread ? '<span class="text-[10px] bg-purple-500/15 text-purple-300 border border-purple-500/30 px-2 py-0.5 rounded-full">Genlæsning</span>' : ''}
+                    </div>
+                    <div class="text-[11px] text-slate-400">${_formatBookMetaLine(b)}</div>
+                    <div class="flex items-center gap-2 max-w-xs">
+                        <div class="flex-1 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                            <div class="${barColor} h-full rounded-full" style="width: ${pct}%"></div>
+                        </div>
+                        <span class="text-[10px] font-mono text-slate-400 tabular-nums">${pct}%</span>
+                    </div>
                 </div>
-                <div class="text-[11px] text-slate-400">
-                    ${escapeHtml(m.matched_author || m.author)} · ${Math.round(m.last_synced_pct || 0)}%
-                    ${m.matched_pages ? ` · ${m.matched_pages} s.` : ''}
-                    ${m.started_at ? ` · Start: ${escapeHtml(m.started_at)}` : ''}
-                    ${m.finished_at ? ` · Slut: ${escapeHtml(m.finished_at)}` : ''}
-                    ${m.rating ? ` · ${m.rating}/5 ★` : ''}
+                <div class="flex items-center gap-1.5 shrink-0">
+                    <button type="button" data-action="gr-reopen" data-book-key="${escapeHtml(b.book_key)}"
+                        class="px-2.5 py-1 bg-slate-800 hover:bg-amber-500/20 text-slate-300 hover:text-amber-300 border border-slate-700 rounded-lg text-[11px] cursor-pointer" title="Skift Goodreads-udgave">
+                        Skift udgave
+                    </button>
+                    <button type="button" data-action="gr-ignore-idx" data-book-idx="${b._idx}"
+                        class="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 rounded-lg text-[11px] cursor-pointer" title="Stop synk til Goodreads og skjul">
+                        Stop synk
+                    </button>
                 </div>
             </div>
-            <div class="flex items-center gap-1.5 shrink-0">
-                <button type="button" data-action="gr-reopen" data-book-key="${escapeHtml(m.book_key)}"
-                    class="px-2 py-1 bg-slate-800 hover:bg-amber-500/20 text-slate-300 hover:text-amber-300 border border-slate-700 rounded text-[11px] cursor-pointer" title="Skift Goodreads-udgave">
-                    Skift udgave
-                </button>
-                <button type="button" data-action="gr-delete" data-book-key="${escapeHtml(m.book_key)}"
-                    class="px-2 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 rounded text-[11px] cursor-pointer" title="Nulstil binding">
-                    ×
+        `;
+    };
+
+    readingList.innerHTML = reading.length === 0
+        ? '<div class="py-4 text-slate-500 italic">Ingen aktive bøger synkes med Goodreads lige nu.</div>'
+        : reading.map(b => renderMatchedRow(b, false)).join('');
+
+    localList.innerHTML = local.length === 0
+        ? '<div class="py-4 text-slate-500 italic">Ingen bøger venter på dine læsere.</div>'
+        : local.map(b => `
+            <div class="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div class="min-w-0 flex-1 space-y-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="font-semibold text-white">${escapeHtml(b.title || b.filename || b.book_key)}</span>
+                        ${b.in_want_to_read ? '<span class="text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded-full">Want to Read</span>' : ''}
+                        ${b.reason_label ? `<span class="text-[10px] bg-slate-800 text-slate-300 border border-slate-700 px-2 py-0.5 rounded-full">${escapeHtml(b.reason_label)}</span>` : ''}
+                    </div>
+                    <div class="text-[11px] text-slate-400">${_formatBookMetaLine(b)}</div>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                    <button type="button" data-action="gr-sync-idx" data-book-idx="${b._idx}"
+                        class="px-2.5 py-1 bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border border-blue-500/30 rounded-lg text-[11px] font-semibold cursor-pointer">
+                        Synk til Goodreads
+                    </button>
+                    <button type="button" data-action="gr-ignore-idx" data-book-idx="${b._idx}"
+                        class="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 rounded-lg text-[11px] cursor-pointer">
+                        Ignorer
+                    </button>
+                </div>
+            </div>
+        `).join('');
+
+    finishedList.innerHTML = finished.length === 0
+        ? '<div class="py-4 text-slate-500 italic">Ingen færdiglæste bøger endnu.</div>'
+        : finished.map(b => renderMatchedRow(b, true)).join('');
+
+    ignoredList.innerHTML = ignored.length === 0
+        ? '<div class="py-4 text-slate-500 italic">Ingen ignorerede bøger.</div>'
+        : ignored.map(b => `
+            <div class="py-3 flex items-center justify-between gap-3">
+                <div class="min-w-0 space-y-0.5">
+                    <div class="font-semibold text-slate-300 truncate">${escapeHtml(b.title || b.matched_title || b.book_key)}</div>
+                    <div class="text-[11px] text-slate-500">${_formatBookMetaLine(b)}</div>
+                </div>
+                <button type="button" data-action="gr-restore-idx" data-book-idx="${b._idx}"
+                    class="px-2.5 py-1 bg-slate-800 hover:bg-emerald-500/20 text-slate-300 hover:text-emerald-300 border border-slate-700 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer">
+                    Gendan
                 </button>
             </div>
-        </div>
-    `).join('');
-    if (!list.dataset.bound) {
-        list.dataset.bound = '1';
-        list.addEventListener('click', (ev) => {
+        `).join('');
+
+    const container = document.getElementById('gr-unified-books-container');
+    if (container && !container.dataset.bound) {
+        container.dataset.bound = '1';
+        container.addEventListener('click', (ev) => {
             const btn = ev.target.closest('button[data-action]');
             if (!btn) return;
-            const bookKey = btn.dataset.bookKey || '';
-            if (btn.dataset.action === 'gr-reopen') {
-                window.reopenGoodreadsEditionPicker(bookKey);
-            } else if (btn.dataset.action === 'gr-delete') {
-                window.deleteGoodreadsMapping(bookKey);
+            const action = btn.dataset.action;
+            if (action === 'gr-reopen') {
+                window.reopenGoodreadsEditionPicker(btn.dataset.bookKey || '');
+                return;
+            }
+            const idx = Number(btn.dataset.bookIdx);
+            const book = Number.isInteger(idx) ? _grUnifiedBooks[idx] : null;
+            if (!book) return;
+            if (action === 'gr-sync-idx') {
+                window.syncUnifiedBook(book, btn);
+            } else if (action === 'gr-ignore-idx') {
+                window.ignoreUnifiedBook(book);
+            } else if (action === 'gr-restore-idx') {
+                window.restoreUnifiedBook(book);
             }
         });
     }
 }
 
-function renderCrossPointBooks(books) {
-    const list = document.getElementById('cp-books-list');
-    if (!list) return;
-    if (books.length === 0) {
-        list.innerHTML = '<div class="py-4 text-slate-500 italic">Ingen CrossPoint-bøger hentet endnu.</div>';
+window.syncUnifiedBook = async function (book, btnEl) {
+    if (!book) return;
+    if (btnEl) btnEl.disabled = true;
+    _setGoodreadsActionStatus(`Synkroniserer "${book.title || 'bog'}"...`, 'muted');
+    try {
+        const res = await fetch('/api/v1/goodreads/books/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                book_key: book.book_key || '',
+                partial_md5: book.partial_md5 || '',
+                title: book.title || '',
+                author: book.author || '',
+                percentage: book.display_pct,
+                remote_timestamp: book.remote_timestamp || 0,
+            }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            alert(data.detail || `Goodreads-synk fejlede (HTTP ${res.status})`);
+            _setGoodreadsActionStatus(`⚠️ ${data.detail || 'Synk fejlede'}`, 'err');
+            return;
+        }
+        if (data.status === 'needs_review') {
+            _setGoodreadsActionStatus('Vælg Goodreads-udgave øverst', 'warn');
+            await loadGoodreadsStatus();
+            const box = document.getElementById('gr-pending-reviews-box');
+            if (box) box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            return;
+        }
+        if (data.status === 'needs_auth') {
+            _setGoodreadsActionStatus('⚠️ Goodreads-session udløbet', 'err');
+        } else if (data.status === 'disabled') {
+            _setGoodreadsActionStatus('⚠️ Slå Goodreads-synk til i Admin først', 'warn');
+        } else {
+            _setGoodreadsActionStatus(`✓ Synket "${book.title || 'bog'}"`, 'ok');
+        }
+        loadGoodreadsStatus();
+    } finally {
+        if (btnEl) btnEl.disabled = false;
+    }
+};
+
+window.ignoreUnifiedBook = async function (book) {
+    if (!book) return;
+    const res = await fetch('/api/v1/goodreads/books/ignore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            book_key: book.book_key || '',
+            partial_md5: book.partial_md5 || '',
+            title: book.title || '',
+            author: book.author || '',
+        }),
+    });
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || `Kunne ikke ignorere bog (HTTP ${res.status})`);
         return;
     }
-    list.innerHTML = books.map(b => `
-        <div class="py-3 flex items-center justify-between gap-3">
-            <div class="min-w-0 space-y-0.5">
-                <div class="font-semibold text-white truncate">${escapeHtml(b.title || b.filename || b.document)}</div>
-                <div class="text-[11px] text-slate-400">
-                    ${escapeHtml(b.authors || 'Ukendt')} · ${Math.round(b.percentage || 0)}% · ${escapeHtml(b.status || 'reading')} (${escapeHtml(b.device || 'CrossPoint')})
-                </div>
-            </div>
-            <button type="button" data-action="sync-cp" data-doc="${escapeHtml(b.document)}"
-                class="px-2.5 py-1 bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border border-blue-500/30 rounded text-[11px] shrink-0 cursor-pointer">
-                Synk
-            </button>
-        </div>
-    `).join('');
-    if (!list.dataset.bound) {
-        list.dataset.bound = '1';
-        list.addEventListener('click', (ev) => {
-            const btn = ev.target.closest('button[data-action="sync-cp"]');
-            if (!btn) return;
-            window.syncCrossPointBook(btn.dataset.doc || '');
-        });
+    _setGoodreadsActionStatus(`Ignorerede "${book.title || 'bog'}"`, 'muted');
+    loadGoodreadsStatus();
+};
+
+window.restoreUnifiedBook = async function (book) {
+    if (!book) return;
+    const res = await fetch('/api/v1/goodreads/books/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            book_key: book.book_key || '',
+            partial_md5: book.partial_md5 || '',
+            title: book.title || '',
+            author: book.author || '',
+        }),
+    });
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || `Kunne ikke gendanne bog (HTTP ${res.status})`);
+        return;
     }
-}
+    _setGoodreadsActionStatus(`Gendannede "${book.title || 'bog'}"`, 'ok');
+    loadGoodreadsStatus();
+};
 
 window.resolveGoodreadsCandidate = async function (bookKey, bookId) {
     if (!bookId) return;
@@ -1671,7 +1877,7 @@ function initGoodreadsPanel() {
                     enabled: !!document.getElementById('gr-enabled-checkbox')?.checked,
                     cookie_header: (document.getElementById('gr-cookie-input')?.value || '').trim() || null,
                     notify_webhook_url: (document.getElementById('gr-webhook-input')?.value || '').trim(),
-                    start_threshold_pct: parseFloat(document.getElementById('gr-start-pct')?.value || '2'),
+                    start_threshold_pct: parseFloat(document.getElementById('gr-start-pct')?.value || '10'),
                     finish_threshold_pct: parseFloat(document.getElementById('gr-finish-pct')?.value || '98'),
                     min_progress_delta: parseFloat(document.getElementById('gr-delta-pct')?.value || '5'),
                     verify: true,

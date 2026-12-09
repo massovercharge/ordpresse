@@ -5,7 +5,8 @@ import io
 import json
 import logging
 import re
-from typing import Optional
+import time
+from typing import Any, Optional
 import zipfile
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -20,6 +21,12 @@ from ordpresse.services.crosspoint_sync import (
     hash_kosync_password,
     parse_crosspoint_timestamp,
 )
+from ordpresse.services.goodreads_sync import (
+    MIN_SESSION_SECONDS,
+    SESSION_START_THRESHOLD_PCT,
+    WTR_START_THRESHOLD_PCT,
+    evaluate_auto_sync_eligibility,
+)
 from ordpresse.web.state import crosspoint_service, goodreads_service
 
 logger = logging.getLogger(__name__)
@@ -33,9 +40,19 @@ class GoodreadsConfigPayload(BaseModel):
     cookie_header: Optional[str] = None
     notify_webhook_url: Optional[str] = None
     min_progress_delta: Optional[float] = Field(default=None, ge=0.5, le=50.0)
-    start_threshold_pct: Optional[float] = Field(default=None, ge=0.0, le=25.0)
+    start_threshold_pct: Optional[float] = Field(default=None, ge=0.0, le=50.0)
     finish_threshold_pct: Optional[float] = Field(default=None, ge=80.0, le=100.0)
     verify: bool = True
+
+
+class GoodreadsBookActionPayload(BaseModel):
+    book_key: str = ""
+    partial_md5: str = ""
+    title: str = ""
+    author: str = ""
+    percentage: Optional[float] = None
+    finished: Optional[bool] = None
+    remote_timestamp: Optional[int] = None
 
 
 class GoodreadsResolvePayload(BaseModel):
@@ -187,15 +204,349 @@ extractAndCopy();
     return buf.getvalue()
 
 
+def _build_unified_books(
+    db: Database,
+    cfg: dict,
+    mappings: list[dict],
+    cp_snapshots: list[dict],
+    reading_progress: list[dict],
+    wtr_items: list[dict],
+    *,
+    now_ts: Optional[int] = None,
+) -> list[dict]:
+    """Merge Goodreads mappings, CrossPoint snapshots, and KOReader progress into one deduplicated lifecycle list."""
+    current_ts = int(now_ts if now_ts is not None else time.time())
+    finish_thresh = float(cfg.get("finish_threshold_pct", 98.0))
+
+    records: list[dict] = []
+    by_book_key: dict[str, int] = {}
+    by_md5: dict[str, int] = {}
+    by_norm: dict[str, int] = {}
+
+    def _register_keys(
+        idx: int,
+        *,
+        book_key: str = "",
+        partial_md5: str = "",
+        title: str = "",
+        author: str = "",
+        matched_title: str = "",
+        matched_author: str = "",
+    ) -> None:
+        ck = (book_key or "").strip()
+        if ck and ck not in by_book_key:
+            by_book_key[ck] = idx
+        cm = (partial_md5 or "").strip().lower()
+        if cm and cm not in by_md5:
+            by_md5[cm] = idx
+        for t, a in ((title, author), (matched_title, matched_author)):
+            nk = db.normalize_book_key(t, a)
+            if nk and nk not in by_norm:
+                by_norm[nk] = idx
+
+    def _find_idx(
+        *,
+        book_key: str = "",
+        partial_md5: str = "",
+        title: str = "",
+        author: str = "",
+    ) -> Optional[int]:
+        ck = (book_key or "").strip()
+        if ck and ck in by_book_key:
+            return by_book_key[ck]
+        cm = (partial_md5 or "").strip().lower()
+        if cm:
+            if cm in by_md5:
+                return by_md5[cm]
+            if cm in by_book_key:
+                return by_book_key[cm]
+        nk = db.normalize_book_key(title, author)
+        if nk and nk in by_norm:
+            return by_norm[nk]
+        return None
+
+    # 1. Seed from Goodreads mappings
+    for m in mappings:
+        title = str(m.get("title") or m.get("matched_title") or "").strip()
+        author = str(m.get("author") or m.get("matched_author") or "").strip()
+        md5 = str(m.get("partial_md5") or "").strip().lower()
+        bkey = str(m.get("book_key") or md5 or db.normalize_book_key(title, author)).strip()
+        gr_bid = str(m.get("goodreads_book_id") or "").strip()
+        idx = len(records)
+        records.append({
+            "book_key": bkey,
+            "partial_md5": md5,
+            "title": title,
+            "author": author,
+            "matched_title": str(m.get("matched_title") or "").strip(),
+            "matched_author": str(m.get("matched_author") or "").strip(),
+            "matched_edition": str(m.get("matched_edition") or "").strip(),
+            "matched_pages": int(m.get("matched_pages") or 0),
+            "matched_year": str(m.get("matched_year") or "").strip(),
+            "matched_cover_url": str(m.get("matched_cover_url") or "").strip(),
+            "isbn13": str(m.get("isbn13") or "").strip(),
+            "goodreads_book_id": gr_bid,
+            "has_bound_edition": bool(gr_bid),
+            "mapping_status": str(m.get("status") or "").strip(),
+            "last_synced_pct": float(m.get("last_synced_pct") or 0.0),
+            "last_synced_shelf": str(m.get("last_synced_shelf") or "").strip(),
+            "started_at": str(m.get("started_at") or "").strip(),
+            "finished_at": str(m.get("finished_at") or "").strip(),
+            "rating": int(m.get("rating") or 0),
+            "is_reread": bool(m.get("is_reread")),
+            "candidates": m.get("candidates") or [],
+            "crosspoint_document": "",
+            "filename": "",
+            "reader_pct": None,
+            "reader_status": "",
+            "device": "",
+            "source": "",
+            "remote_timestamp": 0,
+            "reader_updated_at": 0,
+            "last_sync_at": int(m.get("last_sync_at") or 0),
+            "mapping_updated_at": int(m.get("updated_at") or 0),
+        })
+        _register_keys(
+            idx,
+            book_key=bkey,
+            partial_md5=md5,
+            title=title,
+            author=author,
+            matched_title=str(m.get("matched_title") or ""),
+            matched_author=str(m.get("matched_author") or ""),
+        )
+
+    # 2. Merge CrossPoint Sync snapshots
+    for snap in cp_snapshots:
+        doc = str(snap.get("document") or "").strip().lower()
+        title = str(snap.get("title") or "").strip()
+        author = str(snap.get("authors") or "").strip()
+        fn = str(snap.get("filename") or "").strip()
+        snap_ts = int(snap.get("remote_timestamp") or snap.get("updated_at") or 0)
+        idx = _find_idx(book_key=doc, partial_md5=doc, title=title, author=author)
+        if idx is None:
+            bkey = doc or db.normalize_book_key(title or fn, author)
+            if not bkey:
+                continue
+            idx = len(records)
+            records.append({
+                "book_key": bkey,
+                "partial_md5": doc,
+                "title": title or fn or doc,
+                "author": author,
+                "matched_title": "",
+                "matched_author": "",
+                "matched_edition": "",
+                "matched_pages": 0,
+                "matched_year": "",
+                "matched_cover_url": "",
+                "isbn13": "",
+                "goodreads_book_id": "",
+                "has_bound_edition": False,
+                "mapping_status": "",
+                "last_synced_pct": 0.0,
+                "last_synced_shelf": "",
+                "started_at": "",
+                "finished_at": "",
+                "rating": 0,
+                "is_reread": False,
+                "candidates": [],
+                "crosspoint_document": "",
+                "filename": "",
+                "reader_pct": None,
+                "reader_status": "",
+                "device": "",
+                "source": "",
+                "remote_timestamp": 0,
+                "reader_updated_at": 0,
+                "last_sync_at": 0,
+                "mapping_updated_at": 0,
+            })
+        rec = records[idx]
+        if not rec["partial_md5"] and doc:
+            rec["partial_md5"] = doc
+        if not rec["title"] and (title or fn):
+            rec["title"] = title or fn
+        if not rec["author"] and author:
+            rec["author"] = author
+        rec["crosspoint_document"] = doc
+        rec["filename"] = fn or rec["filename"]
+        rec["reader_pct"] = float(snap.get("percentage") or 0.0)
+        rec["reader_status"] = str(snap.get("status") or "reading").strip().lower()
+        rec["device"] = str(snap.get("device") or "CrossPoint").strip()
+        rec["source"] = "CrossPoint Sync"
+        rec["remote_timestamp"] = int(snap.get("remote_timestamp") or 0)
+        rec["reader_updated_at"] = snap_ts
+        _register_keys(
+            idx,
+            book_key=rec["book_key"],
+            partial_md5=rec["partial_md5"],
+            title=rec["title"],
+            author=rec["author"],
+        )
+
+    # 3. Merge KOReader / local reading_progress
+    for prog in reading_progress:
+        md5 = str(prog.get("partial_md5") or "").strip().lower()
+        pkey = str(prog.get("book_key") or md5).strip()
+        title = str(prog.get("title") or "").strip()
+        author = str(prog.get("author") or "").strip()
+        prog_ts = int(prog.get("updated_at") or 0)
+        prog_pct = float(prog.get("percentage") or 0.0)
+        prog_dev = str(prog.get("device_name") or "KOReader").strip()
+        idx = _find_idx(book_key=pkey, partial_md5=md5, title=title, author=author)
+        if idx is None:
+            bkey = pkey or db.normalize_book_key(title, author)
+            if not bkey:
+                continue
+            idx = len(records)
+            records.append({
+                "book_key": bkey,
+                "partial_md5": md5,
+                "title": title or bkey,
+                "author": author,
+                "matched_title": "",
+                "matched_author": "",
+                "matched_edition": "",
+                "matched_pages": 0,
+                "matched_year": "",
+                "matched_cover_url": "",
+                "isbn13": "",
+                "goodreads_book_id": "",
+                "has_bound_edition": False,
+                "mapping_status": "",
+                "last_synced_pct": 0.0,
+                "last_synced_shelf": "",
+                "started_at": "",
+                "finished_at": "",
+                "rating": 0,
+                "is_reread": False,
+                "candidates": [],
+                "crosspoint_document": "",
+                "filename": "",
+                "reader_pct": None,
+                "reader_status": "",
+                "device": "",
+                "source": "",
+                "remote_timestamp": 0,
+                "reader_updated_at": 0,
+                "last_sync_at": 0,
+                "mapping_updated_at": 0,
+            })
+        rec = records[idx]
+        if not rec["partial_md5"] and md5:
+            rec["partial_md5"] = md5
+        if not rec["title"] and title:
+            rec["title"] = title
+        if not rec["author"] and author:
+            rec["author"] = author
+
+        is_cp_mirror = (
+            bool(rec["crosspoint_document"])
+            and prog_dev == rec["device"]
+            and rec["reader_pct"] is not None
+            and abs(float(rec["reader_pct"]) - prog_pct) < 0.05
+        )
+        if rec["reader_pct"] is None or (prog_ts > rec["reader_updated_at"] and not is_cp_mirror):
+            rec["reader_pct"] = prog_pct
+            rec["reader_status"] = "finished" if prog_pct >= finish_thresh else "reading"
+            rec["device"] = prog_dev
+            rec["source"] = "KOReader"
+            rec["reader_updated_at"] = prog_ts
+        _register_keys(
+            idx,
+            book_key=rec["book_key"],
+            partial_md5=rec["partial_md5"],
+            title=rec["title"],
+            author=rec["author"],
+        )
+
+    # 4. Classify into one clear lifecycle section & compute Danish reasons
+    out: list[dict] = []
+    for rec in records:
+        status = rec["mapping_status"]
+        shelf = rec["last_synced_shelf"]
+        last_pct = rec["last_synced_pct"]
+        reader_pct = float(rec["reader_pct"] if rec["reader_pct"] is not None else last_pct)
+        is_in_wtr = bool(
+            goodreads_service._match_in_want_to_read(
+                wtr_items,
+                isbn13=rec["isbn13"],
+                title=rec["title"] or rec["matched_title"],
+                author=rec["author"] or rec["matched_author"],
+            )
+        )
+
+        if status == "ignored":
+            ui_section = "ignored"
+        elif status == "needs_review":
+            ui_section = "needs_review"
+        elif status == "matched" and shelf == "read":
+            ui_section = "finished"
+        elif status == "matched" and (shelf == "currently-reading" or last_pct > 0):
+            ui_section = "reading"
+        else:
+            ui_section = "local"
+
+        reason_code = ""
+        reason_label = ""
+        if ui_section == "local":
+            is_finished_reader = rec["reader_status"] in ("finished", "completed", "read") or reader_pct >= finish_thresh
+            rem_ts = int(rec["remote_timestamp"] or 0)
+            is_old_finished = is_finished_reader and rem_ts > 0 and (current_ts - rem_ts) > (7 * 86400)
+            if is_old_finished:
+                reason_code = "old_baseline"
+                reason_label = "Ældre bog (>7 dage) · synkes kun manuelt"
+            else:
+                eligible, r_code, r_label = evaluate_auto_sync_eligibility(
+                    percentage=reader_pct,
+                    cfg=cfg,
+                    finished=is_finished_reader,
+                    is_in_wtr=is_in_wtr,
+                    already_active_on_goodreads=False,
+                )
+                if not eligible:
+                    reason_code = r_code
+                    reason_label = r_label
+                elif not cfg.get("enabled"):
+                    reason_code = "gr_disabled"
+                    reason_label = "Goodreads-synk er sat på pause"
+                else:
+                    reason_code = "awaiting_sync"
+                    reason_label = "Afventer næste synk"
+
+        last_activity_at = max(
+            int(rec["remote_timestamp"] or 0),
+            int(rec["reader_updated_at"] or 0),
+            int(rec["last_sync_at"] or 0),
+            int(rec["mapping_updated_at"] or 0),
+        )
+        display_pct = round(rec["reader_pct"] if rec["reader_pct"] is not None else last_pct, 1)
+
+        out.append({
+            **rec,
+            "ui_section": ui_section,
+            "reason_code": reason_code,
+            "reason_label": reason_label,
+            "in_want_to_read": is_in_wtr,
+            "display_pct": display_pct,
+            "last_activity_at": last_activity_at,
+        })
+
+    out.sort(key=lambda x: (int(x.get("last_activity_at") or 0), str(x.get("title") or "").lower()), reverse=True)
+    return out
+
+
 @router.get("/api/v1/goodreads/status")
 def get_goodreads_status_admin():
-    """Return Goodreads sync configuration (cookie masked), mappings, queue, and Want-to-Read summary."""
+    """Return Goodreads sync configuration (cookie masked), unified books, mappings, queue, and Want-to-Read summary."""
     db = Database()
     cfg = db.get_goodreads_config()
     wtr = db.list_goodreads_want_to_read(limit=500)
     mappings = db.list_goodreads_mappings(limit=200)
     queue = db.list_goodreads_queue(limit=100)
     cp_snapshots = db.list_crosspoint_snapshots(limit=100)
+    reading_progress = db.list_reading_progress(limit=200)
 
     gr_configured = bool(cfg.get("cookie_header"))
     if cfg["enabled"] and cfg.get("session_valid"):
@@ -217,6 +568,9 @@ def get_goodreads_status_admin():
     else:
         cp_status = "unconfigured"
 
+    unified_books = _build_unified_books(db, cfg, mappings, cp_snapshots, reading_progress, wtr)
+    start_thresh = float(cfg.get("start_threshold_pct", 10.0))
+
     return {
         "config": {
             "enabled": cfg["enabled"],
@@ -231,7 +585,7 @@ def get_goodreads_status_admin():
             "last_error": cfg.get("last_error", ""),
             "notify_webhook_url": cfg.get("notify_webhook_url", ""),
             "min_progress_delta": cfg.get("min_progress_delta", 5.0),
-            "start_threshold_pct": cfg.get("start_threshold_pct", 2.0),
+            "start_threshold_pct": start_thresh,
             "finish_threshold_pct": cfg.get("finish_threshold_pct", 98.0),
             "crosspoint_enabled": cfg.get("crosspoint_enabled", False),
             "crosspoint_configured": cp_configured,
@@ -243,11 +597,23 @@ def get_goodreads_status_admin():
             "crosspoint_last_poll_at": cfg.get("crosspoint_last_poll_at", ""),
             "crosspoint_last_error": cfg.get("crosspoint_last_error", ""),
         },
+        "smart_sync_rules": {
+            "start_threshold_pct": start_thresh,
+            "wtr_start_threshold_pct": min(WTR_START_THRESHOLD_PCT, start_thresh),
+            "session_start_threshold_pct": min(SESSION_START_THRESHOLD_PCT, start_thresh),
+            "min_session_minutes": MIN_SESSION_SECONDS // 60,
+            "finish_threshold_pct": float(cfg.get("finish_threshold_pct", 98.0)),
+        },
         "want_to_read_count": len(wtr),
-        "needs_review_count": sum(1 for m in mappings if m.get("status") == "needs_review"),
+        "needs_review_count": sum(1 for b in unified_books if b["ui_section"] == "needs_review"),
+        "reading_count": sum(1 for b in unified_books if b["ui_section"] == "reading"),
+        "local_count": sum(1 for b in unified_books if b["ui_section"] == "local"),
+        "finished_count": sum(1 for b in unified_books if b["ui_section"] == "finished"),
+        "ignored_count": sum(1 for b in unified_books if b["ui_section"] == "ignored"),
         "pending_queue_count": sum(
             1 for q in queue if q.get("status") in ("pending", "needs_auth", "needs_match")
         ),
+        "books": unified_books,
         "mappings": mappings,
         "queue": queue,
         "crosspoint_books": cp_snapshots,
@@ -388,7 +754,111 @@ def ignore_goodreads_mapping_admin(book_key: str):
     if not existing:
         raise HTTPException(status_code=404, detail="Bog-mapping ikke fundet.")
     updated = db.upsert_goodreads_mapping({"book_key": book_key, "status": "ignored"})
+    db.clear_goodreads_queue_for_book(book_key)
     return {"status": "ok", "mapping": updated}
+
+
+@router.post("/api/v1/goodreads/books/sync")
+async def sync_unified_book_admin(payload: GoodreadsBookActionPayload):
+    """Force-sync any book from the unified overview (CrossPoint, KOReader, or mapping) to Goodreads."""
+    db = Database()
+    existing = db.get_goodreads_mapping(
+        book_key=payload.book_key,
+        partial_md5=payload.partial_md5,
+        title=payload.title,
+        author=payload.author,
+    )
+    if existing and existing.get("status") == "ignored":
+        if str(existing.get("goodreads_book_id") or "").strip():
+            db.upsert_goodreads_mapping({"book_key": existing["book_key"], "status": "matched"})
+        else:
+            db.delete_goodreads_mapping(existing["book_key"])
+        existing = db.get_goodreads_mapping(book_key=existing["book_key"])
+
+    md5 = (payload.partial_md5 or (existing or {}).get("partial_md5") or "").strip().lower()
+    snap = db.get_crosspoint_snapshot(md5 or payload.book_key) if (md5 or payload.book_key) else None
+    prog = db.find_reading_progress(partial_md5=md5, title=payload.title, author=payload.author)
+
+    title = payload.title or (existing or {}).get("title") or (snap or {}).get("title") or (prog or {}).get("title") or ""
+    author = payload.author or (existing or {}).get("author") or (snap or {}).get("authors") or (prog or {}).get("author") or ""
+    if not md5 and not title:
+        raise HTTPException(status_code=400, detail="Mangler partial_md5 eller bogtitel.")
+
+    if payload.percentage is not None:
+        pct = float(payload.percentage)
+    elif snap is not None:
+        pct = float(snap.get("percentage") or 0.0)
+    elif prog is not None:
+        pct = float(prog.get("percentage") or 0.0)
+    else:
+        pct = float((existing or {}).get("last_synced_pct") or 0.0)
+
+    finish_thresh = float(db.get_goodreads_config().get("finish_threshold_pct", 98.0))
+    cp_status = str((snap or {}).get("status") or "").lower()
+    is_finished = (
+        bool(payload.finished)
+        if payload.finished is not None
+        else (cp_status in ("finished", "completed", "read") or pct >= finish_thresh)
+    )
+    ts = parse_crosspoint_timestamp(payload.remote_timestamp or (snap or {}).get("remote_timestamp"))
+    event_date = format_utc_date_from_timestamp(ts)
+
+    res = await goodreads_service.sync_reading_event(
+        partial_md5=md5,
+        title=title,
+        author=author,
+        percentage=100.0 if is_finished and pct < finish_thresh else pct,
+        is_close=True,
+        finished=is_finished,
+        force=True,
+        event_date=event_date,
+    )
+    if res.get("status") == "synced" and snap:
+        db.upsert_crosspoint_snapshot({**snap, "synced_to_goodreads": 1})
+    return res
+
+
+@router.post("/api/v1/goodreads/books/ignore")
+def ignore_unified_book_admin(payload: GoodreadsBookActionPayload):
+    """Ignore any book (already mapped or local-only) so it never auto-syncs to Goodreads."""
+    db = Database()
+    existing = db.get_goodreads_mapping(
+        book_key=payload.book_key,
+        partial_md5=payload.partial_md5,
+        title=payload.title,
+        author=payload.author,
+    )
+    if not existing and not payload.book_key.strip() and not payload.partial_md5.strip() and not payload.title.strip():
+        raise HTTPException(status_code=400, detail="Mangler bog-identifikator.")
+    upsert_data = {
+        "book_key": (existing or {}).get("book_key") or payload.book_key,
+        "partial_md5": payload.partial_md5 or (existing or {}).get("partial_md5", ""),
+        "title": payload.title or (existing or {}).get("title", ""),
+        "author": payload.author or (existing or {}).get("author", ""),
+        "status": "ignored",
+    }
+    updated = db.upsert_goodreads_mapping(upsert_data)
+    db.clear_goodreads_queue_for_book(updated["book_key"])
+    return {"status": "ok", "mapping": updated}
+
+
+@router.post("/api/v1/goodreads/books/restore")
+def restore_unified_book_admin(payload: GoodreadsBookActionPayload):
+    """Restore an ignored book or cancel an edition switch back to its previous state."""
+    db = Database()
+    existing = db.get_goodreads_mapping(
+        book_key=payload.book_key,
+        partial_md5=payload.partial_md5,
+        title=payload.title,
+        author=payload.author,
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail="Bog-mapping ikke fundet.")
+    if str(existing.get("goodreads_book_id") or "").strip():
+        updated = db.upsert_goodreads_mapping({"book_key": existing["book_key"], "status": "matched"})
+        return {"status": "ok", "restored_to": "matched", "mapping": updated}
+    deleted = db.delete_goodreads_mapping(existing["book_key"])
+    return {"status": "ok", "restored_to": "local", "deleted": deleted}
 
 
 @router.delete("/api/v1/goodreads/mappings/{book_key}")

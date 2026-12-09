@@ -16,7 +16,10 @@ import httpx
 
 from ordpresse.db import Database
 from ordpresse.net_security import SSRFError, validate_outbound_url
-from ordpresse.services.goodreads_sync import GoodreadsSyncService
+from ordpresse.services.goodreads_sync import (
+    GoodreadsSyncService,
+    evaluate_auto_sync_eligibility,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -323,7 +326,29 @@ class CrossPointSyncService:
                         logger.warning(f"Kunne ikke opdatere reading_progress for '{doc}': {exc}")
 
                 existing_snap = self.db.get_crosspoint_snapshot(doc)
-                start_thresh = float(cfg.get("start_threshold_pct", 2.0))
+                existing_mapping = self.db.get_goodreads_mapping(
+                    partial_md5=doc,
+                    title=title,
+                    author=author,
+                )
+                is_ignored = bool(existing_mapping and existing_mapping.get("status") == "ignored")
+                already_active = bool(
+                    existing_mapping
+                    and existing_mapping.get("status") == "matched"
+                    and existing_mapping.get("last_synced_shelf") == "currently-reading"
+                )
+                is_in_wtr = goodreads_service.is_book_in_want_to_read_cache(
+                    title=title,
+                    author=author,
+                )
+                eligible, _, _ = evaluate_auto_sync_eligibility(
+                    percentage=pct,
+                    cfg=cfg,
+                    finished=is_finished,
+                    force=force_all,
+                    is_in_wtr=is_in_wtr,
+                    already_active_on_goodreads=already_active,
+                )
                 is_old_finished = (
                     not include_old_finished
                     and not force_all
@@ -333,10 +358,11 @@ class CrossPointSyncService:
                 )
                 needs_initial_gr_sync = (
                     gr_enabled
+                    and not is_ignored
                     and existing_snap is not None
                     and int(existing_snap.get("synced_to_goodreads") or 0) == 0
                     and not is_old_finished
-                    and (pct >= start_thresh or is_finished)
+                    and eligible
                 )
                 changed = (
                     force_all
@@ -368,7 +394,9 @@ class CrossPointSyncService:
                     continue
 
                 gr_synced_flag = 0
-                if gr_enabled and (pct >= start_thresh or is_finished):
+                if is_ignored:
+                    gr_synced_flag = 1
+                elif gr_enabled and eligible:
                     event_date = format_utc_date_from_timestamp(remote_ts)
                     gr_res = await goodreads_service.sync_reading_event(
                         partial_md5=doc,
@@ -390,6 +418,8 @@ class CrossPointSyncService:
                         needs_auth += 1
                     elif st == "ignored":
                         gr_synced_flag = 1
+                    elif st == "skipped":
+                        gr_synced_flag = 0
                     else:
                         errors += 1
 
