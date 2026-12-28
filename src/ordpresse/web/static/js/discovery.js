@@ -47,9 +47,16 @@
         });
         const runBtn = document.getElementById('discovery-run-btn');
         if (runBtn) {
-            if (state.activeMode === 'hunt') runBtn.textContent = '↻ Kør aktiv jagt';
-            else if (state.activeMode === 'tbr') runBtn.textContent = '✨ Rank Min TBR';
-            else runBtn.textContent = '✨ Kør opdagelse';
+            if (state.activeMode === 'hunt') {
+                runBtn.textContent = '↻ Kør aktiv jagt';
+                runBtn.title = 'Søger nye kandidater til den aktive bog-jagt og scorer dem på både emne-match (koncept-score ≥ 60) og din smagsprofil. Kører i baggrundskøen.';
+            } else if (state.activeMode === 'tbr') {
+                runBtn.textContent = '✨ Rank Min TBR';
+                runBtn.title = 'Profilerer og rangerer dine ulæste Want-to-Read-bøger i batches á 10 ud fra din smagsprofil, så du ser hvilken TBR-bog der passer bedst lige nu. Kører i baggrundskøen.';
+            } else {
+                runBtn.textContent = '✨ Kør opdagelse';
+                runBtn.title = 'Finder op til 30 bogkandidater (beslægtede bøger + verificerede AI-wildcards), opbygger bogprofiler og rangerer dem blindt i 3×10 batches ud fra din smagsprofil. Kører i baggrundskøen.';
+            }
         }
     }
 
@@ -64,6 +71,7 @@
             container.innerHTML = state.hunts.map(h => {
                 const cnt = Number(h.match_count || 0);
                 return `<button type="button" data-hunt-id="${escapeHtml(h.id)}"
+                    title="${escapeHtml(h.description || 'Stående bog-jagt — klik for at se matches')}"
                     class="discovery-pill px-3.5 py-1.5 rounded-full text-xs font-semibold border border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white whitespace-nowrap cursor-pointer transition-all">
                     🎯 ${escapeHtml(h.name)}${cnt > 0 ? ` <span class="ml-1 font-mono text-[10px] opacity-80">(${cnt})</span>` : ''}
                 </button>`;
@@ -181,12 +189,13 @@
                                 <h5 class="text-sm font-bold text-white leading-snug line-clamp-2">${escapeHtml(item.title || '')}</h5>
                                 <div class="text-xs text-slate-400 truncate">${escapeHtml(item.author || 'Ukendt forfatter')}</div>
                             </div>
-                            <span class="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold border shrink-0 ${scoreCls}">${score}</span>
+                            <span title="${isHunt ? 'Samlet score (0–100): 45 % koncept-match + 55 % smags-match.' : 'AI-rerank score (0–100): Hvor godt bogen matcher din smagsprofil.'}"
+                                class="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold border shrink-0 ${scoreCls}">${score}</span>
                         </div>
                         <div class="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-400">
                             ${metaBits.map(b => `<span class="px-1.5 py-0.5 bg-slate-900 border border-slate-800 rounded">${b}</span>`).join('')}
-                            ${item.is_wildcard_rescue ? '<span class="px-1.5 py-0.5 bg-purple-500/15 text-purple-300 border border-purple-500/30 rounded font-sans font-semibold">✨ Uden for boksen</span>' : ''}
-                            ${item.in_archive ? '<span class="px-1.5 py-0.5 bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 rounded font-sans">I arkiv</span>' : ''}
+                            ${item.is_wildcard_rescue ? '<span title="Wildcard-redning: Et utraditionelt AI-forslag der slog batch-medianen og scorede mindst 70." class="px-1.5 py-0.5 bg-purple-500/15 text-purple-300 border border-purple-500/30 rounded font-sans font-semibold">✨ Uden for boksen</span>' : ''}
+                            ${item.in_archive ? '<span title="Bogen findes allerede i dit lokale Ordpresse-bogarkiv." class="px-1.5 py-0.5 bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 rounded font-sans">I arkiv</span>' : ''}
                         </div>
                         ${reasonHtml}
                         ${profileHtml}
@@ -194,14 +203,17 @@
                 </div>
                 <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80 text-[11px]">
                     <button type="button" data-disc-action="wtr" data-cid="${escapeHtml(item.id)}" ${wtrDisabled}
+                        title="${item.in_want_to_read ? 'Allerede på din Want-to-Read-liste.' : 'Tilføj bogen til Goodreads Want-to-Read og til Min TBR i Opdag.'}"
                         class="px-2.5 py-1.5 rounded-lg border font-semibold cursor-pointer transition-colors ${item.in_want_to_read ? 'bg-slate-800 text-slate-500 border-slate-800 cursor-default' : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/30'}">
                         ${wtrLabel}
                     </button>
                     <button type="button" data-disc-action="search" data-query="${escapeHtml(searchQuery)}"
+                        title="Åbn Bogsøgning med titel og forfatter forudfyldt for at hente EPUB/PDF direkte til arkiv og OPDS."
                         class="px-2.5 py-1.5 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded-lg font-semibold cursor-pointer transition-colors">
                         🔍 Find &amp; Hent
                     </button>
                     <button type="button" data-disc-action="dismiss" data-cid="${escapeHtml(item.id)}"
+                        title="Fjern bogen fra feedet og gem et negativt signal, så fremtidige anbefalinger bliver skarpere."
                         class="ml-auto px-2.5 py-1.5 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 hover:border-red-500/30 rounded-lg font-semibold cursor-pointer transition-colors">
                         Afvis / Ikke mig
                     </button>
@@ -298,9 +310,11 @@
                 if (data.llm_configured) {
                     badge.className = 'text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2.5 py-0.5 rounded-full font-mono font-semibold';
                     badge.textContent = 'AI + 3×10 Reranker aktiv';
+                    badge.title = 'LLM API-nøgle er konfigureret — Opdag genererer bogprofiler, smagsprofil, verificerede wildcards og kører blind 3×10 reranking.';
                 } else {
                     badge.className = 'text-[11px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-2.5 py-0.5 rounded-full font-mono font-semibold';
                     badge.textContent = 'Metadata-tilstand (ingen LLM-nøgle)';
+                    badge.title = 'Ingen LLM API-nøgle aktiv — Opdag bruger kun OpenLibrary/Goodreads-metadata og simpel filtrering. Tilføj en nøgle under Admin → Smagsprofil for AI-reranking.';
                 }
             }
             _renderCards(state.items, false);
@@ -390,11 +404,11 @@
         const c = data.signal_counts || {};
         if (countsEl) {
             countsEl.innerHTML = [
-                `<span class="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono text-[10px]">5★ Favoritter: ${c.favorite || 0}</span>`,
-                `<span class="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono text-[10px]">4★ Likes: ${c.like || 0}</span>`,
-                `<span class="px-2 py-0.5 rounded-full bg-red-500/15 text-red-300 border border-red-500/30 font-mono text-[10px]">Dislikes: ${c.dislike || 0}</span>`,
-                `<span class="px-2 py-0.5 rounded-full bg-orange-500/15 text-orange-300 border border-orange-500/30 font-mono text-[10px]">Implicit DNF: ${c.dnf || 0}</span>`,
-                `<span class="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30 font-mono text-[10px]">A/B-svar: ${c.calibration || 0}</span>`,
+                `<span title="Goodreads 5★-bøger (vægt 2.0) — fungerer altid som permanent kerne-anker i din smagsprofil." class="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono text-[10px]">5★ Favoritter: ${c.favorite || 0}</span>`,
+                `<span title="Goodreads 4★-bøger (vægt 1.0) — stærke positive smagssignaler." class="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono text-[10px]">4★ Likes: ${c.like || 0}</span>`,
+                `<span title="Goodreads 1–2★-bøger og bøger du har afvist i Opdag — bruges til at opdage dealbreakers." class="px-2 py-0.5 rounded-full bg-red-500/15 text-red-300 border border-red-500/30 font-mono text-[10px]">Dislikes: ${c.dislike || 0}</span>`,
+                `<span title="Bøger stoppet ved 15–35 % uden fremgang i ≥ 60 dage (kan tilsidesættes nedenfor)." class="px-2 py-0.5 rounded-full bg-orange-500/15 text-orange-300 border border-orange-500/30 font-mono text-[10px]">Implicit DNF: ${c.dnf || 0}</span>`,
+                `<span title="Antal gemte svar fra 'Kalibrér min smag (A/B)'." class="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30 font-mono text-[10px]">A/B-svar: ${c.calibration || 0}</span>`,
             ].join('');
         }
 
@@ -498,6 +512,7 @@
                         <div class="text-[10px] text-slate-400 font-mono">${escapeHtml(s.author || '')} · Stoppet ved ${Math.round(Number(s.progress_pct || 0))} % · ${escapeHtml(s.signal_date || '')}</div>
                     </div>
                     <button type="button" data-dnf-key="${escapeHtml(s.signal_key)}" data-dnf-override="${overridden ? '0' : '1'}"
+                        title="${overridden ? 'Aktivér igen som et implicit DNF-signal (negativt) i smagsprofilen.' : 'Ignorér dette DNF-signal i smagsprofilen (f.eks. hvis du blot holder en læsepause).'}"
                         class="px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer shrink-0 ${overridden ? 'bg-slate-800 text-slate-300 border-slate-700' : 'bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border-orange-500/30'}">
                         ${overridden ? 'Gendan DNF' : 'Tilsidesæt / Ikke DNF'}
                     </button>

@@ -264,10 +264,12 @@
             </div>
             <div class="flex flex-wrap items-center gap-2">
                 <button type="button" id="disc-calibrate-btn"
+                    title="Genererer 3–5 korte A/B-bogpitches mod blinde vinkler i din smagsprofil. Dine valg finjusterer fremtidige anbefalinger."
                     class="px-3.5 py-2 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded-xl text-xs font-semibold cursor-pointer">
                     🎯 Kalibrér min smag (A/B)
                 </button>
                 <button type="button" id="disc-recompute-taste-btn"
+                    title="Kører en fuld genberegning af din smagsprofil ud fra op til 30 positive + 15 negative bøger, bekræftede/afviste hypoteser og de seneste 30 A/B-svar."
                     class="px-3.5 py-2 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-xl text-xs font-semibold cursor-pointer">
                     ↻ Genberegn smagsprofil
                 </button>
@@ -278,7 +280,8 @@
         <details open class="bg-slate-950/60 border border-slate-800 rounded-xl p-5 space-y-4">
             <summary class="cursor-pointer flex flex-wrap items-center justify-between gap-2 text-xs font-bold uppercase tracking-wider text-amber-300 select-none">
                 <span>Min komprimerede smagsprofil</span>
-                <label class="inline-flex items-center gap-2 normal-case font-semibold text-slate-200 cursor-pointer" onclick="event.stopPropagation();">
+                <label class="inline-flex items-center gap-2 normal-case font-semibold text-slate-200 cursor-pointer" onclick="event.stopPropagation();"
+                    title="Vægter din kerne-smag 75–80 % (5★ forbliver altid anker) og de seneste 90 dages læsning 20–25 % med anti-støj-regel. Genberegner profilen automatisk.">
                     <input type="checkbox" id="disc-time-decay-toggle" class="rounded border-slate-600 bg-slate-900 text-amber-500">
                     <span>Tidsvægtning (Beta · 90 dage)</span>
                 </label>
@@ -306,39 +309,49 @@
                 <div>
                     <label class="block text-[11px] text-slate-400 mb-1">OpenAI-kompatibel Base URL</label>
                     <input type="url" id="disc-llm-base-url" placeholder="https://api.openai.com/v1"
+                        title="OpenAI-kompatibelt API-endpoint, f.eks. Google Gemini (https://generativelanguage.googleapis.com/v1beta/openai), OpenAI, OpenRouter eller lokal Ollama."
                         class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg font-mono text-slate-200">
                 </div>
                 <div>
                     <label class="block text-[11px] text-slate-400 mb-1">Model</label>
                     <input type="text" id="disc-llm-model" placeholder="gpt-4o-mini"
+                        title="Modelnavn hos din valgte udbyder, f.eks. gemini-flash-latest, gemini-3.8-flash eller gpt-4o-mini."
                         class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg font-mono text-slate-200">
                 </div>
                 <div>
                     <div class="flex items-center justify-between mb-1">
                         <label class="block text-[11px] text-slate-400">LLM API-nøgle (valgfri — ellers metadata-tilstand)</label>
-                        <button type="button" id="disc-clear-llm-key-btn" class="text-[10px] text-slate-400 hover:text-red-300 underline cursor-pointer">Ryd nøgle</button>
+                        <button type="button" id="disc-clear-llm-key-btn"
+                            title="Fjerner gemt LLM-nøgle og skifter Opdag til metadata-tilstand uden AI-kald."
+                            class="text-[10px] text-slate-400 hover:text-red-300 underline cursor-pointer">Ryd nøgle</button>
                     </div>
                     <input type="password" id="disc-llm-api-key" placeholder="sk-..." autocomplete="new-password"
+                        title="Din personlige LLM API-nøgle (gemmes lokalt i SQLite). Uden nøgle kører Opdag i metadata-tilstand."
                         class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg font-mono text-slate-200">
                     <div id="disc-llm-key-hint" class="text-[10px] text-slate-500 mt-1 font-mono"></div>
                 </div>
                 <div>
                     <div class="flex items-center justify-between mb-1">
                         <label class="block text-[11px] text-slate-400">Hardcover API-token (valgfri)</label>
-                        <button type="button" id="disc-clear-hc-key-btn" class="text-[10px] text-slate-400 hover:text-red-300 underline cursor-pointer">Ryd token</button>
+                        <button type="button" id="disc-clear-hc-key-btn"
+                            title="Fjerner gemt Hardcover-token og deaktiverer Hardcover-opslag."
+                            class="text-[10px] text-slate-400 hover:text-red-300 underline cursor-pointer">Ryd token</button>
                     </div>
                     <input type="password" id="disc-hardcover-token" placeholder="valgfri token" autocomplete="new-password"
+                        title="Valgfri gratis token fra hardcover.app/account/api — giver ekstra stemninger (moods), tags og backup-verifikation af nyere bøger."
                         class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg font-mono text-slate-200">
                     <div id="disc-hc-key-hint" class="text-[10px] text-slate-500 mt-1 font-mono"></div>
                 </div>
                 <div>
                     <label class="block text-[11px] text-slate-400 mb-1">Blokerede forfattere (komma-separeret)</label>
                     <input type="text" id="disc-blocked-authors" placeholder="fx Forfatter A, Forfatter B"
+                        title="Forfattere der altid skjules i Til dig, Min TBR og Bog-Jagter (komma-separeret)."
                         class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-slate-200">
                 </div>
                 <div>
                     <label class="block text-[11px] text-slate-400 mb-1">Blokerede genrer/tags (komma-separeret)</label>
                     <input type="text" id="disc-blocked-genres" placeholder="fx romance, ya"
+                        title="Genrer/tags der altid filtreres fra i alle Opdag-feeds (komma-separeret)."
                         class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-slate-200">
                 </div>
             </div>

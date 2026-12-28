@@ -14,6 +14,7 @@
                     <h3 class="text-lg font-bold text-white tracking-tight flex flex-wrap items-center gap-2">
                         <span>Opdag</span>
                         <span id="discovery-mode-badge"
+                            title="Viser om Opdag bruger AI-reranking eller kører i metadata-tilstand uden LLM-nøgle."
                             class="text-[11px] bg-slate-800 text-slate-300 border border-slate-700 px-2.5 py-0.5 rounded-full font-mono font-semibold">
                             Indlæser...
                         </span>
@@ -25,14 +26,17 @@
             </div>
             <div class="flex flex-wrap items-center gap-2">
                 <button type="button" id="discovery-sync-signals-btn"
+                    title="Henter nye ratings (4–5★ / 1–2★), Want-to-Read (TBR) og implicitte DNF-signaler fra Goodreads, CrossPoint og KOReader — og opdaterer smagsprofilen automatisk ved mindst 3 nye signaler."
                     class="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-semibold transition-all cursor-pointer active:scale-95">
                     ↻ Synk signaler
                 </button>
                 <button type="button" id="discovery-run-btn"
+                    title="Finder op til 30 bogkandidater (beslægtede bøger + verificerede AI-wildcards), opbygger bogprofiler og rangerer dem blindt i 3×10 batches ud fra din smagsprofil. Kører i baggrundskøen."
                     class="px-3.5 py-2 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold rounded-xl text-xs shadow-md shadow-amber-500/20 transition-all cursor-pointer active:scale-95">
                     ✨ Kør opdagelse
                 </button>
                 <button type="button" data-tab-switch="tab-admin" data-scroll-to="discovery-taste-admin-section"
+                    title="Åbn Admin → Smagsprofil for at se/redigere smagsprofil, hypoteser, A/B-kalibrering, DNF-signaler og LLM-opsætning."
                     class="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 rounded-xl text-xs font-semibold transition-all cursor-pointer">
                     ⚙️ Smagsprofil
                 </button>
@@ -45,15 +49,18 @@
         <!-- Horizontally scrollable pills -->
         <div id="discovery-pills-bar" class="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
             <button type="button" data-feed-pill="for_you"
+                title="Personlige anbefalinger (beslægtede bøger + AI-wildcards) rangeret efter din smagsprofil."
                 class="discovery-pill px-3.5 py-1.5 rounded-full text-xs font-semibold border border-amber-400/70 bg-amber-500/15 text-amber-300 whitespace-nowrap cursor-pointer transition-all">
                 Til dig
             </button>
             <button type="button" data-feed-pill="tbr"
+                title="Din Want-to-Read-liste (fra Goodreads + lokalt tilføjede) rangeret efter hvor godt de matcher din smag lige nu."
                 class="discovery-pill px-3.5 py-1.5 rounded-full text-xs font-semibold border border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white whitespace-nowrap cursor-pointer transition-all">
                 Min TBR
             </button>
             <span id="discovery-hunt-pills" class="flex items-center gap-2"></span>
             <button type="button" id="discovery-new-hunt-btn"
+                title="Opret en stående bog-jagt på et bestemt emne, epoke eller stemning — med sit eget feed."
                 class="px-3 py-1.5 rounded-full text-xs font-semibold border border-dashed border-amber-500/50 text-amber-300 hover:bg-amber-500/10 whitespace-nowrap cursor-pointer transition-all">
                 + Ny jagt
             </button>
@@ -73,14 +80,17 @@
             </div>
             <div class="flex items-center gap-2 shrink-0">
                 <button type="button" id="discovery-hunt-run-btn"
+                    title="Søger nye bogkandidater og scorer dem på både jagtens emne (koncept-score ≥ 60) og din smagsprofil."
                     class="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-lg text-xs font-semibold cursor-pointer">
                     ↻ Kør jagt
                 </button>
                 <button type="button" id="discovery-hunt-edit-btn"
+                    title="Redigér jagtens navn, beskrivelse, seed-forfattere, hylder eller sprog. Ændres beskrivelsen, nulstilles gamle matches."
                     class="px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-semibold cursor-pointer">
                     ✎ Redigér
                 </button>
                 <button type="button" id="discovery-hunt-delete-btn"
+                    title="Slet denne bog-jagt og alle dens vurderede matches permanent."
                     class="px-2.5 py-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-300 border border-red-500/30 rounded-lg text-xs font-semibold cursor-pointer">
                     Slet
                 </button>
@@ -92,6 +102,7 @@
             <div class="flex flex-wrap items-center gap-2">
                 <label class="text-slate-400">Sprog:</label>
                 <select id="discovery-filter-lang"
+                    title="Filtrér viste bøger på sprog. Bøger med ukendt sprog skjules, når et bestemt sprog vælges."
                     class="px-2.5 py-1 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-amber-400">
                     <option value="">Alle sprog</option>
                     <option value="da">Dansk</option>
@@ -102,6 +113,7 @@
                 </select>
                 <label class="text-slate-400 ml-2">Maks. sider:</label>
                 <input type="number" id="discovery-filter-max-pages" min="50" max="3000" step="50" placeholder="fx 500"
+                    title="Vis kun bøger op til dette maksimale sidetal (bøger uden kendt sidetal vises stadig)."
                     class="w-24 px-2.5 py-1 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 font-mono focus:outline-none focus:border-amber-400">
             </div>
             <span id="discovery-feed-count" class="text-[11px] font-mono text-slate-400">0 bøger</span>
