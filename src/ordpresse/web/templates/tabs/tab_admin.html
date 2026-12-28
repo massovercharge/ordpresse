@@ -1,461 +1,347 @@
-<!-- Tab 5: Administration, Systemstatus & Licenser -->
-<div id="tab-admin" class="tab-panel hidden space-y-8" role="tabpanel" aria-labelledby="btn-tab-admin">
+<!-- Domain 5: ⚙️ Opsætning — Steel Blue (#6E9BC0) Left-Rail Control Panel -->
+<div id="tab-admin" class="tab-panel hidden space-y-5" role="tabpanel" aria-labelledby="btn-tab-admin">
 
-    <!-- System Status & Security Card -->
-    <div class="bg-slate-900/80 rounded-2xl border border-slate-800 p-6 sm:p-8 shadow-xl space-y-6">
-        <div class="flex items-center justify-between border-b border-slate-800 pb-4">
-            <div class="flex items-center gap-3">
-                <div
-                    class="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 text-xl font-bold">
-                    ⚡
-                </div>
-                <div>
-                    <h3 class="text-lg font-bold text-white tracking-tight flex items-center gap-2">
-                        <span>Systemstatus &amp; Sikkerhed</span>
-                    </h3>
-                    <p class="text-xs text-slate-400">
-                        Oversigt over serverens ressourcer, databaser og adgangsstyring.
-                    </p>
-                </div>
-            </div>
-        </div>
-
-        <div id="admin-stats-container" class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div class="bg-slate-950/60 p-4 rounded-xl border border-slate-800 space-y-1">
-                <div class="text-xs text-slate-400 font-medium">Serverversion</div>
-                <div class="text-base font-bold font-mono text-amber-400">v{{ version }}</div>
-                <div class="text-[11px] text-slate-500">Python FastAPI + StarDict v2.4.2</div>
-            </div>
-
-            <div class="bg-slate-950/60 p-4 rounded-xl border border-slate-800 space-y-1">
-                <div class="text-xs text-slate-400 font-medium">Datasæt Database (datasets.sqlite3)</div>
-                <div id="stat-datasets-size" class="text-base font-bold font-mono text-emerald-400">Indlæser...</div>
-                <div class="text-[11px] text-slate-500">COR, ODS fuldformer &amp; NAOB</div>
-            </div>
-
-            <div class="bg-slate-950/60 p-4 rounded-xl border border-slate-800 space-y-1">
-                <div class="text-xs text-slate-400 font-medium">Cache &amp; Log Database (cache.sqlite3)</div>
-                <div id="stat-cache-size" class="text-base font-bold font-mono text-blue-400">Indlæser...</div>
-                <div class="text-[11px] text-slate-500">Live opslag &amp; registrerede bøger</div>
-            </div>
-        </div>
-
-        <!-- Security Actions -->
-        <div class="bg-slate-950/40 p-4 rounded-xl border border-slate-800 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-            <div>
-                <h4 class="text-xs font-semibold text-white uppercase tracking-wider">Adgangskode &amp; Sessionsstyring</h4>
-                <p class="text-xs text-slate-400 mt-0.5">Skift din administrator-adgangskode for det lokale netværk (LAN).</p>
-            </div>
-            <button type="button" onclick="togglePasswordModal(true)"
-                class="px-4 py-2 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold rounded-xl text-xs shadow-md shadow-amber-500/20 active:scale-95 cursor-pointer">
-                <span>🔑</span> <span>Skift adgangskode nu</span>
-            </button>
-        </div>
-    </div>
-
-    <!-- Goodreads & CrossPoint Sync Settings Card -->
-    <div id="goodreads-crosspoint-settings-section"
-        class="bg-slate-900/80 rounded-2xl border border-slate-800 p-6 sm:p-8 shadow-xl space-y-6">
-        <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-4 gap-4">
-            <div class="flex items-center gap-3">
-                <div
-                    class="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 text-xl font-bold">
-                    🔗
-                </div>
-                <div>
-                    <h3 class="text-lg font-bold text-white tracking-tight">
-                        Integrationer: Goodreads &amp; CrossPoint Sync
-                    </h3>
-                    <p class="text-xs text-slate-400">
-                        Opsæt konto-oplysninger, cookie og synkroniseringsregler for Goodreads og <strong>sync.crosspointreader.com</strong> (Xteink X4 Pro).
-                    </p>
-                </div>
-            </div>
-            <button type="button" data-tab-switch="tab-archive" data-scroll-to="goodreads-sync-section"
-                class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-semibold transition-all cursor-pointer shrink-0">
-                📚 Se bøger i Bogarkiv →
-            </button>
-        </div>
-
-        <!-- Visual Service Status Summary -->
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div id="admin-gr-summary-card" class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-3">
-                <div class="flex items-center gap-3 min-w-0">
-                    <span id="admin-gr-dot" class="w-2.5 h-2.5 rounded-full bg-slate-600 shrink-0"></span>
-                    <div class="min-w-0">
-                        <div class="text-xs font-bold text-white">Goodreads Sync</div>
-                        <div id="admin-gr-summary-text" class="text-[11px] text-slate-400 truncate">Indlæser status...</div>
-                    </div>
-                </div>
-                <span id="admin-gr-status-badge" class="text-[10px] bg-slate-800 text-slate-400 border border-slate-700 px-2.5 py-0.5 rounded-full font-mono shrink-0">Indlæser...</span>
-            </div>
-
-            <div id="admin-cp-summary-card" class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-3">
-                <div class="flex items-center gap-3 min-w-0">
-                    <span id="admin-cp-dot" class="w-2.5 h-2.5 rounded-full bg-slate-600 shrink-0"></span>
-                    <div class="min-w-0">
-                        <div class="text-xs font-bold text-white">CrossPoint Sync (Xteink X4 Pro)</div>
-                        <div id="admin-cp-summary-text" class="text-[11px] text-slate-400 truncate">Indlæser status...</div>
-                    </div>
-                </div>
-                <span id="admin-cp-status-badge" class="text-[10px] bg-slate-800 text-slate-400 border border-slate-700 px-2.5 py-0.5 rounded-full font-mono shrink-0">Indlæser...</span>
-            </div>
-        </div>
-
-        <!-- Config Grid: Goodreads + CrossPoint -->
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <!-- Goodreads Settings -->
-            <form autocomplete="off" onsubmit="return false;" class="bg-slate-950/60 p-5 rounded-xl border border-slate-800 space-y-4">
-                <div class="flex items-center justify-between">
-                    <h4 class="text-xs font-semibold text-emerald-300 uppercase tracking-wider">
-                        Goodreads-konto &amp; Match-regler
-                    </h4>
-                    <label class="inline-flex items-center gap-2 text-xs text-slate-200 font-semibold cursor-pointer select-none">
-                        <input type="checkbox" id="gr-enabled-checkbox" class="rounded border-slate-600 bg-slate-900 text-emerald-500">
-                        <span>Aktivér synk</span>
-                    </label>
-                </div>
-
-                <div class="space-y-2.5 text-xs">
-                    <div>
-                        <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
-                            <label class="block text-[11px] text-slate-400">Goodreads Cookie-header (eller indsæt hele <em>Copy as cURL</em>)</label>
-                            <a href="/api/v1/goodreads/extension.zip"
-                                class="text-[11px] text-emerald-300 hover:text-emerald-200 underline font-semibold">
-                                🧩 Hent 1-kliks Chrome/Edge-udvidelse (.zip)
-                            </a>
-                        </div>
-                        <textarea id="gr-cookie-input" rows="2" autocomplete="off"
-                            placeholder="Indsæt Cookie-header, output fra 1-kliks udvidelsen, eller Copy as cURL fra goodreads.com..."
-                            class="w-full px-3 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs font-mono text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-500"></textarea>
-                        <div id="gr-cookie-preview" class="text-[10px] text-slate-500 mt-1 font-mono"></div>
-                        <details class="mt-1.5 text-[11px] text-slate-400 bg-slate-900/60 border border-slate-800 rounded-lg px-3 py-2">
-                            <summary class="cursor-pointer text-slate-300 hover:text-emerald-300 select-none">
-                                Sådan henter du automatisk med 1 klik (hvorfor bookmarklet ikke virker)
-                            </summary>
-                            <div class="pt-2 space-y-1.5 leading-relaxed">
-                                <p>Goodreads gemmer login-nøglen som en beskyttet <code class="text-amber-300 font-mono">HttpOnly</code>-cookie, som en almindelig bookmarklet i adressefeltet ikke må læse.</p>
-                                <p><strong>Hurtigste vej (1 klik hver 30. dag):</strong> Hent udvidelsen ovenfor, pak den ud, åbn <code class="text-emerald-300 font-mono">chrome://extensions</code> → slå <em>Udviklertilstand</em> til → <em>Indlæs udpakket</em>. Klik på udvidelsens ikon mens du er på goodreads.com, så ligger den komplette Cookie-header i udklipsholderen klar til <kbd class="px-1 bg-slate-800 rounded">Ctrl+V</kbd>.</p>
-                                <p><strong>Alternativ uden udvidelse:</strong> Åbn DevTools (<kbd class="px-1 bg-slate-800 rounded">F12</kbd>) → <em>Network</em> → højreklik på et kald til <code class="text-slate-300 font-mono">goodreads.com</code> → <em>Copy → Copy as cURL</em> og indsæt hele kommandoen her — Ordpresse trækker automatisk cookien ud.</p>
-                            </div>
-                        </details>
-                    </div>
-                    <div class="grid grid-cols-3 gap-2">
-                        <div>
-                            <label class="block text-[10px] text-slate-400 mb-1">Start &ge; (%)</label>
-                            <input type="number" id="gr-start-pct" step="0.5" min="0" max="50" value="10"
-                                class="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 font-mono">
-                        </div>
-                        <div>
-                            <label class="block text-[10px] text-slate-400 mb-1">Færdig &ge; (%)</label>
-                            <input type="number" id="gr-finish-pct" step="0.5" min="80" max="100" value="98"
-                                class="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 font-mono">
-                        </div>
-                        <div>
-                            <label class="block text-[10px] text-slate-400 mb-1">Debounce (%)</label>
-                            <input type="number" id="gr-delta-pct" step="1" min="1" max="50" value="5"
-                                class="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 font-mono">
-                        </div>
-                    </div>
-                    <p class="text-[10px] text-slate-500 leading-relaxed">
-                        Smart auto-synk: Bøger på din <em>Want-to-Read</em> og læsning &ge; 5 min. i KOReader starter allerede ved 3 %.
-                    </p>
-                    <div>
-                        <label class="block text-[11px] text-slate-400 mb-1">Notifikations-webhook ved udløbet cookie (valgfri n8n/Pushover)</label>
-                        <div class="flex gap-2">
-                            <input type="url" id="gr-webhook-input" placeholder="https://..." autocomplete="off"
-                                class="flex-1 px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200 placeholder-slate-500">
-                            <button type="button" id="gr-webhook-test-btn"
-                                class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-semibold shrink-0 cursor-pointer">
-                                Test webhook
-                            </button>
-                        </div>
-                    </div>
-                </div>
-
-                <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <span id="gr-config-status" class="text-[11px] text-slate-400"></span>
-                    <div class="flex flex-wrap items-center gap-2">
-                        <button type="button" id="gr-wtr-refresh-btn"
-                            class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 rounded-lg text-xs font-semibold cursor-pointer">
-                            ↻ Hent Want-to-Read
-                        </button>
-                        <button type="button" id="gr-save-btn"
-                            class="px-3.5 py-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 rounded-lg text-xs font-semibold cursor-pointer">
-                            Gem &amp; Verificer
-                        </button>
-                    </div>
-                </div>
-            </form>
-
-            <!-- CrossPoint Sync Settings (Xteink X4 Pro) -->
-            <form autocomplete="off" onsubmit="return false;" class="bg-slate-950/60 p-5 rounded-xl border border-slate-800 space-y-4">
-                <div class="flex items-center justify-between">
-                    <h4 class="text-xs font-semibold text-blue-300 uppercase tracking-wider">
-                        CrossPoint Sync (Xteink X4 Pro)
-                    </h4>
-                    <label class="inline-flex items-center gap-2 text-xs text-slate-200 font-semibold cursor-pointer select-none">
-                        <input type="checkbox" id="cp-enabled-checkbox" class="rounded border-slate-600 bg-slate-900 text-blue-500">
-                        <span>Aktivér poller</span>
-                    </label>
-                </div>
-
-                <div class="space-y-2.5 text-xs">
-                    <div>
-                        <label class="block text-[11px] text-slate-400 mb-1">CrossPoint Sync Server URL</label>
-                        <input type="url" id="cp-url-input" value="https://sync.crosspointreader.com" autocomplete="off"
-                            class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200">
-                    </div>
-                    <div class="grid grid-cols-2 gap-2">
-                        <div>
-                            <label class="block text-[11px] text-slate-400 mb-1">Brugernavn (x-auth-user)</label>
-                            <input type="text" id="cp-username-input" placeholder="dit brugernavn" autocomplete="off" data-lpignore="true"
-                                class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200">
-                        </div>
-                        <div>
-                            <label class="block text-[11px] text-slate-400 mb-1">Adgangskode (MD5-hashes)</label>
-                            <input type="password" id="cp-password-input" placeholder="••••••••" autocomplete="new-password" data-lpignore="true"
-                                class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200">
-                            <div id="cp-key-hint" class="text-[10px] text-slate-500 mt-1"></div>
-                        </div>
-                    </div>
-                    <div class="grid grid-cols-2 gap-2 items-end">
-                        <div>
-                            <label class="block text-[10px] text-slate-400 mb-1">Polling-interval (sek.)</label>
-                            <input type="number" id="cp-poll-sec-input" min="30" max="86400" value="300"
-                                class="w-full px-2.5 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs font-mono text-slate-200">
-                        </div>
-                        <div id="cp-last-poll-info" class="text-[11px] text-slate-400 pb-1.5 truncate"></div>
-                    </div>
-                </div>
-
-                <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <span id="cp-config-status" class="text-[11px] text-slate-400"></span>
-                    <div class="flex flex-wrap items-center gap-2">
-                        <button type="button" id="cp-sync-now-btn"
-                            class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 rounded-lg text-xs font-semibold cursor-pointer">
-                            ↻ Hent fra CrossPoint nu
-                        </button>
-                        <button type="button" id="cp-save-btn"
-                            class="px-3.5 py-1.5 bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border border-blue-500/30 rounded-lg text-xs font-semibold cursor-pointer">
-                            Gem &amp; Test
-                        </button>
-                    </div>
-                </div>
-            </form>
-        </div>
-    </div>
-
-    <!-- AI Discovery & Smagsprofil Card -->
-    <div id="discovery-taste-admin-section"
-        class="bg-slate-900/80 rounded-2xl border border-slate-800 p-6 sm:p-8 shadow-xl space-y-6">
-        <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-4 gap-4">
-            <div class="flex items-center gap-3">
-                <div
-                    class="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 text-xl font-bold">
-                    ✨
-                </div>
-                <div>
-                    <h3 class="text-lg font-bold text-white tracking-tight">Smagsprofil &amp; AI-anbefalinger (Opdag)</h3>
-                    <p class="text-xs text-slate-400">
-                        Konfigurér OpenAI-kompatibel LLM, styr atomare smags-hypoteser, Beta-tidsvægtning (90 dage) og A/B-kalibrering.
-                    </p>
-                </div>
-            </div>
-            <div class="flex flex-wrap items-center gap-2">
-                <button type="button" id="disc-calibrate-btn"
-                    title="Genererer 3–5 korte A/B-bogpitches mod blinde vinkler i din smagsprofil. Dine valg finjusterer fremtidige anbefalinger."
-                    class="px-3.5 py-2 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded-xl text-xs font-semibold cursor-pointer">
-                    🎯 Kalibrér min smag (A/B)
-                </button>
-                <button type="button" id="disc-recompute-taste-btn"
-                    title="Kører en fuld genberegning af din smagsprofil ud fra op til 30 positive + 15 negative bøger, bekræftede/afviste hypoteser og de seneste 30 A/B-svar."
-                    class="px-3.5 py-2 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-xl text-xs font-semibold cursor-pointer">
-                    ↻ Genberegn smagsprofil
-                </button>
-            </div>
-        </div>
-
-        <!-- Collapsible Smagsprofil -->
-        <details open class="bg-slate-950/60 border border-slate-800 rounded-xl p-5 space-y-4">
-            <summary class="cursor-pointer flex flex-wrap items-center justify-between gap-2 text-xs font-bold uppercase tracking-wider text-amber-300 select-none">
-                <span>Min komprimerede smagsprofil</span>
-                <label class="inline-flex items-center gap-2 normal-case font-semibold text-slate-200 cursor-pointer" onclick="event.stopPropagation();"
-                    title="Vægter din kerne-smag 75–80 % (5★ forbliver altid anker) og de seneste 90 dages læsning 20–25 % med anti-støj-regel. Genberegner profilen automatisk.">
-                    <input type="checkbox" id="disc-time-decay-toggle" class="rounded border-slate-600 bg-slate-900 text-amber-500">
-                    <span>Tidsvægtning (Beta · 90 dage)</span>
-                </label>
-            </summary>
-            <div class="pt-3 space-y-4 text-xs">
-                <div id="disc-signal-counts" class="flex flex-wrap gap-2"></div>
-                <div id="disc-taste-core-summary"
-                    class="bg-slate-900/70 border border-slate-800 rounded-xl p-4 text-slate-300 leading-relaxed whitespace-pre-line">
-                    Endnu ingen syntetiseret smagsprofil. Synk signaler fra Goodreads og tryk "Genberegn smagsprofil".
-                </div>
-                <div class="space-y-2">
-                    <div class="flex items-center justify-between">
-                        <h4 class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Atomare hypoteser</h4>
-                        <span id="disc-taste-status" class="text-[11px] text-slate-400"></span>
-                    </div>
-                    <div id="disc-hypotheses-list" class="space-y-2"></div>
-                </div>
-            </div>
-        </details>
-
-        <!-- LLM & External Metadata Config -->
-        <form id="disc-config-form" autocomplete="off" class="bg-slate-950/60 p-5 rounded-xl border border-slate-800 space-y-4 text-xs">
-            <h4 class="text-xs font-semibold text-emerald-300 uppercase tracking-wider">LLM &amp; Metadata-konfiguration</h4>
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div>
-                    <label class="block text-[11px] text-slate-400 mb-1">OpenAI-kompatibel Base URL</label>
-                    <input type="url" id="disc-llm-base-url" placeholder="https://api.openai.com/v1"
-                        title="OpenAI-kompatibelt API-endpoint, f.eks. Google Gemini (https://generativelanguage.googleapis.com/v1beta/openai), OpenAI, OpenRouter eller lokal Ollama."
-                        class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg font-mono text-slate-200">
-                </div>
-                <div>
-                    <label class="block text-[11px] text-slate-400 mb-1">Model</label>
-                    <input type="text" id="disc-llm-model" placeholder="gpt-4o-mini"
-                        title="Modelnavn hos din valgte udbyder, f.eks. gemini-flash-latest, gemini-3.8-flash eller gpt-4o-mini."
-                        class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg font-mono text-slate-200">
-                </div>
-                <div>
-                    <div class="flex items-center justify-between mb-1">
-                        <label class="block text-[11px] text-slate-400">LLM API-nøgle (valgfri — ellers metadata-tilstand)</label>
-                        <button type="button" id="disc-clear-llm-key-btn"
-                            title="Fjerner gemt LLM-nøgle og skifter Opdag til metadata-tilstand uden AI-kald."
-                            class="text-[10px] text-slate-400 hover:text-red-300 underline cursor-pointer">Ryd nøgle</button>
-                    </div>
-                    <input type="password" id="disc-llm-api-key" placeholder="sk-..." autocomplete="new-password"
-                        title="Din personlige LLM API-nøgle (gemmes lokalt i SQLite). Uden nøgle kører Opdag i metadata-tilstand."
-                        class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg font-mono text-slate-200">
-                    <div id="disc-llm-key-hint" class="text-[10px] text-slate-500 mt-1 font-mono"></div>
-                </div>
-                <div>
-                    <div class="flex items-center justify-between mb-1">
-                        <label class="block text-[11px] text-slate-400">Hardcover API-token (valgfri)</label>
-                        <button type="button" id="disc-clear-hc-key-btn"
-                            title="Fjerner gemt Hardcover-token og deaktiverer Hardcover-opslag."
-                            class="text-[10px] text-slate-400 hover:text-red-300 underline cursor-pointer">Ryd token</button>
-                    </div>
-                    <input type="password" id="disc-hardcover-token" placeholder="valgfri token" autocomplete="new-password"
-                        title="Valgfri gratis token fra hardcover.app/account/api — giver ekstra stemninger (moods), tags og backup-verifikation af nyere bøger."
-                        class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg font-mono text-slate-200">
-                    <div id="disc-hc-key-hint" class="text-[10px] text-slate-500 mt-1 font-mono"></div>
-                </div>
-                <div>
-                    <label class="block text-[11px] text-slate-400 mb-1">Blokerede forfattere (komma-separeret)</label>
-                    <input type="text" id="disc-blocked-authors" placeholder="fx Forfatter A, Forfatter B"
-                        title="Forfattere der altid skjules i Til dig, Min TBR og Bog-Jagter (komma-separeret)."
-                        class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-slate-200">
-                </div>
-                <div>
-                    <label class="block text-[11px] text-slate-400 mb-1">Blokerede genrer/tags (komma-separeret)</label>
-                    <input type="text" id="disc-blocked-genres" placeholder="fx romance, ya"
-                        title="Genrer/tags der altid filtreres fra i alle Opdag-feeds (komma-separeret)."
-                        class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-slate-200">
-                </div>
-            </div>
-            <div class="flex items-center justify-between gap-2 pt-1">
-                <span id="disc-config-status" class="text-[11px] text-slate-400"></span>
-                <button type="submit"
-                    class="px-4 py-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 rounded-lg font-semibold cursor-pointer">
-                    Gem AI-konfiguration
-                </button>
-            </div>
-        </form>
-
-        <!-- Implicit DNF Signals Override Section -->
-        <details class="bg-slate-950/60 border border-slate-800 rounded-xl p-5 text-xs">
-            <summary class="cursor-pointer font-bold uppercase tracking-wider text-orange-300 select-none">
-                Registrerede DNF-signaler (CrossPoint / KOReader)
-            </summary>
-            <div class="pt-3 space-y-2">
-                <p class="text-[11px] text-slate-400">
-                    Bøger stoppet ved 15–35 % uden fremgang i &ge; 60 dage registreres automatisk som DNF. Tilsidesæt hvis du blot holder en pause.
-                </p>
-                <div id="disc-dnf-list" class="space-y-2">
-                    <div class="text-slate-500 italic">Ingen implicit DNF-signaler registreret endnu.</div>
-                </div>
-            </div>
-        </details>
-    </div>
-
-    <!-- Modal: A/B Smagskalibrering -->
-    <div id="discovery-calibration-modal"
-        class="hidden fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-        <div class="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl max-h-[85vh] overflow-y-auto p-6 shadow-2xl space-y-4">
-            <div class="flex items-center justify-between border-b border-slate-800 pb-3">
-                <div>
-                    <h4 class="text-base font-bold text-white">🎯 Kalibrér min smag (A/B)</h4>
-                    <p class="text-[11px] text-slate-400">Vælg hvilken kort bog-pitch der tiltaler dig mest på hver litterær akse.</p>
-                </div>
-                <button type="button" id="disc-cal-close-btn" class="text-slate-400 hover:text-white text-lg px-2 cursor-pointer">✕</button>
-            </div>
-            <div id="disc-cal-cards" class="space-y-4 text-xs"></div>
-            <div id="disc-cal-status" class="text-[11px] text-slate-400"></div>
-            <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
-                <button type="button" id="disc-cal-cancel-btn"
-                    class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold cursor-pointer">
-                    Luk
-                </button>
-                <button type="button" id="disc-cal-submit-btn"
-                    class="px-4 py-2 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold rounded-xl text-xs cursor-pointer">
-                    Gem svar &amp; opdatér smag
-                </button>
-            </div>
-        </div>
-    </div>
-
-    <!-- Mandatory Legal Attribution Block -->
-    <div class="bg-slate-900/60 rounded-2xl border border-slate-800 p-6 sm:p-8 text-xs text-slate-400 space-y-4">
-        <h4 class="font-bold text-slate-200 text-sm flex items-center gap-2">
-            <span>📜</span> <span>Lovpligtig kreditering og kildelicenser</span>
-        </h4>
-        <div class="space-y-3">
-            <div>
-                <p class="font-semibold text-slate-300">1. Det Danske Sprog- og Litteraturselskab (DSL):</p>
-                <p class="mt-0.5">
-                    Data fra <strong>Ordbog over det danske Sprog (ODS)</strong> samt <strong>ODS
-                        fuldformsleksikon</strong> (udarbejdet af Thomas Troelsgård, DSL) benyttes i
-                    overensstemmelse med <a href="https://korpus.dsl.dk/resources/licences/dsl-open.html"
-                        target="_blank" class="text-amber-400 hover:underline">DSL's åbne sprogressourcer</a>. Besøg
-                    <a href="https://dsl.dk" target="_blank" class="text-amber-400 hover:underline">dsl.dk</a> og <a
-                        href="https://ordnet.dk/ods" target="_blank"
-                        class="text-amber-400 hover:underline">ordnet.dk/ods</a>.
-                </p>
-                <p class="mt-1 text-slate-500 italic">
-                    <em>Henstilling:</em> DSL krediteres i overensstemmelse med licensen. DSL støtter eller
-                    godkender ikke dette tredjepartsværktøj eller dets anvendelse.
-                </p>
-            </div>
-            <div>
-                <p class="font-semibold text-slate-300">2. Det Centrale Ordregister (COR &amp; COR-SEM):</p>
-                <p class="mt-0.5">
-                    Udviklet og udgivet af <strong>Det Danske Sprog- og Litteraturselskab (DSL)</strong> og
-                    <strong>Center for Sprogteknologi (CST, Københavns Universitet)</strong>. Distribueret via <a
-                        href="https://ordregister.dk" target="_blank"
-                        class="text-amber-400 hover:underline">ordregister.dk</a> under <a
-                        href="https://creativecommons.org/publicdomain/zero/1.0/" target="_blank"
-                        class="text-amber-400 hover:underline"><strong>Creative Commons CC0 1.0 Universal (Public
-                            Domain Dedication)</strong></a>.
-                </p>
-            </div>
-            <div>
-                <p class="font-semibold text-slate-300">3. Det Norske Akademi for Språk og Litteratur (NAOB) &amp;
-                    Public Domain-kilder:</p>
-                <p class="mt-0.5">
-                    Supplerende referencer for fælles dansk-norske og nordiske 1800-talstermer fra <a
-                        href="https://naob.no" target="_blank" class="text-amber-400 hover:underline">naob.no</a>,
-                    Chr. Molbechs <em>Dansk Ordbog</em> (1859) og <em>Salmonsens Konversationsleksikon</em> (2.
-                    udg., Project Runeberg).
-                </p>
-            </div>
-        </div>
-        <p class="text-slate-500 italic pt-1 border-t border-slate-800/80">
-            Ansvarsfraskrivelse: Den Danske Ordpresse er et uafhængigt projekt og er hverken sponsoreret, støttet
-            eller godkendt af Det Danske Sprog- og Litteraturselskab (DSL) eller Københavns Universitet.
+    <div class="pb-3 border-b border-[#2C2823] space-y-1">
+        <h1 class="font-serif-title text-2xl sm:text-3xl font-semibold tracking-tight text-[#EFECE6]">
+            Opsætning
+        </h1>
+        <p class="text-xs sm:text-[13px] text-[#9E978D]">
+            Integrationer, AI-nøgler, e-læsere, plugins og systemstatus samlet ét sted.
         </p>
     </div>
 
-</div>
+    <div class="grid grid-cols-1 lg:grid-cols-[216px_1fr] gap-6 items-start">
+        <!-- Left Rail on desktop / scrollable pills on mobile -->
+        <nav class="flex lg:flex-col gap-1.5 overflow-x-auto no-scrollbar snap-pills pb-1 lg:pb-0 lg:sticky lg:top-28"
+            aria-label="Opsætningsmenu">
+            <button type="button" data-subtab-group="settings" data-subtab="integrations" aria-selected="true"
+                class="settings-nav-btn active px-3 py-2 rounded-xl text-xs font-medium text-left whitespace-nowrap cursor-pointer flex items-center gap-2 shrink-0">
+                <span>🔗</span>
+                <span>Integrationer &amp; AI</span>
+                <span id="settings-integrations-dot" class="hidden ml-auto w-1.5 h-1.5 rounded-full bg-red-400"></span>
+            </button>
+            <button type="button" data-subtab-group="settings" data-subtab="devices" aria-selected="false"
+                class="settings-nav-btn px-3 py-2 rounded-xl text-xs font-medium text-left whitespace-nowrap cursor-pointer flex items-center gap-2 shrink-0">
+                <span>🔌</span>
+                <span>Enheder &amp; Nøgler</span>
+            </button>
+            <button type="button" data-subtab-group="settings" data-subtab="plugins" aria-selected="false"
+                class="settings-nav-btn px-3 py-2 rounded-xl text-xs font-medium text-left whitespace-nowrap cursor-pointer flex items-center gap-2 shrink-0">
+                <span>📦</span>
+                <span>KOReader Plugins</span>
+            </button>
+            <button type="button" data-subtab-group="settings" data-subtab="system" aria-selected="false"
+                class="settings-nav-btn px-3 py-2 rounded-xl text-xs font-medium text-left whitespace-nowrap cursor-pointer flex items-center gap-2 shrink-0">
+                <span>🛠️</span>
+                <span>System &amp; Sikkerhed</span>
+            </button>
+        </nav>
 
+        <!-- Right Content Pane -->
+        <div class="min-w-0 space-y-6">
+
+            <!-- SUB-PANEL 1: Integrationer & AI (Goodreads + CrossPoint + LLM + Hardcover) -->
+            <div class="subtab-panel space-y-6" data-subtab-group="settings" data-subtab-panel="integrations">
+
+                <!-- Goodreads & CrossPoint Sync Settings -->
+                <div id="goodreads-crosspoint-settings-section" class="surface-card rounded-2xl p-5 sm:p-6 space-y-5">
+                    <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-[#2C2823] pb-3.5 gap-3">
+                        <div>
+                            <h2 class="text-base font-semibold text-[#EFECE6]">Goodreads &amp; CrossPoint Sync</h2>
+                            <p class="text-xs text-[#9E978D] mt-0.5">
+                                Synkronisér start-/slutdatoer og læseprocent fra CrossPoint (Xteink X4 Pro) og KOReader.
+                            </p>
+                        </div>
+                        <button type="button" data-tab-switch="tab-archive" data-subtab="sync"
+                            class="px-3 py-1.5 bg-[#221F1B] border border-[#2C2823] text-[#CFC9BF] rounded-lg text-xs font-medium cursor-pointer tap-feedback shrink-0">
+                            Se aktive bøger
+                        </button>
+                    </div>
+
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div id="admin-gr-summary-card" class="p-3.5 rounded-xl hairline-box flex items-center justify-between gap-3">
+                            <div class="flex items-center gap-2.5 min-w-0">
+                                <span id="admin-gr-dot" class="w-2.5 h-2.5 rounded-full bg-[#504940] shrink-0"></span>
+                                <div class="min-w-0">
+                                    <div class="text-xs font-semibold text-[#EFECE6]">Goodreads</div>
+                                    <div id="admin-gr-summary-text" class="text-[11px] text-[#9E978D] truncate">Indlæser...</div>
+                                </div>
+                            </div>
+                            <span id="admin-gr-status-badge" class="text-[10px] bg-[#221F1B] text-[#9E978D] border border-[#2C2823] px-2 py-0.5 rounded-full shrink-0">...</span>
+                        </div>
+                        <div id="admin-cp-summary-card" class="p-3.5 rounded-xl hairline-box flex items-center justify-between gap-3">
+                            <div class="flex items-center gap-2.5 min-w-0">
+                                <span id="admin-cp-dot" class="w-2.5 h-2.5 rounded-full bg-[#504940] shrink-0"></span>
+                                <div class="min-w-0">
+                                    <div class="text-xs font-semibold text-[#EFECE6]">CrossPoint Sync</div>
+                                    <div id="admin-cp-summary-text" class="text-[11px] text-[#9E978D] truncate">Indlæser...</div>
+                                </div>
+                            </div>
+                            <span id="admin-cp-status-badge" class="text-[10px] bg-[#221F1B] text-[#9E978D] border border-[#2C2823] px-2 py-0.5 rounded-full shrink-0">...</span>
+                        </div>
+                    </div>
+
+                    <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                        <!-- Goodreads Form -->
+                        <form autocomplete="off" onsubmit="return false;" class="hairline-box p-4 rounded-xl space-y-3.5">
+                            <div class="flex items-center justify-between">
+                                <h3 class="text-xs font-semibold text-[#EFECE6]">Goodreads-konto</h3>
+                                <label class="inline-flex items-center gap-2 text-xs text-[#CFC9BF] cursor-pointer">
+                                    <input type="checkbox" id="gr-enabled-checkbox" class="rounded border-[#3C362E] bg-[#12110F] accent-[#6BA384]">
+                                    <span>Aktivér synk</span>
+                                </label>
+                            </div>
+                            <div class="space-y-2.5 text-xs">
+                                <div>
+                                    <div class="flex flex-wrap items-center justify-between gap-2 mb-1">
+                                        <label for="gr-cookie-input" class="text-[11px] text-[#9E978D]">Cookie-header (eller Copy as cURL)</label>
+                                        <a href="/api/v1/goodreads/extension.zip" class="text-[11px] text-[#8DC3A5] underline">Hent 1-kliks udvidelse (.zip)</a>
+                                    </div>
+                                    <textarea id="gr-cookie-input" rows="2" autocomplete="off"
+                                        placeholder="Indsæt Cookie-header eller Copy as cURL fra goodreads.com..."
+                                        class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-xl text-xs font-mono text-[#EFECE6] placeholder-[#6E675F] focus:outline-none focus:border-[#6E9BC0]"></textarea>
+                                    <div id="gr-cookie-preview" class="text-[10px] text-[#7D766D] mt-1 font-mono"></div>
+                                    <details class="mt-1.5 text-[11px] text-[#9E978D] bg-[#12110F]/60 border border-[#2C2823] rounded-lg px-3 py-2">
+                                        <summary class="cursor-pointer text-[#CFC9BF] select-none">Sådan henter du cookien med 1 klik</summary>
+                                        <div class="pt-2 space-y-1.5 leading-relaxed">
+                                            <p>Goodreads beskytter login-nøglen som en <code class="font-mono text-[#D4A359]">HttpOnly</code>-cookie.</p>
+                                            <p>Pak udvidelsen ud, åbn <code class="font-mono text-[#8DC3A5]">chrome://extensions</code> → slå <em>Udviklertilstand</em> til → <em>Indlæs udpakket</em>. Klik ikonet på goodreads.com og indsæt her.</p>
+                                        </div>
+                                    </details>
+                                </div>
+                                <div class="grid grid-cols-3 gap-2">
+                                    <div>
+                                        <label for="gr-start-pct" class="block text-[10px] text-[#9E978D] mb-1">Start ≥ (%)</label>
+                                        <input type="number" id="gr-start-pct" inputmode="decimal" step="0.5" min="0" max="50" value="10"
+                                            class="w-full px-2.5 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs text-[#EFECE6]">
+                                    </div>
+                                    <div>
+                                        <label for="gr-finish-pct" class="block text-[10px] text-[#9E978D] mb-1">Færdig ≥ (%)</label>
+                                        <input type="number" id="gr-finish-pct" inputmode="decimal" step="0.5" min="80" max="100" value="98"
+                                            class="w-full px-2.5 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs text-[#EFECE6]">
+                                    </div>
+                                    <div>
+                                        <label for="gr-delta-pct" class="block text-[10px] text-[#9E978D] mb-1" data-tip="Mindste ændring i procent før der sendes en ny opdatering til Goodreads.">Mindste trin (%)</label>
+                                        <input type="number" id="gr-delta-pct" inputmode="numeric" step="1" min="1" max="50" value="5"
+                                            class="w-full px-2.5 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs text-[#EFECE6]">
+                                    </div>
+                                </div>
+                                <div>
+                                    <label for="gr-webhook-input" class="block text-[11px] text-[#9E978D] mb-1">Notifikation ved udløbet cookie (valgfri webhook)</label>
+                                    <div class="flex gap-2">
+                                        <input type="url" id="gr-webhook-input" placeholder="https://..." autocomplete="off"
+                                            class="flex-1 min-w-0 px-3 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs text-[#EFECE6] placeholder-[#6E675F]">
+                                        <button type="button" id="gr-webhook-test-btn"
+                                            class="px-3 py-1.5 bg-[#221F1B] border border-[#2C2823] text-[#CFC9BF] rounded-lg text-xs font-medium shrink-0 cursor-pointer tap-feedback">
+                                            Test
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                <span id="gr-config-status" class="text-[11px] text-[#9E978D]"></span>
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <button type="button" id="gr-wtr-refresh-btn"
+                                        class="px-3 py-1.5 bg-[#221F1B] border border-[#2C2823] text-[#D4A359] rounded-lg text-xs font-medium cursor-pointer tap-feedback">
+                                        ↻ Want-to-Read
+                                    </button>
+                                    <button type="button" id="gr-save-btn"
+                                        class="px-3.5 py-1.5 domain-primary-btn rounded-lg text-xs font-semibold cursor-pointer">
+                                        Gem og verificér
+                                    </button>
+                                </div>
+                            </div>
+                        </form>
+
+                        <!-- CrossPoint Form -->
+                        <form autocomplete="off" onsubmit="return false;" class="hairline-box p-4 rounded-xl space-y-3.5">
+                            <div class="flex items-center justify-between">
+                                <h3 class="text-xs font-semibold text-[#EFECE6]">CrossPoint Sync (Xteink X4 Pro)</h3>
+                                <label class="inline-flex items-center gap-2 text-xs text-[#CFC9BF] cursor-pointer">
+                                    <input type="checkbox" id="cp-enabled-checkbox" class="rounded border-[#3C362E] bg-[#12110F] accent-[#6E9BC0]">
+                                    <span>Aktivér poller</span>
+                                </label>
+                            </div>
+                            <div class="space-y-2.5 text-xs">
+                                <div>
+                                    <label for="cp-url-input" class="block text-[11px] text-[#9E978D] mb-1">Server-adresse</label>
+                                    <input type="url" id="cp-url-input" value="https://sync.crosspointreader.com" autocomplete="off"
+                                        class="w-full px-3 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs font-mono text-[#EFECE6]">
+                                </div>
+                                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    <div>
+                                        <label for="cp-username-input" class="block text-[11px] text-[#9E978D] mb-1">Brugernavn</label>
+                                        <input type="text" id="cp-username-input" placeholder="dit brugernavn" autocomplete="off" autocapitalize="none" autocorrect="off" data-lpignore="true"
+                                            class="w-full px-3 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs text-[#EFECE6]">
+                                    </div>
+                                    <div>
+                                        <label for="cp-password-input" class="block text-[11px] text-[#9E978D] mb-1">Adgangskode</label>
+                                        <input type="password" id="cp-password-input" placeholder="••••••••" autocomplete="new-password" data-lpignore="true"
+                                            class="w-full px-3 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs text-[#EFECE6]">
+                                        <div id="cp-key-hint" class="text-[10px] text-[#7D766D] mt-1"></div>
+                                    </div>
+                                </div>
+                                <div class="grid grid-cols-2 gap-2 items-end">
+                                    <div>
+                                        <label for="cp-poll-sec-input" class="block text-[10px] text-[#9E978D] mb-1">Interval (sek.)</label>
+                                        <input type="number" id="cp-poll-sec-input" inputmode="numeric" min="30" max="86400" value="300"
+                                            class="w-full px-2.5 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs text-[#EFECE6]">
+                                    </div>
+                                    <div id="cp-last-poll-info" class="text-[11px] text-[#9E978D] pb-1.5 truncate"></div>
+                                </div>
+                            </div>
+                            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                                <span id="cp-config-status" class="text-[11px] text-[#9E978D]"></span>
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <button type="button" id="cp-sync-now-btn"
+                                        class="px-3 py-1.5 bg-[#221F1B] border border-[#2C2823] text-[#CFC9BF] rounded-lg text-xs font-medium cursor-pointer tap-feedback">
+                                        ↻ Hent nu
+                                    </button>
+                                    <button type="button" id="cp-save-btn"
+                                        class="px-3.5 py-1.5 domain-primary-btn rounded-lg text-xs font-semibold cursor-pointer">
+                                        Gem og test
+                                    </button>
+                                </div>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+
+                <!-- AI / LLM & Metadata Configuration -->
+                <form id="disc-config-form" autocomplete="off" class="surface-card rounded-2xl p-5 sm:p-6 space-y-4 text-xs">
+                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#2C2823] pb-3.5">
+                        <div>
+                            <h2 class="text-base font-semibold text-[#EFECE6]">AI &amp; metadata til Opdag</h2>
+                            <p class="text-xs text-[#9E978D] mt-0.5">
+                                Konfigurér OpenAI-kompatibel udbyder (f.eks. Google Gemini), valgfri Hardcover-token og faste filtre.
+                            </p>
+                        </div>
+                        <button type="button" data-tab-switch="tab-discovery" data-subtab="taste"
+                            class="px-3 py-1.5 bg-[#221F1B] border border-[#2C2823] text-[#D4A359] rounded-lg text-xs font-medium cursor-pointer tap-feedback shrink-0">
+                            🧠 Åbn Min smag &amp; A/B
+                        </button>
+                    </div>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                        <div>
+                            <label for="disc-llm-base-url" class="block text-[11px] text-[#9E978D] mb-1">OpenAI-kompatibel Base URL</label>
+                            <input type="url" id="disc-llm-base-url" placeholder="https://generativelanguage.googleapis.com/v1beta/openai"
+                                data-tip="Google Gemini: https://generativelanguage.googleapis.com/v1beta/openai — eller OpenAI / OpenRouter / lokal Ollama."
+                                class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-lg font-mono text-[#EFECE6] focus:outline-none focus:border-[#6E9BC0]">
+                        </div>
+                        <div>
+                            <label for="disc-llm-model" class="block text-[11px] text-[#9E978D] mb-1">Model</label>
+                            <input type="text" id="disc-llm-model" placeholder="gemini-flash-latest" autocapitalize="none" autocorrect="off"
+                                data-tip="Modelnavn hos udbyderen, f.eks. gemini-flash-latest, gemini-3.8-flash eller gpt-4o-mini."
+                                class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-lg font-mono text-[#EFECE6] focus:outline-none focus:border-[#6E9BC0]">
+                        </div>
+                        <div>
+                            <div class="flex items-center justify-between mb-1">
+                                <label for="disc-llm-api-key" class="text-[11px] text-[#9E978D]">LLM API-nøgle (valgfri)</label>
+                                <button type="button" id="disc-clear-llm-key-btn"
+                                    data-tip="Fjerner gemt LLM-nøgle og skifter Opdag til metadata-tilstand."
+                                    class="text-[10px] text-[#9E978D] underline cursor-pointer">Ryd nøgle</button>
+                            </div>
+                            <input type="password" id="disc-llm-api-key" placeholder="sk-... / AIza..." autocomplete="new-password"
+                                data-tip="Gemmes lokalt i SQLite. Uden nøgle kører Opdag på metadata alene."
+                                class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-lg font-mono text-[#EFECE6] focus:outline-none focus:border-[#6E9BC0]">
+                            <div id="disc-llm-key-hint" class="text-[10px] text-[#7D766D] mt-1 font-mono"></div>
+                        </div>
+                        <div>
+                            <div class="flex items-center justify-between mb-1">
+                                <label for="disc-hardcover-token" class="text-[11px] text-[#9E978D]">Hardcover API-token (valgfri)</label>
+                                <button type="button" id="disc-clear-hc-key-btn"
+                                    data-tip="Fjerner gemt Hardcover-token og deaktiverer Hardcover-opslag."
+                                    class="text-[10px] text-[#9E978D] underline cursor-pointer">Ryd token</button>
+                            </div>
+                            <input type="password" id="disc-hardcover-token" placeholder="valgfri token fra hardcover.app" autocomplete="new-password"
+                                data-tip="Gratis token fra hardcover.app/account/api — giver ekstra stemninger (moods), tags og backup-verifikation."
+                                class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-lg font-mono text-[#EFECE6] focus:outline-none focus:border-[#6E9BC0]">
+                            <div id="disc-hc-key-hint" class="text-[10px] text-[#7D766D] mt-1 font-mono"></div>
+                        </div>
+                        <div>
+                            <label for="disc-blocked-authors" class="block text-[11px] text-[#9E978D] mb-1">Blokerede forfattere (komma-separeret)</label>
+                            <input type="text" id="disc-blocked-authors" placeholder="fx Forfatter A, Forfatter B"
+                                data-tip="Skjules altid i Til dig, Min TBR og Bog-Jagter."
+                                class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-lg text-[#EFECE6] focus:outline-none focus:border-[#6E9BC0]">
+                        </div>
+                        <div>
+                            <label for="disc-blocked-genres" class="block text-[11px] text-[#9E978D] mb-1">Blokerede genrer eller tags (komma-separeret)</label>
+                            <input type="text" id="disc-blocked-genres" placeholder="fx romance, ya"
+                                data-tip="Filtreres altid fra i alle Opdag-feeds."
+                                class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-lg text-[#EFECE6] focus:outline-none focus:border-[#6E9BC0]">
+                        </div>
+                    </div>
+                    <div class="flex items-center justify-between gap-2 pt-2 border-t border-[#2C2823]">
+                        <span id="disc-config-status" class="text-[11px] text-[#9E978D]"></span>
+                        <button type="submit"
+                            class="px-4 py-2 domain-primary-btn rounded-xl font-semibold cursor-pointer">
+                            Gem AI-indstillinger
+                        </button>
+                    </div>
+                </form>
+            </div>
+
+            <!-- SUB-PANEL 2: Enheder & Nøgler -->
+            <div class="subtab-panel hidden" data-subtab-group="settings" data-subtab-panel="devices">
+                {% include "tabs/tab_devices.html" %}
+            </div>
+
+            <!-- SUB-PANEL 3: KOReader Plugins & Spejlstatus -->
+            <div class="subtab-panel hidden" data-subtab-group="settings" data-subtab-panel="plugins">
+                {% include "tabs/tab_store.html" %}
+            </div>
+
+            <!-- SUB-PANEL 4: System & Sikkerhed -->
+            <div class="subtab-panel hidden space-y-5" data-subtab-group="settings" data-subtab-panel="system">
+                <div class="surface-card rounded-2xl p-5 sm:p-6 space-y-5">
+                    <div class="border-b border-[#2C2823] pb-3.5">
+                        <h2 class="text-base font-semibold text-[#EFECE6]">Systemstatus &amp; sikkerhed</h2>
+                        <p class="text-xs text-[#9E978D] mt-0.5">Oversigt over databaser, version og lokal adgangskontrol.</p>
+                    </div>
+
+                    <div id="admin-stats-container" class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                        <div class="hairline-box p-4 rounded-xl space-y-1">
+                            <div class="text-xs text-[#9E978D]">Serverversion</div>
+                            <div class="text-base font-semibold text-[#EFECE6]">v{{ version }}</div>
+                            <div class="text-[11px] text-[#7D766D]">FastAPI + StarDict v2.4.2</div>
+                        </div>
+                        <div class="hairline-box p-4 rounded-xl space-y-1">
+                            <div class="text-xs text-[#9E978D]">Datasæt-database</div>
+                            <div id="stat-datasets-size" class="text-base font-semibold text-[#8DC3A5]">Indlæser...</div>
+                            <div class="text-[11px] text-[#7D766D]">COR, ODS og NAOB</div>
+                        </div>
+                        <div class="hairline-box p-4 rounded-xl space-y-1">
+                            <div class="text-xs text-[#9E978D]">Cache-database</div>
+                            <div id="stat-cache-size" class="text-base font-semibold text-[#6E9BC0]">Indlæser...</div>
+                            <div class="text-[11px] text-[#7D766D]">Bøger, signaler og opslag</div>
+                        </div>
+                    </div>
+
+                    <div class="hairline-box p-4 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                        <div>
+                            <h3 class="text-xs font-semibold text-[#EFECE6]">Administrator-adgangskode</h3>
+                            <p class="text-[11px] text-[#9E978D] mt-0.5">Skift adgangskoden for det lokale netværk.</p>
+                        </div>
+                        <button type="button" onclick="togglePasswordModal(true)"
+                            class="px-4 py-2 domain-primary-btn font-semibold rounded-xl text-xs cursor-pointer">
+                            Skift adgangskode
+                        </button>
+                    </div>
+
+                    <!-- Legal Attribution folded cleanly -->
+                    <details class="hairline-box rounded-xl p-4 text-xs text-[#9E978D]">
+                        <summary class="cursor-pointer font-medium text-[#CFC9BF] select-none">
+                            Lovpligtig kreditering og kildelicenser (DSL, COR, NAOB)
+                        </summary>
+                        <div class="pt-3 space-y-3 leading-relaxed text-[11px]">
+                            <p><strong class="text-[#EFECE6]">1. DSL (ODS):</strong> Data fra <em>Ordbog over det danske Sprog</em> samt ODS fuldformsleksikon benyttes under <a href="https://korpus.dsl.dk/resources/licences/dsl-open.html" target="_blank" class="text-[#6E9BC0] underline">DSL's åbne sprogressourcer</a>.</p>
+                            <p><strong class="text-[#EFECE6]">2. Det Centrale Ordregister (COR):</strong> Distribueret af DSL og CST (KU) under <a href="https://creativecommons.org/publicdomain/zero/1.0/" target="_blank" class="text-[#6E9BC0] underline">Creative Commons CC0 1.0</a>.</p>
+                            <p><strong class="text-[#EFECE6]">3. NAOB &amp; Public Domain:</strong> Supplerende referencer fra <a href="https://naob.no" target="_blank" class="text-[#6E9BC0] underline">naob.no</a>, Molbechs <em>Dansk Ordbog</em> (1859) og <em>Salmonsens Konversationsleksikon</em>.</p>
+                            <p class="italic text-[#7D766D]">Den Danske Ordpresse er et uafhængigt projekt og er ikke sponsoreret eller godkendt af DSL eller Københavns Universitet.</p>
+                        </div>
+                    </details>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>

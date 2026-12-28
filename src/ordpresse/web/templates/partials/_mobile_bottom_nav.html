@@ -1,0 +1,30 @@
+<!-- Native Mobile Bottom Tab Bar (< 640px) -->
+<nav class="sm:hidden fixed bottom-0 inset-x-0 z-40 mobile-bottom-nav backdrop-blur" aria-label="Mobilnavigation" role="tablist">
+    <div class="grid grid-cols-5">
+        <button type="button" role="tab" data-target="tab-discovery" aria-selected="true" aria-controls="tab-discovery"
+            class="bottom-tab-btn active flex flex-col items-center justify-center gap-0.5 py-1.5 text-[10px] font-medium cursor-pointer">
+            <span class="text-base leading-none">✨</span>
+            <span>Opdag</span>
+        </button>
+        <button type="button" role="tab" data-target="tab-search" aria-selected="false" aria-controls="tab-search"
+            class="bottom-tab-btn flex flex-col items-center justify-center gap-0.5 py-1.5 text-[10px] font-medium cursor-pointer">
+            <span class="text-base leading-none">🔍</span>
+            <span>Søg</span>
+        </button>
+        <button type="button" role="tab" data-target="tab-archive" aria-selected="false" aria-controls="tab-archive"
+            class="bottom-tab-btn flex flex-col items-center justify-center gap-0.5 py-1.5 text-[10px] font-medium cursor-pointer">
+            <span class="text-base leading-none">📚</span>
+            <span>Bibliotek</span>
+        </button>
+        <button type="button" role="tab" data-target="tab-dictionary" aria-selected="false" aria-controls="tab-dictionary"
+            class="bottom-tab-btn flex flex-col items-center justify-center gap-0.5 py-1.5 text-[10px] font-medium cursor-pointer">
+            <span class="text-base leading-none">📖</span>
+            <span>Ordbog</span>
+        </button>
+        <button type="button" role="tab" data-target="tab-admin" aria-selected="false" aria-controls="tab-admin"
+            class="bottom-tab-btn flex flex-col items-center justify-center gap-0.5 py-1.5 text-[10px] font-medium cursor-pointer relative">
+            <span class="text-base leading-none relative">⚙️<span id="mobile-settings-alert-dot" class="hidden absolute -top-0.5 -right-1 w-1.5 h-1.5 rounded-full bg-red-400"></span></span>
+            <span>Opsætning</span>
+        </button>
+    </div>
+</nav>

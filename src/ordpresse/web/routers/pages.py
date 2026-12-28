@@ -1,7 +1,9 @@
 """Router for HTML pages, login, session auth, stats, and healthcheck."""
 
+from pathlib import Path
+
 from fastapi import APIRouter, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
 from ordpresse import __version__
 from ordpresse.config import (
@@ -25,6 +27,20 @@ from ordpresse.web.plugin_store import get_catalog_json
 from ordpresse.web.state import ChangePasswordPayload, templates
 
 router = APIRouter()
+
+
+@router.get("/sw.js")
+def service_worker():
+    """Serve the minimal PWA Service Worker at root scope (LAN-only via Layer 1)."""
+    sw_path = Path(__file__).parent.parent / "static" / "pwa" / "sw.js"
+    return FileResponse(
+        path=str(sw_path),
+        media_type="application/javascript",
+        headers={
+            "Cache-Control": "no-cache",
+            "Service-Worker-Allowed": "/",
+        },
+    )
 
 
 @router.get("/health")

@@ -1,148 +1,120 @@
-<!-- Tab 5: Bogsøgning (Anna's Archive / Libgen) -->
-<div id="tab-search" class="tab-panel hidden space-y-8" role="tabpanel" aria-labelledby="btn-tab-search">
+<!-- Domain 2: 🔍 Søg — Muted Plum (#9C89C4) Focused Search Desk -->
+<div id="tab-search" class="tab-panel hidden space-y-5" role="tabpanel" aria-labelledby="btn-tab-search">
 
-    <div id="annas-search-section"
-        class="bg-slate-900/80 rounded-2xl border border-slate-800 p-6 sm:p-8 shadow-xl space-y-6">
-        <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-4 gap-4">
-            <div class="flex items-center gap-3">
-                <div
-                    class="w-10 h-10 rounded-xl bg-purple-500/10 border border-purple-500/30 flex items-center justify-center text-purple-400 text-xl font-bold">
-                    🔍
-                </div>
-                <div>
-                    <h3 class="text-lg font-bold text-white tracking-tight flex flex-wrap items-center gap-2">
-                        <span>Bogsøgning (LibGen / WeLib / Gutenberg / Archive)</span>
-                        <span
-                            class="text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2.5 py-0.5 rounded-full font-mono font-semibold">Baggrundskø
-                            → Bogarkiv &amp; OPDS</span>
-                    </h3>
-                    <p class="text-xs text-slate-400">
-                        Søg på tværs af LibGen, WeLib, Project Gutenberg, Internet Archive og Anna's Archive — hent direkte i baggrunden til dit bogarkiv og OPDS-katalog.
-                    </p>
-                </div>
+    <section id="annas-search-section" class="space-y-5">
+        <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pb-4 border-b border-[#2C2823]">
+            <div class="space-y-1">
+                <h1 class="font-serif-title text-2xl sm:text-3xl font-semibold tracking-tight text-[#EFECE6]">
+                    Søg efter bøger
+                </h1>
+                <p class="text-xs sm:text-[13px] text-[#9E978D]">
+                    Søg på tværs af LibGen, WeLib, Project Gutenberg, Internet Archive og Anna's Archive — hent direkte til dit bibliotek.
+                </p>
             </div>
-            <div class="flex items-center gap-2">
-                <button type="button" data-tab-switch="tab-archive"
-                    class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-semibold transition-all flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer"
-                    title="Gå til dit centrale bogarkiv og OPDS-katalog">
-                    <span>📚</span> <span>Åbn Bogarkiv</span>
+            <button type="button" data-tab-switch="tab-archive" data-subtab="books"
+                class="px-3 py-1.5 bg-[#1A1815] border border-[#2C2823] text-[#CFC9BF] rounded-xl text-xs font-medium cursor-pointer tap-feedback shrink-0">
+                📚 Åbn bibliotek
+            </button>
+        </div>
+
+        <!-- Focused Search Input Row -->
+        <div class="space-y-3">
+            <div class="flex gap-2">
+                <input type="search" id="book-search-input" enterkeyhint="search"
+                    placeholder="Titel, forfatter eller ISBN..."
+                    class="flex-1 min-w-0 px-4 py-3 bg-[#1A1815] border border-[#3C362E] rounded-xl text-sm text-[#EFECE6] placeholder-[#7D766D] focus:outline-none focus:border-[#9C89C4]">
+                <button type="button" id="book-search-submit-btn"
+                    class="px-5 py-3 domain-primary-btn font-semibold text-xs sm:text-sm rounded-xl cursor-pointer whitespace-nowrap shrink-0">
+                    Søg
                 </button>
             </div>
-        </div>
 
-        <!-- Search Form -->
-        <div class="bg-slate-950/60 p-5 rounded-xl border border-slate-800 space-y-4">
-            <div class="space-y-2.5">
-                <!-- Row 1: Primary search input & submit -->
-                <div class="flex gap-2">
-                    <input type="text" id="book-search-input"
-                        placeholder="Indtast bogtitel eller forfatter (fx Astrid Lindgren, Sebastian Klein, Vilhelm Moberg)..."
-                        class="flex-1 min-w-0 px-3.5 py-2.5 bg-slate-900 border border-slate-700/80 rounded-xl text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors">
-                    <button type="button" id="book-search-submit-btn"
-                        class="px-5 py-2.5 bg-gradient-to-r from-purple-500 to-purple-600 hover:from-purple-400 hover:to-purple-500 text-white font-bold text-xs rounded-xl shadow-lg shadow-purple-500/20 transition-all flex items-center gap-1.5 cursor-pointer active:scale-95 whitespace-nowrap shrink-0">
-                        <span>🔍</span> <span>Søg</span>
-                    </button>
-                </div>
+            <!-- Single Clean Filter Row -->
+            <div class="flex flex-wrap items-center gap-2">
+                <select id="book-search-category"
+                    class="px-3 py-1.5 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#9C89C4]">
+                    <option value="all_books" selected>Alle bøger</option>
+                    <option value="fiction">Skønlitteratur</option>
+                    <option value="nonfiction">Faglitteratur</option>
+                    <option value="comic">Tegneserier</option>
+                    <option value="magazine">Magasiner</option>
+                    <option value="article">Videnskabelige artikler</option>
+                </select>
+                <select id="book-search-language"
+                    class="px-3 py-1.5 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#9C89C4]">
+                    <option value="all" selected>Alle sprog</option>
+                    <option value="danish">Dansk</option>
+                    <option value="english">Engelsk</option>
+                    <option value="norwegian">Norsk</option>
+                    <option value="swedish">Svensk</option>
+                    <option value="german">Tysk</option>
+                    <option value="french">Fransk</option>
+                    <option value="spanish">Spansk</option>
+                    <option value="italian">Italiensk</option>
+                    <option value="dutch">Nederlandsk</option>
+                    <option value="polish">Polsk</option>
+                    <option value="portuguese">Portugisisk</option>
+                    <option value="russian">Russisk</option>
+                </select>
+                <select id="book-search-format"
+                    data-tip="Filtrér søgeresultater efter filformat."
+                    class="px-3 py-1.5 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#9C89C4]">
+                    <option value="all" selected>Alle formater</option>
+                    <option value="epub">EPUB</option>
+                    <option value="pdf">PDF</option>
+                    <option value="mobi">MOBI</option>
+                    <option value="azw3">AZW3</option>
+                    <option value="cbz,cbr">CBZ / CBR</option>
+                    <option value="fb2">FB2</option>
+                    <option value="djvu">DJVU</option>
+                </select>
+                <select id="book-search-source"
+                    data-tip="Vælg hvilke bogkilder der søges i."
+                    class="px-3 py-1.5 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#9C89C4]">
+                    <option value="all" selected>Alle kilder</option>
+                    <option value="libgen">LibGen</option>
+                    <option value="welib">WeLib</option>
+                    <option value="gutenberg">Gutenberg</option>
+                    <option value="archive">Internet Archive</option>
+                    <option value="annas">Anna's Archive</option>
+                </select>
+                <button type="button" id="book-search-reset-filters-btn"
+                    class="hidden px-2.5 py-1.5 bg-[#221F1B] border border-[#9C89C4]/40 text-[#C4B5E0] rounded-lg text-[11px] font-medium cursor-pointer whitespace-nowrap tap-feedback">
+                    Nulstil filtre
+                </button>
+            </div>
 
-                <!-- Row 2: Filters & reset -->
-                <div class="flex flex-wrap items-center gap-2">
-                    <select id="book-search-category"
-                        class="px-3 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors">
-                        <option value="all_books" selected>📚 Alle bøger</option>
-                        <option value="fiction">📖 Skønlitteratur</option>
-                        <option value="nonfiction">🔬 Faglitteratur</option>
-                        <option value="comic">🦸 Tegneserier</option>
-                        <option value="magazine">📰 Magasiner</option>
-                        <option value="article">📄 Videnskabelige artikler</option>
-                    </select>
-                    <select id="book-search-language"
-                        class="px-3 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors">
-                        <option value="all" selected>🌐 Alle sprog</option>
-                        <option value="danish">🇩🇰 Dansk</option>
-                        <option value="english">🇬🇧 Engelsk</option>
-                        <option value="norwegian">🇳🇴 Norsk</option>
-                        <option value="swedish">🇸🇪 Svensk</option>
-                        <option value="german">🇩🇪 Tysk</option>
-                        <option value="french">🇫🇷 Fransk</option>
-                        <option value="spanish">🇪🇸 Spansk</option>
-                        <option value="italian">🇮🇹 Italiensk</option>
-                        <option value="dutch">🇳🇱 Nederlandsk</option>
-                        <option value="polish">🇵🇱 Polsk</option>
-                        <option value="portuguese">🇵🇹 Portugisisk</option>
-                        <option value="russian">🇷🇺 Russisk</option>
-                    </select>
-                    <select id="book-search-format"
-                        class="px-3 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors"
-                        title="Filtrér søgeresultater efter filformat (sendes til serveren)">
-                        <option value="all" selected>📄 Alle formater</option>
-                        <option value="epub">EPUB</option>
-                        <option value="pdf">PDF</option>
-                        <option value="mobi">MOBI</option>
-                        <option value="azw3">AZW3</option>
-                        <option value="cbz,cbr">CBZ / CBR</option>
-                        <option value="fb2">FB2</option>
-                        <option value="djvu">DJVU</option>
-                    </select>
-                    <select id="book-search-source"
-                        class="px-3 py-2 bg-slate-900 border border-slate-700/80 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-colors"
-                        title="Vælg hvilke bogkilder der søges i">
-                        <option value="all" selected>🌐 Alle kilder</option>
-                        <option value="libgen">📚 LibGen</option>
-                        <option value="welib">📘 WeLib</option>
-                        <option value="gutenberg">🏛️ Gutenberg</option>
-                        <option value="archive">🗄️ Internet Archive</option>
-                        <option value="annas">🔍 Anna's Archive</option>
-                    </select>
-                    <button type="button" id="book-search-reset-filters-btn"
-                        class="hidden px-2.5 py-2 bg-slate-800/90 hover:bg-slate-700 text-amber-300 border border-amber-500/30 rounded-xl text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap"
-                        title="Nulstil kategori, sprog, format og kilde">
-                        ✕ Nulstil filtre
-                    </button>
-                </div>
-
-                <!-- Quick Search Chips -->
-                <div class="flex flex-wrap items-center gap-1.5 pt-1">
-                    <span class="text-[11px] text-slate-500 mr-1">Prøv hurtig-søgning:</span>
+            <!-- Quick Search Suggestions + Compact Live Source Dots -->
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span class="text-[#7D766D] mr-0.5">Hurtigsøg:</span>
                     <button type="button" onclick="runBookSearch('Astrid Lindgren')"
-                        class="px-2 py-0.5 bg-slate-800/80 hover:bg-slate-700 text-purple-300 border border-purple-500/20 rounded-md text-[11px] transition-colors cursor-pointer">Astrid
-                        Lindgren</button>
+                        class="px-2 py-0.5 bg-[#1A1815] border border-[#2C2823] text-[#C4B5E0] rounded-md cursor-pointer tap-feedback">Astrid Lindgren</button>
                     <button type="button" onclick="runBookSearch('Sebastian Klein')"
-                        class="px-2 py-0.5 bg-slate-800/80 hover:bg-slate-700 text-purple-300 border border-purple-500/20 rounded-md text-[11px] transition-colors cursor-pointer">Sebastian
-                        Klein</button>
+                        class="px-2 py-0.5 bg-[#1A1815] border border-[#2C2823] text-[#C4B5E0] rounded-md cursor-pointer tap-feedback">Sebastian Klein</button>
                     <button type="button" onclick="runBookSearch('Vilhelm Moberg')"
-                        class="px-2 py-0.5 bg-slate-800/80 hover:bg-slate-700 text-purple-300 border border-purple-500/20 rounded-md text-[11px] transition-colors cursor-pointer">Vilhelm
-                        Moberg</button>
+                        class="px-2 py-0.5 bg-[#1A1815] border border-[#2C2823] text-[#C4B5E0] rounded-md cursor-pointer tap-feedback">Vilhelm Moberg</button>
                     <button type="button" onclick="runBookSearch('Ken Follett')"
-                        class="px-2 py-0.5 bg-slate-800/80 hover:bg-slate-700 text-purple-300 border border-purple-500/20 rounded-md text-[11px] transition-colors cursor-pointer">Ken
-                        Follett</button>
+                        class="px-2 py-0.5 bg-[#1A1815] border border-[#2C2823] text-[#C4B5E0] rounded-md cursor-pointer tap-feedback">Ken Follett</button>
                 </div>
-
-                <!-- Live compact source health pills -->
-                <div id="book-search-mirror-status" class="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px] text-slate-400"></div>
-            </div>
-
-            <div
-                class="p-3 rounded-lg bg-emerald-500/5 border border-emerald-500/20 flex items-start gap-2.5 text-[11px] text-slate-300">
-                <span class="text-emerald-400 text-sm">⬇</span>
-                <div>
-                    Klik på <strong class="text-emerald-300">Hent til arkiv</strong> ved enhver bog for at starte
-                    download i baggrunden. Bogen vaskes automatisk (Fixed-Layout EPUB'er beskyttes), får ensartet
-                    OPF-titel/forfatter og vises straks under <strong>Bogarkiv</strong> og i dit <strong>OPDS-katalog</strong>.
-                </div>
-            </div>
-
-            <!-- Search Results Output -->
-            <div id="book-search-results-box"
-                class="hidden border border-slate-800 rounded-xl overflow-hidden bg-slate-900/90">
-                <div class="p-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between text-xs">
-                    <span id="book-search-count" class="font-semibold text-slate-200">Fundne resultater</span>
-                    <span id="book-search-latency" class="text-slate-400 font-mono text-[11px]"></span>
-                </div>
-                <div id="book-search-results-list"
-                    class="divide-y divide-slate-800/60 max-h-[42rem] overflow-y-auto text-xs text-slate-300">
-                </div>
+                <div id="book-search-mirror-status" class="flex flex-wrap items-center gap-1.5 text-[10px] text-[#9E978D]"></div>
             </div>
         </div>
-    </div>
+
+        <!-- Flat Hairline Search Results List -->
+        <div id="book-search-results-box" class="hidden border-y border-[#2C2823] bg-[#161411]">
+            <div class="px-3 py-2.5 border-b border-[#2C2823] flex items-center justify-between text-xs">
+                <span id="book-search-count" class="font-medium text-[#EFECE6]">Resultater</span>
+                <span id="book-search-latency" class="text-[#9E978D] text-[11px]"></span>
+            </div>
+            <div id="book-search-results-list"
+                class="divide-y divide-[#2C2823] max-h-[46rem] overflow-y-auto overscroll-contain text-xs text-[#DFDAD0]">
+            </div>
+        </div>
+
+        <p class="text-[11px] text-[#7D766D]">
+            Downloads kører i baggrunden, vaskes automatisk (Fixed-Layout EPUB'er beskyttes) og havner direkte i Bibliotek og OPDS.
+        </p>
+    </section>
 
 </div>

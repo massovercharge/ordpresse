@@ -1,154 +1,69 @@
-<!-- Tab 4: KOReader Plugin Butik, Patches & Bogsøgning -->
-<div id="tab-store" class="tab-panel hidden space-y-8" role="tabpanel" aria-labelledby="btn-tab-store">
-
-    <!-- Section: 🛍️ KOReader Plugin Butik & Bogsøgning (Anna Fetch Ordpresse Edition) -->
-    <div id="plugin-store-section"
-        class="bg-slate-900/80 rounded-2xl border border-slate-800 p-6 sm:p-8 shadow-xl space-y-6">
-        <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-4 gap-4">
-            <div class="flex items-center gap-3">
-                <div
-                    class="w-10 h-10 rounded-xl bg-purple-500/10 border border-purple-500/30 flex items-center justify-center text-purple-400 text-xl font-bold">
-                    🛍️
-                </div>
-                <div>
-                    <h3 class="text-lg font-bold text-white tracking-tight flex flex-wrap items-center gap-2">
-                        <span>KOReader Plugin Butik & Bogsøgning</span>
-                        <span
-                            class="text-[11px] bg-purple-500/15 text-purple-300 border border-purple-500/30 px-2.5 py-0.5 rounded-full font-mono font-semibold">Anna
-                            Fetch v1.2.18</span>
-                        <span
-                            class="text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full font-mono uppercase">Multi-Source
-                            Orkestrering</span>
-                    </h3>
-                    <p class="text-xs text-slate-400">
-                        Kurateret lokal plugin-distribution, aktiv spejl-overvågning (LibGen, WeLib, Gutenberg, Internet Archive &amp; Anna's Archive) og
-                        lynhurtig server-aflastet bogsøgning til din Kindle/Kobo.
-                    </p>
-                </div>
-            </div>
-            <div class="flex items-center gap-2">
-                <a href="/api/v1/store/download/annas-fetch"
-                    class="px-3.5 py-2 bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 border border-purple-500/30 rounded-xl text-xs font-semibold transition-all flex items-center gap-1.5 shadow-sm active:scale-95"
-                    title="Hent seneste annas-fetch.koplugin.zip direkte til computeren">
-                    <span>⬇</span> <span>Hent Plugin (.zip)</span>
-                </a>
-            </div>
-        </div>
-
-        <!-- Plugin Catalog Cards -->
-        <div class="grid grid-cols-1 gap-4">
-            {% for plugin in store_catalog %}
-            <div
-                class="bg-slate-950/60 p-5 rounded-xl border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
-                <div class="space-y-1.5 max-w-2xl">
-                    <div class="flex flex-wrap items-center gap-2">
-                        <h4 class="text-sm font-bold text-white">{{ plugin.name }}</h4>
-                        <span
-                            class="text-[10px] bg-slate-800 text-slate-300 border border-slate-700 px-2 py-0.5 rounded-full font-mono font-semibold">v{{
-                            plugin.version }}</span>
-                        {% if plugin.category == 'resources' %}
-                        <span
-                            class="text-[10px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded-full font-mono uppercase">RESSOURCE</span>
-                        {% elif plugin.category == 'patch' %}
-                        <span
-                            class="text-[10px] bg-purple-500/15 text-purple-300 border border-purple-500/30 px-2 py-0.5 rounded-full font-mono uppercase">USER PATCH</span>
-                        {% else %}
-                        <span
-                            class="text-[10px] bg-blue-500/10 text-blue-400 border border-blue-500/20 px-2 py-0.5 rounded-full font-mono">{{
-                            plugin.category | upper }}</span>
-                        {% endif %}
-                        <span
-                            class="text-[10px] bg-amber-500/10 text-amber-300 border border-amber-500/20 px-2 py-0.5 rounded-full font-mono">KOReader
-                            &ge; {{ plugin.min_koreader }}</span>
-                    </div>
-                    <p class="text-xs text-slate-300 leading-relaxed">{{ plugin.description }}</p>
-                    <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-500">
-                        <span>Forfatter: <strong class="text-slate-400">{{ plugin.author }}</strong></span>
-                        <span>Mål: <code
-                                class="text-amber-400/90 font-mono">{{ plugin.target_dir or "plugins" }}/{{ plugin.koplugin_name }}</code></span>
-                        {% if plugin.install_note %}
-                        <span class="text-emerald-400/90">✓ {{ plugin.install_note }}</span>
-                        {% endif %}
-                    </div>
-                </div>
-                <div class="flex items-center gap-2 self-start md:self-center">
-                    <a href="/api/v1/store/download/{{ plugin.id }}"
-                        class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5">
-                        <span>📦</span> <span>Hent v{{ plugin.version }}</span>
-                    </a>
-                </div>
-            </div>
-            {% endfor %}
-        </div>
-
-        <!-- Active Mirror Prober Status -->
-        <div class="bg-slate-950/60 p-5 rounded-xl border border-slate-800 space-y-3">
-            <div class="flex items-center justify-between">
-                <div class="flex items-center gap-2">
-                    <span class="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-                        🛡️ Mirror Authority (Aktive spejle & sundhedstjek)
-                    </span>
-                    <span id="mirror-cache-badge"
-                        class="text-[10px] bg-slate-800 text-slate-400 px-2 py-0.5 rounded-full font-mono">Indlæser...</span>
-                </div>
-                <button type="button" id="refresh-mirrors-btn"
-                    class="text-[11px] text-slate-400 hover:text-amber-400 flex items-center gap-1 transition-colors cursor-pointer">
-                    <span>↻</span> <span>Mål spejle nu</span>
-                </button>
-            </div>
-            <div id="mirrors-container" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
-                <div class="p-3 rounded-lg bg-slate-900 border border-slate-800/80 text-slate-400 italic">
-                    Måler spejle...
-                </div>
-            </div>
-            <p class="text-[11px] text-slate-500">
-                Ordpresse scanner automatisk spejle, frasorterer parkerede/beslaglagte domæner, rangerer efter laveste latenstid og leverer spejllisten direkte til din Kindle via <code
-                    class="text-slate-400 font-mono">action=annas_mirrors</code>. Egne spejle kan angives via <code
-                    class="text-slate-400 font-mono">ORDPRESSE_WELIB_MIRRORS</code>, <code
-                    class="text-slate-400 font-mono">ORDPRESSE_LIBGEN_MIRRORS</code> og <code
-                    class="text-slate-400 font-mono">ORDPRESSE_ANNAS_MIRRORS</code>.
+<!-- Settings Sub-panel: KOReader Plugins & Spejlstatus (formerly "Butik") -->
+<div id="plugin-store-section" class="surface-card rounded-2xl p-5 sm:p-6 space-y-6">
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-[#2C2823] pb-3.5 gap-3">
+        <div>
+            <h2 class="text-base font-semibold text-[#EFECE6]">KOReader plugins &amp; spejlstatus</h2>
+            <p class="text-xs text-[#9E978D] mt-0.5">
+                Hent plugins til Kindle/Kobo og overvåg aktive bogspejle (LibGen, WeLib, Gutenberg, Archive, Anna's Archive).
             </p>
         </div>
-
-        <!-- Link til den dedikerede Bogsøgnings-fane -->
-        <div
-            class="bg-slate-950/60 p-5 rounded-xl border border-purple-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div class="space-y-1">
-                <h4 class="text-xs font-semibold text-purple-300 uppercase tracking-wider flex items-center gap-1.5">
-                    <span>🔍</span> <span>Søg &amp; Download Bøger fra LibGen, WeLib, Gutenberg, Archive &amp; Anna's Archive</span>
-                </h4>
-                <p class="text-[11px] text-slate-400">
-                    Bogsøgningen har fået sin egen fane med formatfilter, baggrundskø og direkte tilføjelse til
-                    Bogarkiv og OPDS.
-                </p>
-            </div>
-            <button type="button" data-tab-switch="tab-search"
-                class="px-4 py-2 bg-purple-500/15 hover:bg-purple-500/25 text-purple-200 border border-purple-500/30 rounded-xl text-xs font-semibold transition-all flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer shrink-0">
-                <span>🔍</span> <span>Åbn Bogsøgning</span>
-            </button>
-        </div>
-
-        <!-- KOReader Plugin Butik Guide -->
-        <details class="bg-slate-950/60 rounded-xl p-4 border border-slate-800 text-xs space-y-2 text-slate-400">
-            <summary
-                class="font-semibold text-slate-300 cursor-pointer hover:text-purple-300 select-none flex items-center gap-2">
-                <span>📱</span> <span>Sådan bruger du Plugin Butikken direkte på din Kindle/Kobo</span>
-            </summary>
-            <div class="pt-3 space-y-2 text-slate-300">
-                <ol class="list-decimal list-inside space-y-1.5 leading-relaxed">
-                    <li>Sørg for at din e-bogslæser har <code
-                            class="text-amber-400 font-mono">ordpresse.koplugin</code> installeret og er forbundet
-                        til Wi-Fi.</li>
-                    <li>Åbn KOReader &gt; Åbn værktøjsmenuen (eller Den Danske Ordpresse menuen).</li>
-                    <li>Vælg <strong class="text-purple-300">🛍️ Ordpresse Plugin Butik</strong> for at gennemse
-                        listen over kuraterede plugins.</li>
-                    <li>Tryk på <strong class="text-purple-300">📚 Anna's Archive (Ordpresse)</strong> og vælg
-                        <strong class="text-emerald-400">Installer / Opdater</strong>.</li>
-                    <li>Genstart KOReader &mdash; du kan nu søge og hente bøger direkte fra læseren med lynhurtig
-                        server-aflastning!</li>
-                </ol>
-            </div>
-        </details>
+        <a href="/api/v1/store/download/annas-fetch"
+            class="px-3.5 py-2 domain-pill-active border rounded-xl text-xs font-medium cursor-pointer tap-feedback shrink-0">
+            ⬇ Hent Anna Fetch (.zip)
+        </a>
     </div>
 
+    <div class="divide-y divide-[#2C2823] border-y border-[#2C2823]">
+        {% for plugin in store_catalog %}
+        <div class="py-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div class="space-y-1 max-w-2xl">
+                <div class="flex flex-wrap items-center gap-2">
+                    <h3 class="text-sm font-semibold text-[#EFECE6]">{{ plugin.name }}</h3>
+                    <span class="text-[11px] bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] px-2 py-0.5 rounded-full font-mono">v{{ plugin.version }}</span>
+                    <span class="text-[11px] text-[#9E978D]">KOReader ≥ {{ plugin.min_koreader }}</span>
+                </div>
+                <p class="text-xs text-[#CFC9BF] leading-relaxed">{{ plugin.description }}</p>
+                <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#7D766D]">
+                    <span>Af {{ plugin.author }}</span>
+                    <span>Mål: <code class="font-mono text-[#9E978D]">{{ plugin.target_dir or "plugins" }}/{{ plugin.koplugin_name }}</code></span>
+                    {% if plugin.install_note %}
+                    <span class="text-[#8DC3A5]">✓ {{ plugin.install_note }}</span>
+                    {% endif %}
+                </div>
+            </div>
+            <a href="/api/v1/store/download/{{ plugin.id }}"
+                class="px-3 py-1.5 bg-[#221F1B] border border-[#2C2823] text-[#EFECE6] rounded-lg text-xs font-medium cursor-pointer tap-feedback self-start md:self-center shrink-0">
+                Hent v{{ plugin.version }}
+            </a>
+        </div>
+        {% endfor %}
+    </div>
+
+    <!-- Mirror Status -->
+    <div class="space-y-3">
+        <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+                <h3 class="text-xs font-semibold text-[#CFC9BF]">Spejlstatus &amp; svartider</h3>
+                <span id="mirror-cache-badge" class="text-[10px] bg-[#221F1B] text-[#9E978D] px-2 py-0.5 rounded-full">Indlæser...</span>
+            </div>
+            <button type="button" id="refresh-mirrors-btn"
+                class="text-[11px] text-[#9AC0DE] cursor-pointer tap-feedback">
+                ↻ Mål spejle nu
+            </button>
+        </div>
+        <div id="mirrors-container" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+            <div class="p-3 rounded-xl hairline-box text-[#7D766D] italic">Måler spejle...</div>
+        </div>
+    </div>
+
+    <details class="hairline-box rounded-xl p-3.5 text-xs text-[#9E978D]">
+        <summary class="font-medium text-[#EFECE6] cursor-pointer select-none">
+            Sådan installerer du plugins direkte på Kindle / Kobo
+        </summary>
+        <ol class="list-decimal list-inside pt-2.5 space-y-1 text-[11px] text-[#CFC9BF]">
+            <li>Sørg for at <code class="font-mono">ordpresse.koplugin</code> er installeret og Wi-Fi er tændt.</li>
+            <li>Åbn KOReader → værktøjsmenuen → <strong>Ordpresse Plugin Butik</strong>.</li>
+            <li>Vælg et plugin og tryk <strong>Installer / Opdater</strong>, og genstart KOReader.</li>
+        </ol>
+    </details>
 </div>

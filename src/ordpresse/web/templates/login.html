@@ -2,55 +2,82 @@
 <html lang="da" class="dark">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+    <meta name="theme-color" content="#12110F">
+    <meta name="color-scheme" content="dark">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <link rel="manifest" href="/static/pwa/manifest.webmanifest">
+    <link rel="icon" type="image/svg+xml" href="/static/pwa/icon.svg">
+    <link rel="apple-touch-icon" href="/static/pwa/apple-touch-icon.png">
     <title>Log ind — Den Danske Ordpresse</title>
     <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            future: { hoverOnlyWhenSupported: true },
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Plus Jakarta Sans', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
+                        serif: ['Newsreader', 'Georgia', 'serif'],
+                    },
+                },
+            },
+        };
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
+        html { background: #12110F; color-scheme: dark; -webkit-tap-highlight-color: transparent; }
+        @media (display-mode: standalone) {
+            html, body { overscroll-behavior-y: none; }
+        }
         body {
-            font-family: 'Inter', sans-serif;
-            background-color: #0d131f;
+            font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+            background-color: #12110F;
+            background-image: radial-gradient(ellipse 65% 280px at 50% 0%, rgba(212, 163, 89, 0.12), transparent 72%);
+            color: #EFECE6;
+            min-height: 100dvh;
+            padding-top: max(1.25rem, env(safe-area-inset-top, 0px));
+            padding-bottom: max(1.25rem, env(safe-area-inset-bottom, 0px));
         }
-        .font-serif-title {
-            font-family: 'Cinzel', serif;
-        }
+        input { font-size: 16px; }
+        button { touch-action: manipulation; user-select: none; -webkit-user-select: none; transition: transform 100ms ease-out; }
+        button:active { transform: scale(0.98); }
     </style>
 </head>
-<body class="text-slate-100 min-h-screen flex items-center justify-center p-4 antialiased selection:bg-amber-500 selection:text-slate-950">
+<body class="flex items-center justify-center p-5 antialiased">
 
-    <div class="w-full max-w-md">
-        <!-- Logo & Title -->
-        <div class="text-center mb-8 space-y-2">
-            <div class="w-14 h-14 mx-auto rounded-2xl bg-gradient-to-tr from-amber-600 to-amber-400 flex items-center justify-center shadow-lg shadow-amber-500/20 text-slate-950 text-2xl font-bold mb-3">
-                📖
-            </div>
-            <h1 class="text-2xl font-bold tracking-tight font-serif-title text-amber-400">
+    <div class="w-full max-w-sm">
+        <div class="text-center mb-7 space-y-2">
+            <img src="/static/pwa/icon.svg" alt="Ordpresse" width="52" height="52" class="mx-auto rounded-2xl border border-[#2C2823]">
+            <h1 class="font-serif text-2xl font-semibold tracking-tight text-[#EFECE6]">
                 Den Danske Ordpresse
             </h1>
-            <p class="text-xs text-slate-400">
-                Lokal adgangskontrol (LAN Zone)
+            <p class="text-xs text-[#9E978D]">
+                Privat adgang på dit lokale netværk
             </p>
         </div>
 
-        <!-- Login Card -->
-        <div class="bg-slate-900/90 rounded-2xl border border-slate-800 p-8 shadow-2xl backdrop-blur">
-            <h2 class="text-lg font-semibold text-white mb-2">Log ind</h2>
-            <p class="text-xs text-slate-400 mb-6">
-                Indtast din administrators adgangskode for at få adgang til kontrolpanelet og ordbogsbyggeren.
-            </p>
+        <div class="bg-[#1A1815] rounded-2xl border border-[#2C2823] p-6 sm:p-7 space-y-4">
+            <div>
+                <h2 class="text-base font-semibold text-[#EFECE6]">Log ind</h2>
+                <p class="text-xs text-[#9E978D] mt-0.5">
+                    Indtast adgangskoden for at åbne bibliotek og opdagelse.
+                </p>
+            </div>
 
             {% if error %}
-            <div class="mb-5 p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-xs flex items-center gap-2">
-                <span>⚠️</span>
-                <span>{{ error }}</span>
+            <div class="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-200 text-xs">
+                {{ error }}
             </div>
             {% endif %}
 
             <form action="/login" method="POST" class="space-y-4">
                 <div>
-                    <label for="password" class="block text-xs font-medium text-slate-300 mb-1.5">
+                    <label for="password" class="block text-xs font-medium text-[#CFC9BF] mb-1.5">
                         Adgangskode
                     </label>
                     <input
@@ -59,26 +86,21 @@
                         name="password"
                         required
                         autofocus
-                        placeholder="••••••••••••"
-                        class="w-full px-4 py-2.5 bg-slate-950 border border-slate-700/80 rounded-xl text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500 focus:ring-1 focus:ring-amber-500 transition-colors"
+                        enterkeyhint="go"
+                        placeholder="Din adgangskode"
+                        class="w-full px-3.5 py-2.5 bg-[#12110F] border border-[#3C362E] rounded-xl text-[#EFECE6] placeholder-[#6E675F] focus:outline-none focus:border-[#D4A359]"
                     >
                 </div>
 
                 <button
                     type="submit"
-                    class="w-full py-2.5 px-4 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-sm rounded-xl shadow-lg shadow-amber-500/25 transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-98"
+                    class="w-full py-2.5 px-4 bg-[#D4A359] text-[#14110C] font-semibold text-sm rounded-xl cursor-pointer"
                 >
-                    <span>Lås op</span>
-                    <span>→</span>
+                    Lås op
                 </button>
             </form>
         </div>
-
-        <p class="text-center text-[11px] text-slate-500 mt-6">
-            Beskyttet af Ordpresse Zero-Trust &copy; 2026
-        </p>
     </div>
 
 </body>
 </html>
-

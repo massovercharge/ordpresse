@@ -1,39 +1,437 @@
-body {
-    font-family: 'Inter', sans-serif;
+/* Den Danske Ordpresse — "Bogtryk & Bogbind" Design System + mobile-native baseline */
+
+:root {
+    --bg-ink: #12110F;
+    --bg-surface: #1A1815;
+    --bg-elevated: #221F1B;
+    --border-hairline: #2C2823;
+    --border-strong: #3C362E;
+    --text-main: #EFECE6;
+    --text-muted: #9E978D;
+    --paper-bg: #F4EFE6;
+    --paper-ink: #1C1917;
+
+    /* Default domain accent (Opdag / Varm messing) */
+    --domain-accent: #D4A359;
+    --domain-accent-ink: #14110C;
+    --domain-soft: rgba(212, 163, 89, 0.13);
+    --domain-border: rgba(212, 163, 89, 0.38);
 }
 
-.font-serif-title {
-    font-family: 'Cinzel', serif;
+body[data-domain="discovery"] {
+    --domain-accent: #D4A359;
+    --domain-accent-ink: #14110C;
+    --domain-soft: rgba(212, 163, 89, 0.13);
+    --domain-border: rgba(212, 163, 89, 0.38);
+}
+
+body[data-domain="search"] {
+    --domain-accent: #9C89C4;
+    --domain-accent-ink: #121018;
+    --domain-soft: rgba(156, 137, 196, 0.13);
+    --domain-border: rgba(156, 137, 196, 0.38);
+}
+
+body[data-domain="library"] {
+    --domain-accent: #6BA384;
+    --domain-accent-ink: #0F1713;
+    --domain-soft: rgba(107, 163, 132, 0.13);
+    --domain-border: rgba(107, 163, 132, 0.38);
+}
+
+body[data-domain="dictionary"] {
+    --domain-accent: #C9875B;
+    --domain-accent-ink: #16100C;
+    --domain-soft: rgba(201, 135, 91, 0.13);
+    --domain-border: rgba(201, 135, 91, 0.38);
+}
+
+body[data-domain="settings"] {
+    --domain-accent: #6E9BC0;
+    --domain-accent-ink: #0E151B;
+    --domain-soft: rgba(110, 155, 192, 0.13);
+    --domain-border: rgba(110, 155, 192, 0.38);
+}
+
+/* Mobile-native platform baseline */
+html {
+    background-color: var(--bg-ink);
+    color-scheme: dark;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+}
+
+body {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: var(--bg-ink);
+    background-image: radial-gradient(ellipse 68% 240px at 50% 0%, var(--domain-soft), transparent 72%);
+    background-repeat: no-repeat;
+    color: var(--text-main);
+    min-height: 100vh;
+    min-height: 100dvh;
+}
+
+@media (display-mode: standalone) {
+    html,
+    body {
+        overscroll-behavior-y: none;
+    }
+}
+
+/* Prevent iOS Safari auto-zoom on focused inputs */
+@media (pointer: coarse) {
+    input,
+    textarea,
+    select {
+        font-size: 16px !important;
+    }
+
+    .help-tip-btn {
+        width: 1.75rem;
+        height: 1.75rem;
+        font-size: 12px;
+    }
+}
+
+/* Kill 300ms tap delay on interactive controls */
+button,
+a,
+[role="button"],
+summary,
+label {
+    touch-action: manipulation;
+}
+
+/* Prevent long-press text selection on controls (never on body/content) */
+button,
+[role="button"],
+.tab-btn,
+.bottom-tab-btn,
+.subtab-btn,
+.settings-nav-btn,
+.preview-chip,
+.discovery-pill,
+.gr-filter-btn {
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+}
+
+/* Typography helpers */
+.font-serif-title,
+.font-book-serif {
+    font-family: 'Newsreader', Georgia, serif;
 }
 
 .font-mono-code {
-    font-family: 'JetBrains Mono', monospace;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
 }
 
-/* Custom scrollbar */
+/* Safe areas */
+.app-header {
+    padding-top: env(safe-area-inset-top, 0px);
+    background-color: rgba(18, 17, 15, 0.94);
+    border-bottom: 1px solid var(--border-hairline);
+}
+
+.mobile-bottom-nav {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    background-color: rgba(18, 17, 15, 0.96);
+    border-top: 1px solid var(--border-hairline);
+}
+
+@media (max-width: 639px) {
+    .app-header {
+        padding-left: env(safe-area-inset-left, 0px);
+        padding-right: env(safe-area-inset-right, 0px);
+    }
+
+    main.app-main {
+        padding-left: max(1rem, env(safe-area-inset-left, 0px));
+        padding-right: max(1rem, env(safe-area-inset-right, 0px));
+        padding-bottom: calc(5.75rem + env(safe-area-inset-bottom, 0px));
+    }
+
+    .mobile-bottom-nav {
+        padding-left: env(safe-area-inset-left, 0px);
+        padding-right: env(safe-area-inset-right, 0px);
+    }
+}
+
+/* Horizontal scroll tracks on mobile */
+.no-scrollbar::-webkit-scrollbar {
+    display: none;
+}
+.no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+}
+.snap-pills {
+    scroll-snap-type: x proximity;
+    -webkit-overflow-scrolling: touch;
+}
+.snap-pills > * {
+    scroll-snap-align: start;
+}
+
+/* Domain surfaces & hairline structure */
+.surface-card {
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+}
+
+.hairline-box {
+    background-color: rgba(18, 17, 15, 0.55);
+    border: 1px solid var(--border-hairline);
+}
+
+.domain-accent-bar {
+    border-top: 2px solid var(--domain-accent);
+}
+
+.domain-text {
+    color: var(--domain-accent);
+}
+
+.domain-pill-active {
+    background-color: var(--domain-soft);
+    border-color: var(--domain-border);
+    color: var(--domain-accent);
+}
+
+.domain-primary-btn {
+    background-color: var(--domain-accent);
+    color: var(--domain-accent-ink);
+    border: 1px solid var(--domain-border);
+}
+
+/* Desktop navigation tabs */
+.tab-btn {
+    position: relative;
+    color: var(--text-muted);
+    border: 1px solid transparent;
+    transition: transform 100ms ease-out, color 120ms ease, background-color 120ms ease;
+}
+
+.tab-btn.active {
+    color: var(--domain-accent);
+    background-color: var(--domain-soft);
+    border-color: var(--domain-border);
+}
+
+/* Native mobile bottom tab bar */
+.bottom-tab-btn {
+    position: relative;
+    color: var(--text-muted);
+    min-height: 54px;
+    transition: transform 100ms ease-out, color 120ms ease;
+}
+
+.bottom-tab-btn::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 24%;
+    right: 24%;
+    height: 2px;
+    border-radius: 0 0 2px 2px;
+    background-color: transparent;
+    transition: background-color 140ms ease;
+}
+
+.bottom-tab-btn.active {
+    color: var(--domain-accent);
+}
+
+.bottom-tab-btn.active::before {
+    background-color: var(--domain-accent);
+}
+
+/* Sub-tabs & left-rail settings navigation */
+.subtab-btn {
+    color: var(--text-muted);
+    border-bottom: 2px solid transparent;
+    transition: transform 100ms ease-out, color 120ms ease, border-color 120ms ease;
+}
+
+.subtab-btn.active {
+    color: var(--text-main);
+    border-bottom-color: var(--domain-accent);
+}
+
+.settings-nav-btn {
+    color: var(--text-muted);
+    border: 1px solid transparent;
+    transition: transform 100ms ease-out, color 120ms ease, background-color 120ms ease;
+}
+
+.settings-nav-btn.active {
+    color: var(--domain-accent);
+    background-color: var(--domain-soft);
+    border-color: var(--domain-border);
+}
+
+/* Immediate press feedback for all enabled buttons (including dynamically rendered ones) */
+button:not(:disabled),
+.tap-feedback,
+.tab-btn,
+.bottom-tab-btn,
+.subtab-btn,
+.settings-nav-btn,
+.domain-primary-btn {
+    transition: transform 100ms ease-out, background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+button:not(:disabled):active,
+.tap-feedback:active,
+.tab-btn:active,
+.bottom-tab-btn:active,
+.subtab-btn:active,
+.settings-nav-btn:active,
+.domain-primary-btn:active {
+    transform: scale(0.97);
+}
+
+/* All hover rules strictly gated for fine-pointer devices */
+@media (hover: hover) and (pointer: fine) {
+    .tab-btn:not(.active):hover,
+    .subtab-btn:not(.active):hover,
+    .settings-nav-btn:not(.active):hover {
+        color: var(--text-main);
+        background-color: rgba(255, 255, 255, 0.04);
+    }
+
+    .domain-primary-btn:hover {
+        filter: brightness(1.07);
+    }
+
+    .surface-card-hover:hover {
+        border-color: var(--border-strong);
+    }
+}
+
+/* Modals as bottom sheets on phones, centered dialogs on desktop */
+.modal-overlay {
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    padding: 0;
+    overscroll-behavior: contain;
+    background-color: rgba(10, 9, 8, 0.8);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+}
+
+.modal-sheet {
+    width: 100%;
+    max-height: 88dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-radius: 1.25rem 1.25rem 0 0;
+    border: 1px solid var(--border-strong);
+    border-bottom: 0;
+    background-color: var(--bg-surface);
+    padding-bottom: calc(1.25rem + env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 640px) {
+    .modal-overlay {
+        align-items: center;
+        padding: 1rem;
+    }
+
+    .modal-sheet {
+        border-radius: 1rem;
+        border-bottom: 1px solid var(--border-strong);
+        max-height: 86dvh;
+        padding-bottom: 1.5rem;
+    }
+}
+
+/* Fixed-position clipping-free tooltip popover */
+.ord-tooltip-popover {
+    position: fixed;
+    z-index: 95;
+    max-width: min(300px, calc(100vw - 24px));
+    padding: 0.5rem 0.7rem;
+    border-radius: 0.6rem;
+    border: 1px solid var(--border-strong);
+    background-color: #26221E;
+    color: var(--text-main);
+    font-size: 12px;
+    line-height: 1.4;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    pointer-events: none;
+}
+
+.help-tip-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.15rem;
+    height: 1.15rem;
+    border-radius: 9999px;
+    border: 1px solid var(--border-strong);
+    background-color: var(--bg-elevated);
+    color: var(--text-muted);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+/* Keyboard focus visibility */
+:focus-visible {
+    outline: 2px solid var(--domain-accent);
+    outline-offset: 2px;
+}
+
+/* Warm E-Ink paper canvas inside Ordbog */
+.eink-paper-canvas {
+    background-color: var(--paper-bg);
+    color: var(--paper-ink);
+    border: 1px solid #D9D0C1;
+}
+
+/* Scrollbar styling */
 ::-webkit-scrollbar {
     width: 8px;
     height: 8px;
 }
 
 ::-webkit-scrollbar-track {
-    background: #0f172a;
+    background: var(--bg-ink);
 }
 
 ::-webkit-scrollbar-thumb {
-    background: #334155;
+    background: #3A352E;
     border-radius: 4px;
 }
 
-::-webkit-scrollbar-thumb:hover {
-    background: #475569;
+@media (hover: hover) and (pointer: fine) {
+    ::-webkit-scrollbar-thumb:hover {
+        background: #504940;
+    }
 }
 
-/* Tab transition */
+/* Tab & sub-tab visibility */
 .tab-panel {
-    transition: opacity 0.15s ease-in-out;
+    transition: opacity 0.14s ease-out;
 }
-.tab-panel.hidden {
+.tab-panel.hidden,
+.subtab-panel.hidden,
+.modal-overlay.hidden,
+.ord-tooltip-popover.hidden {
     display: none !important;
 }
 
+/* Respect reduced motion */
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+    }
+}

@@ -3,38 +3,67 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{% block title %}Den Danske Ordpresse — StarDict-ordbogsbygger til KOReader{% endblock %}</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+    <meta name="theme-color" content="#12110F">
+    <meta name="color-scheme" content="dark">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Ordpresse">
+    <title>{% block title %}Den Danske Ordpresse{% endblock %}</title>
     <meta name="description"
-        content="Byg historiske og moderne danske StarDict-ordbøger fra EPUB-bøger til KOReader med DSL COR, ODS og NAOB kilder.">
+        content="Personlig bogopdagelse, bibliotek, Goodreads-synk og StarDict-ordbog til e-læsere.">
+    <link rel="manifest" href="/static/pwa/manifest.webmanifest">
+    <link rel="icon" type="image/svg+xml" href="/static/pwa/icon.svg">
+    <link rel="apple-touch-icon" href="/static/pwa/apple-touch-icon.png">
     <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            future: { hoverOnlyWhenSupported: true },
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Plus Jakarta Sans', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
+                        serif: ['Newsreader', 'Georgia', 'serif'],
+                        mono: ['JetBrains Mono', 'ui-monospace', 'monospace'],
+                    },
+                },
+            },
+        };
+    </script>
     <script src="https://unpkg.com/htmx.org@1.9.12"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link
-        href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+        href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400..700;1,6..72,400..600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
         rel="stylesheet">
     <link rel="stylesheet" href="/static/css/custom.css?v={{ static_version }}">
     {% block head_extra %}{% endblock %}
 </head>
 
-<body
-    class="bg-slate-950 text-slate-100 min-h-screen flex flex-col antialiased selection:bg-amber-500 selection:text-slate-950">
+<body data-domain="discovery"
+    class="min-h-screen flex flex-col antialiased selection:bg-[#D4A359] selection:text-[#12110F]">
 
-    <header class="border-b border-slate-800/80 sticky top-0 z-50 shadow-lg">
+    <header class="app-header sticky top-0 z-40 backdrop-blur">
         {% include "partials/_header.html" %}
         {% include "partials/_tab_nav.html" %}
     </header>
 
-    <main class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8 flex-1 w-full space-y-8">
+    <main class="app-main max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 flex-1 w-full space-y-6">
         {% block content %}{% endblock %}
     </main>
 
     {% include "partials/_footer.html" %}
+    {% include "partials/_mobile_bottom_nav.html" %}
     {% include "partials/_password_modal.html" %}
 
     <script>
         window.ordpressePluginVersion = {{ plugin_version | tojson if plugin_version else '"1.2.6"' }};
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('/sw.js').catch(() => {});
+            });
+        }
     </script>
     <script src="/static/js/utils.js?v={{ static_version }}" defer></script>
     <script src="/static/js/tabs.js?v={{ static_version }}" defer></script>
@@ -48,4 +77,3 @@
 </body>
 
 </html>
-

@@ -4,6 +4,7 @@
 
 async function doPreviewLookup(word) {
     if (!word) return;
+    window._previewInitialLoaded = true;
     const previewInput = document.getElementById('preview-input');
     const einkDisplay = document.getElementById('eink-display');
     const previewSourceBadge = document.getElementById('preview-source-badge');
@@ -48,9 +49,9 @@ function initPreview() {
         });
     });
 
-    // Automatically load initial preview on page load
-    doPreviewLookup('lægdslemmer');
+    // Initial lookup is loaded lazily when entering the Ordbog domain
 }
+window.doPreviewLookup = doPreviewLookup;
 
 document.addEventListener('DOMContentLoaded', initPreview);
 

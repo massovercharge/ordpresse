@@ -67,10 +67,10 @@ async function loadStoreMirrors(forceRefresh = false) {
             healthMap[group.key] = hasCleanOnline ? 'online' : (hasDdgOnly ? 'ddg' : 'offline');
 
             const card = document.createElement('div');
-            card.className = 'p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-2';
+            card.className = 'p-3.5 rounded-xl hairline-box space-y-2';
             card.innerHTML = `
                 <div class="flex items-center justify-between gap-2">
-                    <strong class="text-white text-xs font-semibold">${escapeHtml(group.title)}</strong>
+                    <strong class="text-[#EFECE6] text-xs font-semibold">${escapeHtml(group.title)}</strong>
                     <span class="text-[10px] px-1.5 py-0.5 rounded border whitespace-nowrap ${group.badgeClass}">${escapeHtml(group.badge)}</span>
                 </div>
                 <div class="space-y-1.5 pt-1">
@@ -78,38 +78,39 @@ async function loadStoreMirrors(forceRefresh = false) {
                         const safeUrl = safeHttpUrl(m.url);
                         const isHealthy = m.healthy !== false;
                         const dot = isHealthy
-                            ? '<span class="text-emerald-400" title="Online">●</span>'
+                            ? '<span class="text-[#8DC3A5]" title="Online">●</span>'
                             : '<span class="text-red-400" title="Offline">○</span>';
                         return `
                         <div class="flex items-center justify-between gap-2 text-[11px]">
                             <div class="flex items-center gap-1.5 min-w-0">
                                 ${dot}
-                                ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="${isHealthy ? 'text-purple-300 hover:underline' : 'text-slate-500 hover:underline'} font-mono truncate">${escapeHtml(m.url)}</a>` : `<span class="text-slate-400 font-mono truncate">${escapeHtml(m.url)}</span>`}
+                                ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="${isHealthy ? 'text-[#C4B5E0] underline decoration-[#9C89C4]/40' : 'text-[#7D766D] underline'} font-mono truncate">${escapeHtml(m.url)}</a>` : `<span class="text-[#9E978D] font-mono truncate">${escapeHtml(m.url)}</span>`}
                             </div>
                             <div class="flex items-center gap-1.5 shrink-0">
-                                ${m.ddos_guard ? '<span class="text-[9px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-1 rounded">DDG</span>' : ''}
-                                <span class="${isHealthy ? 'text-slate-400' : 'text-red-400/80'} font-mono">${isHealthy ? `${escapeHtml(m.latency_ms)} ms` : 'offline'}</span>
+                                ${m.ddos_guard ? '<span class="text-[9px] bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/30 px-1 rounded">DDG</span>' : ''}
+                                <span class="${isHealthy ? 'text-[#9E978D]' : 'text-red-400/80'} font-mono">${isHealthy ? `${escapeHtml(m.latency_ms)} ms` : 'offline'}</span>
                             </div>
                         </div>
                     `;
-                    }).join('') || '<div class="text-slate-500 italic">Ingen aktive spejle fundet</div>'}
+                    }).join('') || '<div class="text-[#7D766D] italic">Ingen aktive spejle fundet</div>'}
                 </div>
             `;
             mirrorsContainer.appendChild(card);
         });
 
         window._mirrorHealthMap = healthMap;
+        window._storeMirrorsLoaded = true;
         if (statusBar) {
-            statusBar.innerHTML = '<span class="text-slate-500 mr-0.5">Kildestatus:</span>' + sourceGroups.map(group => {
+            statusBar.innerHTML = '<span class="text-[#7D766D] mr-0.5">Kildestatus:</span>' + sourceGroups.map(group => {
                 const state = healthMap[group.key] || 'offline';
                 const label = shortLabels[group.key] || group.key;
                 if (state === 'online') {
-                    return `<span class="px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-mono" title="${escapeHtml(label)} er online">● ${escapeHtml(label)}</span>`;
+                    return `<span class="px-1.5 py-0.5 rounded-md bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/30 font-mono" data-tip="${escapeHtml(label)} er online">● ${escapeHtml(label)}</span>`;
                 }
                 if (state === 'ddg') {
-                    return `<span class="px-1.5 py-0.5 rounded-md bg-amber-500/10 text-amber-300 border border-amber-500/25 font-mono" title="${escapeHtml(label)} er bag DDoS-Guard/CAPTCHA">◐ ${escapeHtml(label)} DDG</span>`;
+                    return `<span class="px-1.5 py-0.5 rounded-md bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/30 font-mono" data-tip="${escapeHtml(label)} er bag DDoS-Guard/CAPTCHA">◐ ${escapeHtml(label)} DDG</span>`;
                 }
-                return `<span class="px-1.5 py-0.5 rounded-md bg-slate-800/80 text-slate-500 border border-slate-700/80 font-mono" title="${escapeHtml(label)} er offline">○ ${escapeHtml(label)}</span>`;
+                return `<span class="px-1.5 py-0.5 rounded-md bg-[#1A1815] text-[#7D766D] border border-[#2C2823] font-mono" data-tip="${escapeHtml(label)} er offline">○ ${escapeHtml(label)}</span>`;
             }).join('');
         }
     } catch (err) {
@@ -117,6 +118,7 @@ async function loadStoreMirrors(forceRefresh = false) {
         if (mirrorCacheBadge) mirrorCacheBadge.textContent = 'Fejl';
     }
 }
+window.loadStoreMirrors = loadStoreMirrors;
 
 window._lastBookSearchResults = [];
 
@@ -141,7 +143,7 @@ window.loadBookSearchDetails = async function (idx, forceRefresh = false) {
         return;
     }
 
-    panel.innerHTML = '<div class="text-[11px] text-slate-400 italic py-1">Henter beriget metadata (Google Books / Open Library)...</div>';
+    panel.innerHTML = '<div class="text-[11px] text-[#9E978D] italic py-1">Henter beriget metadata (Google Books / Open Library)...</div>';
 
     try {
         const params = new URLSearchParams();
@@ -174,7 +176,7 @@ window.loadBookSearchDetails = async function (idx, forceRefresh = false) {
         const rowPagesEl = document.getElementById(`book-row-pages-${idx}`);
         if (rowPagesEl) {
             const pTxt = _formatBookPagesText(b.pages, b.pages_estimated);
-            rowPagesEl.innerHTML = pTxt ? `Sidetal: <span class="text-slate-300">${escapeHtml(pTxt)}</span>` : '';
+            rowPagesEl.innerHTML = pTxt ? `Sidetal: <span class="text-[#CFC9BF]">${escapeHtml(pTxt)}</span>` : '';
         }
         const rowYearEl = document.getElementById(`book-row-year-${idx}`);
         if (rowYearEl && b.year) {
@@ -198,26 +200,26 @@ window.loadBookSearchDetails = async function (idx, forceRefresh = false) {
 
         panel.dataset.loaded = '1';
         panel.innerHTML = `
-            <div class="flex flex-col sm:flex-row gap-3.5 text-[11px] bg-slate-950/60 border border-slate-800 rounded-xl p-3">
-                ${coverProxySrc ? `<img src="${escapeHtml(coverProxySrc)}" alt="" onerror="this.style.display='none'" class="w-16 h-24 object-cover rounded-lg border border-slate-700 shrink-0 self-start">` : ''}
+            <div class="flex flex-col sm:flex-row gap-3.5 text-[11px] hairline-box rounded-xl p-3">
+                ${coverProxySrc ? `<img src="${escapeHtml(coverProxySrc)}" alt="" onerror="this.style.display='none'" class="w-16 h-24 object-cover rounded-lg border border-[#2C2823] shrink-0 self-start">` : ''}
                 <div class="flex-1 space-y-2 min-w-0">
-                    ${b.description ? `<p class="text-slate-300 leading-relaxed">${escapeHtml(b.description)}</p>` : '<p class="text-slate-500 italic">Ingen beskrivelse fundet for denne udgave.</p>'}
-                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1.5 text-[11px] text-slate-400">
-                        <div><span class="text-slate-500">Sidetal:</span> <span class="text-slate-200">${pagesTxt ? escapeHtml(pagesTxt + (b.pages_estimated ? ' (katalog)' : '')) : '-'}</span></div>
-                        <div><span class="text-slate-500">Forlag:</span> <span class="text-slate-200">${b.publisher ? escapeHtml(b.publisher) : '-'}</span></div>
-                        <div><span class="text-slate-500">Udgivet:</span> <span class="text-slate-200">${b.year ? escapeHtml(String(b.year)) : '-'}</span></div>
-                        <div><span class="text-slate-500">ISBN:</span> <span class="text-slate-200 font-mono">${b.isbn ? escapeHtml(b.isbn) : '-'}</span></div>
-                        <div><span class="text-slate-500">Serie:</span> <span class="text-slate-200">${b.series ? escapeHtml(b.series) : '-'}</span></div>
-                        <div><span class="text-slate-500">Vurdering:</span> <span class="text-slate-200">${b.rating ? escapeHtml(String(b.rating)) : '-'}</span></div>
+                    ${b.description ? `<p class="text-[#CFC9BF] leading-relaxed">${escapeHtml(b.description)}</p>` : '<p class="text-[#7D766D] italic">Ingen beskrivelse fundet for denne udgave.</p>'}
+                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1.5 text-[11px] text-[#9E978D]">
+                        <div><span class="text-[#7D766D]">Sidetal:</span> <span class="text-[#EFECE6]">${pagesTxt ? escapeHtml(pagesTxt + (b.pages_estimated ? ' (katalog)' : '')) : '-'}</span></div>
+                        <div><span class="text-[#7D766D]">Forlag:</span> <span class="text-[#EFECE6]">${b.publisher ? escapeHtml(b.publisher) : '-'}</span></div>
+                        <div><span class="text-[#7D766D]">Udgivet:</span> <span class="text-[#EFECE6]">${b.year ? escapeHtml(String(b.year)) : '-'}</span></div>
+                        <div><span class="text-[#7D766D]">ISBN:</span> <span class="text-[#EFECE6] font-mono">${b.isbn ? escapeHtml(b.isbn) : '-'}</span></div>
+                        <div><span class="text-[#7D766D]">Serie:</span> <span class="text-[#EFECE6]">${b.series ? escapeHtml(b.series) : '-'}</span></div>
+                        <div><span class="text-[#7D766D]">Vurdering:</span> <span class="text-[#EFECE6]">${b.rating ? escapeHtml(String(b.rating)) : '-'}</span></div>
                     </div>
-                    ${subjects.length ? `<div class="flex flex-wrap gap-1 pt-0.5">${subjects.map(s => `<span class="px-1.5 py-0.5 bg-slate-800 text-slate-300 border border-slate-700 rounded text-[10px]">${escapeHtml(s)}</span>`).join('')}</div>` : ''}
-                    <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/70">
-                        <div class="flex items-center gap-2 text-[10px] text-slate-500">
+                    ${subjects.length ? `<div class="flex flex-wrap gap-1 pt-0.5">${subjects.map(s => `<span class="px-1.5 py-0.5 bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] rounded text-[10px]">${escapeHtml(s)}</span>`).join('')}</div>` : ''}
+                    <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#2C2823]">
+                        <div class="flex items-center gap-2 text-[10px] text-[#7D766D]">
                             <span>Kilder: ${sources.length ? escapeHtml(sources.join(', ')) : 'kun basisdata'}</span>
-                            ${data.cached ? '<span class="px-1.5 py-0.5 bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 rounded">Cache</span>' : ''}
+                            ${data.cached ? '<span class="px-1.5 py-0.5 bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/30 rounded">Cache</span>' : ''}
                         </div>
                         <button type="button" data-action="book-details-refresh" data-book-idx="${idx}"
-                            class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded text-[10px] transition-colors cursor-pointer">
+                            class="px-2 py-0.5 bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] rounded text-[10px] cursor-pointer">
                             ↻ Genindlæs metadata
                         </button>
                     </div>
@@ -359,15 +361,15 @@ window.renderBookSearchResults = function () {
             ? `<div class="text-[11px] text-amber-300/90 mt-1">Aktive filtre: ${escapeHtml(activeFilters.join(' · '))}</div>`
             : '';
         const statusNote = statusHints.length
-            ? `<div class="text-[11px] text-slate-500 mt-1">${escapeHtml(statusHints.join(' · '))}</div>`
+            ? `<div class="text-[11px] text-[#7D766D] mt-1">${escapeHtml(statusHints.join(' · '))}</div>`
             : '';
         const resetCta = activeFilters.length
-            ? '<button type="button" data-action="reset-filters-search" class="mt-2.5 px-3 py-1 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30 rounded-lg text-[11px] font-medium cursor-pointer">✕ Nulstil filtre og søg igen</button>'
+            ? '<button type="button" data-action="reset-filters-search" class="mt-2.5 px-3 py-1 bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/35 rounded-lg text-[11px] font-medium cursor-pointer">✕ Nulstil filtre og søg igen</button>'
             : '';
         const baseMsg = results.length === 0
             ? 'Ingen bøger fundet for denne søgning.'
             : `Ingen ${escapeHtml(fmtDisplay)}-resultater fundet for denne søgning.`;
-        bookSearchResultsList.innerHTML = `<div class="p-5 text-center text-slate-400">${baseMsg}${filterNote}${statusNote}${resetCta}</div>`;
+        bookSearchResultsList.innerHTML = `<div class="p-5 text-center text-[#9E978D]">${baseMsg}${filterNote}${statusNote}${resetCta}</div>`;
     } else {
         bookSearchResultsList.innerHTML = filtered.map(({ b, origIdx }) => {
         const safeDlPage = safeHttpUrl(b.download_page);
@@ -375,12 +377,12 @@ window.renderBookSearchResults = function () {
         const inArchive = b.md5 && window._archivedBookMd5s && window._archivedBookMd5s.has(String(b.md5).toLowerCase());
         const isEpubHit = (b.format || 'epub').toLowerCase() === 'epub';
         const actionBtn = inArchive
-            ? `<button type="button" data-tab-switch="tab-archive" class="px-2.5 py-1 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/40 rounded text-[11px] font-semibold transition-colors cursor-pointer flex items-center gap-1" title="Bogen ligger allerede i dit bogarkiv og OPDS"><span>✓</span><span>I arkivet</span></button>`
+            ? `<button type="button" data-tab-switch="tab-archive" data-subtab="books" class="px-2.5 py-1 bg-[#6BA384]/20 text-[#8DC3A5] border border-[#6BA384]/40 rounded text-[11px] font-semibold cursor-pointer flex items-center gap-1" data-tip="Bogen ligger allerede i dit bogarkiv og OPDS"><span>✓</span><span>I arkivet</span></button>`
             : (b.md5
-                ? `<button type="button" data-action="queue-download" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 rounded text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1" title="Hent bogen i baggrunden til centralt arkiv og OPDS"><span>⬇</span><span>Hent til arkiv</span></button>`
+                ? `<button type="button" data-action="queue-download" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35 rounded text-[11px] font-medium cursor-pointer flex items-center gap-1" data-tip="Hent bogen i baggrunden til centralt arkiv og OPDS"><span>⬇</span><span>Hent til arkiv</span></button>`
                 : '');
         const pdfBtn = (b.md5 && isEpubHit)
-            ? `<button type="button" data-action="queue-download-pdf" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1" title="Hent bogen og konvertér direkte til Kindle-optimeret PDF i baggrunden"><span>📄</span><span>Hent som PDF</span></button>`
+            ? `<button type="button" data-action="queue-download-pdf" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/35 rounded text-[11px] font-medium cursor-pointer flex items-center gap-1" data-tip="Hent bogen og konvertér direkte til Kindle-optimeret PDF i baggrunden"><span>📄</span><span>Hent som PDF</span></button>`
             : '';
         const srcKey = String(b.source || '').toLowerCase();
         const srcMeta = _BOOK_SOURCE_BADGES[srcKey];
@@ -388,29 +390,29 @@ window.renderBookSearchResults = function () {
             ? `<span class="px-1.5 py-0.5 rounded font-mono text-[10px] border ${srcMeta.cls}">${escapeHtml(srcMeta.label)}</span>`
             : '';
         return `
-        <div class="p-3.5 hover:bg-slate-800/50 transition-colors">
+        <div class="p-3.5 transition-colors">
             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div class="space-y-1 max-w-2xl">
                     <div class="flex items-center gap-2 flex-wrap">
-                        <span class="font-bold text-white text-xs">${escapeHtml(b.title)}</span>
-                        <span id="book-row-year-${origIdx}" class="text-slate-400 text-[11px]">${b.year ? `(${escapeHtml(b.year)})` : ''}</span>
+                        <span class="font-semibold text-[#EFECE6] text-xs">${escapeHtml(b.title)}</span>
+                        <span id="book-row-year-${origIdx}" class="text-[#9E978D] text-[11px]">${b.year ? `(${escapeHtml(b.year)})` : ''}</span>
                     </div>
-                    <div class="flex flex-wrap items-center gap-x-3 text-[11px] text-slate-400">
-                        <span>Forfatter: <strong class="text-slate-300">${escapeHtml(b.author)}</strong></span>
-                        ${b.language ? `<span>Sprog: <span class="text-slate-300">${escapeHtml(b.language)}</span></span>` : ''}
-                        <span id="book-row-pages-${origIdx}">${pagesTxt ? `Sidetal: <span class="text-slate-300">${escapeHtml(pagesTxt)}</span>` : ''}</span>
-                        ${b.size ? `<span>Størrelse: <span class="text-slate-300">${escapeHtml(b.size)}</span></span>` : ''}
-                        ${b.series ? `<span>Serie: <span class="text-slate-300">${escapeHtml(b.series)}</span></span>` : ''}
-                        ${b.isbn ? `<span>ISBN: <span class="text-slate-300 font-mono">${escapeHtml(b.isbn)}</span></span>` : ''}
+                    <div class="flex flex-wrap items-center gap-x-3 text-[11px] text-[#9E978D]">
+                        <span>Forfatter: <strong class="text-[#CFC9BF]">${escapeHtml(b.author)}</strong></span>
+                        ${b.language ? `<span>Sprog: <span class="text-[#CFC9BF]">${escapeHtml(b.language)}</span></span>` : ''}
+                        <span id="book-row-pages-${origIdx}">${pagesTxt ? `Sidetal: <span class="text-[#CFC9BF]">${escapeHtml(pagesTxt)}</span>` : ''}</span>
+                        ${b.size ? `<span>Størrelse: <span class="text-[#CFC9BF]">${escapeHtml(b.size)}</span></span>` : ''}
+                        ${b.series ? `<span>Serie: <span class="text-[#CFC9BF]">${escapeHtml(b.series)}</span></span>` : ''}
+                        ${b.isbn ? `<span>ISBN: <span class="text-[#CFC9BF] font-mono">${escapeHtml(b.isbn)}</span></span>` : ''}
                     </div>
                 </div>
-                <div class="flex items-center gap-2 self-start sm:self-center shrink-0">
+                <div class="flex flex-wrap items-center gap-2 self-start sm:self-center shrink-0">
                     ${srcBadge}
-                    <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${b.format === 'epub' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${escapeHtml((b.format || 'epub').toUpperCase())}</span>
-                    <button type="button" data-action="book-details" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded text-[11px] font-medium transition-colors cursor-pointer">Detaljer</button>
+                    <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${b.format === 'epub' ? 'bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35' : 'bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823]'}">${escapeHtml((b.format || 'epub').toUpperCase())}</span>
+                    <button type="button" data-action="book-details" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-[#221F1B] text-[#EFECE6] border border-[#2C2823] rounded text-[11px] font-medium cursor-pointer">Detaljer</button>
                     ${actionBtn}
                     ${pdfBtn}
-                    ${safeDlPage ? `<a href="${escapeHtml(safeDlPage)}" target="_blank" rel="noopener" class="px-2 py-1 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded text-[11px] font-medium transition-colors" title="Åbn spejlside">↗</a>` : ''}
+                    ${safeDlPage ? `<a href="${escapeHtml(safeDlPage)}" target="_blank" rel="noopener" class="px-2 py-1 bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/35 rounded text-[11px] font-medium" data-tip="Åbn spejlside">↗</a>` : ''}
                 </div>
             </div>
             <div id="book-details-panel-${origIdx}" class="hidden mt-3"></div>
@@ -469,7 +471,7 @@ window.runBookSearch = async function (query) {
     if (bookSearchResultsBox) bookSearchResultsBox.classList.remove('hidden');
     if (bookSearchCount) bookSearchCount.textContent = `Søger efter "${query}"...`;
     if (bookSearchLatency) bookSearchLatency.textContent = '';
-    if (bookSearchResultsList) bookSearchResultsList.innerHTML = '<div class="p-4 text-center text-slate-400 italic">Søger over aktive kilder (LibGen / WeLib / Gutenberg / Archive / Anna)...</div>';
+    if (bookSearchResultsList) bookSearchResultsList.innerHTML = '<div class="p-4 text-center text-[#9E978D] italic">Søger over aktive kilder (LibGen / WeLib / Gutenberg / Archive / Anna)...</div>';
     if (bookSearchSubmitBtn) bookSearchSubmitBtn.disabled = true;
 
     const t0 = performance.now();
@@ -542,12 +544,21 @@ window.renderBooksArchive = function () {
     if (!booksTbody) return;
 
     const allBooks = Array.isArray(window._archivedBooksList) ? window._archivedBooksList : [];
+    const booksTabBadge = document.getElementById('archive-books-tab-badge');
+    if (booksTabBadge) {
+        if (allBooks.length > 0) {
+            booksTabBadge.textContent = String(allBooks.length);
+            booksTabBadge.classList.remove('hidden');
+        } else {
+            booksTabBadge.classList.add('hidden');
+        }
+    }
     const totalBytes = allBooks.reduce((sum, b) => sum + (b.size_bytes || 0), 0);
     const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
     if (booksStorageStat) booksStorageStat.textContent = allBooks.length ? `Samlet størrelse: ${totalMb} MB` : '';
 
     if (allBooks.length === 0) {
-        booksTbody.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-slate-500 italic">Ingen bøger i arkivet endnu. Hent en bog via Anna Fetch på din e-bogslæser eller søgefeltet ovenfor!</td></tr>';
+        booksTbody.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-[#7D766D] italic">Ingen bøger i arkivet endnu. Hent en bog via Anna Fetch på din e-bogslæser eller under Søg!</td></tr>';
         if (booksCountBadge) booksCountBadge.textContent = '0 bøger';
         if (paginationEl) paginationEl.classList.add('hidden');
         return;
@@ -589,7 +600,7 @@ window.renderBooksArchive = function () {
     }
 
     if (filtered.length === 0) {
-        booksTbody.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-slate-500 italic">Ingen bøger matcher dit filter i arkivet.</td></tr>';
+        booksTbody.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-[#7D766D] italic">Ingen bøger matcher dit filter i arkivet.</td></tr>';
         if (paginationEl) paginationEl.classList.add('hidden');
         return;
     }
@@ -623,37 +634,37 @@ window.renderBooksArchive = function () {
 
         const coverSrc = `/api/books/${encodeURIComponent(String(b.md5 || ''))}/cover`;
         return `
-            <tr class="hover:bg-slate-900/40 transition-colors">
+            <tr class="transition-colors">
                 <td class="py-3 px-4">
                     <div class="flex items-center gap-3">
-                        <div class="w-9 h-12 rounded-md border border-slate-700/80 bg-slate-900 overflow-hidden shrink-0 flex items-center justify-center">
+                        <div class="w-9 h-12 rounded-md border border-[#2C2823] bg-[#12110F] overflow-hidden shrink-0 flex items-center justify-center">
                             <img src="${escapeHtml(coverSrc)}" alt="" loading="lazy"
                                 onerror="this.style.display='none'; if(this.nextElementSibling) this.nextElementSibling.classList.remove('hidden');"
                                 class="w-full h-full object-cover">
-                            <span class="hidden text-slate-600 text-sm select-none">📖</span>
+                            <span class="hidden text-[#504940] text-sm select-none">📖</span>
                         </div>
                         <div class="min-w-0">
-                            <div class="font-bold text-white">${escapeHtml(b.title)}</div>
-                            <div class="text-[11px] text-slate-400">${escapeHtml(b.author)}</div>
+                            <div class="font-semibold text-[#EFECE6]">${escapeHtml(b.title)}</div>
+                            <div class="text-[11px] text-[#9E978D]">${escapeHtml(b.author)}</div>
                         </div>
                     </div>
                 </td>
-                <td class="py-3 px-4 font-mono text-[11px] text-amber-300/90 break-all max-w-xs">
+                <td class="py-3 px-4 font-mono text-[11px] text-[#D4A359] break-all max-w-xs hidden lg:table-cell">
                     ${escapeHtml(b.filename)}
                 </td>
                 <td class="py-3 px-4">
-                    <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${fmt === 'EPUB' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : (fmt === 'PDF' ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30' : (fmt === 'CBZ' ? 'bg-violet-500/15 text-violet-300 border border-violet-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'))}">${escapeHtml(fmt)}</span>${b.is_fixed_layout ? '<span class="ml-1 px-1.5 py-0.5 rounded font-mono text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40" title="Fixed-Layout EPUB">FXL</span>' : ''}
+                    <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${fmt === 'EPUB' ? 'bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35' : (fmt === 'PDF' ? 'bg-[#6E9BC0]/15 text-[#9AC0DE] border border-[#6E9BC0]/35' : (fmt === 'CBZ' ? 'bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/35' : 'bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823]'))}">${escapeHtml(fmt)}</span>${b.is_fixed_layout ? '<span class="ml-1 px-1.5 py-0.5 rounded font-mono text-[9px] font-bold bg-[#D4A359]/20 text-[#D4A359] border border-[#D4A359]/40" data-tip="Fixed-Layout EPUB">FXL</span>' : ''}
                 </td>
-                <td class="py-3 px-4 text-slate-300 font-mono text-[11px]">${escapeHtml(sizeStr)}</td>
-                <td class="py-3 px-4 text-slate-400 text-[11px]">${escapeHtml(dateStr)}</td>
+                <td class="py-3 px-4 text-[#CFC9BF] font-mono text-[11px] hidden sm:table-cell">${escapeHtml(sizeStr)}</td>
+                <td class="py-3 px-4 text-[#9E978D] text-[11px] hidden md:table-cell">${escapeHtml(dateStr)}</td>
                 <td class="py-3 px-4 text-right">
                     <div class="flex items-center justify-end gap-2">
-                        ${fmt === 'EPUB' ? `<button type="button" data-action="convert" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" data-fxl="${b.is_fixed_layout ? '1' : '0'}" class="px-2.5 py-1 ${b.is_fixed_layout ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40' : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'} rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95 cursor-pointer" title="Konvertér til PDF eller CBZ"><span>🖼️</span><span>Konvertér</span></button>` : ''}
-                        ${fmt === 'EPUB' ? `<button type="button" data-action="librarian" data-md5="${escapeHtml(b.md5)}" class="px-2.5 py-1 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95 cursor-pointer" title="Udtræk EPUB-metadata til Goodreads Librarian"><span>📚</span><span>Librarian</span></button>` : ''}
-                        <a href="/opds/download/${encodeURIComponent(String(b.md5 || ''))}" class="px-2.5 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95" title="Hent fil">
+                        ${fmt === 'EPUB' ? `<button type="button" data-action="convert" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" data-fxl="${b.is_fixed_layout ? '1' : '0'}" class="px-2.5 py-1 ${b.is_fixed_layout ? 'bg-[#D4A359]/20 text-[#D4A359] border border-[#D4A359]/40' : 'bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823]'} rounded-lg text-[11px] font-medium flex items-center gap-1 cursor-pointer" data-tip="Konvertér til PDF eller CBZ"><span>🖼️</span><span>Konvertér</span></button>` : ''}
+                        ${fmt === 'EPUB' ? `<button type="button" data-action="librarian" data-md5="${escapeHtml(b.md5)}" class="px-2.5 py-1 bg-[#6E9BC0]/15 text-[#9AC0DE] border border-[#6E9BC0]/35 rounded-lg text-[11px] font-medium flex items-center gap-1 cursor-pointer" data-tip="Udtræk EPUB-metadata til Goodreads Librarian"><span>📚</span><span>Librarian</span></button>` : ''}
+                        <a href="/opds/download/${encodeURIComponent(String(b.md5 || ''))}" class="px-2.5 py-1 bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35 rounded-lg text-[11px] font-medium flex items-center gap-1" data-tip="Hent fil">
                             <span>⬇</span> <span>Hent</span>
                         </a>
-                        <button type="button" data-action="delete-book" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" class="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 hover:border-red-500/30 rounded-lg text-[11px] font-medium transition-colors active:scale-95 cursor-pointer" title="Slet fra arkiv">
+                        <button type="button" data-action="delete-book" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" class="px-2.5 py-1 bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded-lg text-[11px] font-medium cursor-pointer" data-tip="Slet fra arkiv" aria-label="Slet fra arkiv">
                             <span>🗑️</span>
                         </button>
                     </div>
@@ -712,6 +723,7 @@ async function loadBooksArchive() {
         if (booksCountBadge) booksCountBadge.textContent = 'Fejl';
     }
 }
+window.loadBooksArchive = loadBooksArchive;
 
 window.deleteArchivedBook = async function (md5, title) {
     if (!confirm(`Er du sikker på, at du vil slette "${title}" fra det centrale bogarkiv?`)) return;
@@ -901,14 +913,14 @@ function initStore() {
                 await navigator.clipboard.writeText(text);
                 if (copyOpdsLabel) copyOpdsLabel.textContent = 'Kopieret! ✓';
                 setTimeout(() => {
-                    if (copyOpdsLabel) copyOpdsLabel.textContent = 'Kopier URL';
+                    if (copyOpdsLabel) copyOpdsLabel.textContent = 'Kopiér URL';
                 }, 2000);
             } catch (e) {
                 opdsFeedUrlInput.select();
                 document.execCommand('copy');
                 if (copyOpdsLabel) copyOpdsLabel.textContent = 'Kopieret! ✓';
                 setTimeout(() => {
-                    if (copyOpdsLabel) copyOpdsLabel.textContent = 'Kopier URL';
+                    if (copyOpdsLabel) copyOpdsLabel.textContent = 'Kopiér URL';
                 }, 2000);
             }
         });
@@ -918,12 +930,8 @@ function initStore() {
     initV16Panels();
     initGoodreadsPanel();
 
-    // Initial load
-    loadStoreMirrors();
-    loadBooksArchive();
+    // Initial load: only lightweight global status badges (other domains load lazily)
     pollBookJobs();
-    loadSavedArticles();
-    loadUdklipData();
     loadGoodreadsStatus();
 }
 
@@ -936,18 +944,18 @@ async function loadSavedArticles() {
         const data = await res.json();
         const items = data.articles || [];
         if (items.length === 0) {
-            listEl.innerHTML = '<div class="py-3 text-slate-500 italic">Ingen gemte artikler endnu.</div>';
+            listEl.innerHTML = '<div class="py-3 text-[#7D766D] italic">Ingen gemte artikler endnu.</div>';
             return;
         }
         listEl.innerHTML = items.map(a => `
             <div class="py-2.5 flex items-center justify-between gap-2">
                 <div class="min-w-0">
-                    <div class="font-semibold text-white truncate">${escapeHtml(a.title)}</div>
-                    <div class="text-[11px] text-slate-400">${escapeHtml(a.author)} · ${Math.max(1, Math.round((a.size_bytes || 0) / 1024))} KB</div>
+                    <div class="font-semibold text-[#EFECE6] truncate">${escapeHtml(a.title)}</div>
+                    <div class="text-[11px] text-[#9E978D]">${escapeHtml(a.author)} · ${Math.max(1, Math.round((a.size_bytes || 0) / 1024))} KB</div>
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
-                    <a href="/opds/articles/download/${encodeURIComponent(String(a.md5 || ''))}" class="px-2 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded text-[11px]">EPUB</a>
-                    <button type="button" data-action="delete-article" data-md5="${escapeHtml(a.md5)}" class="px-2 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 rounded text-[11px] cursor-pointer">×</button>
+                    <a href="/opds/articles/download/${encodeURIComponent(String(a.md5 || ''))}" class="px-2 py-1 bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35 rounded text-[11px]">EPUB</a>
+                    <button type="button" data-action="delete-article" data-md5="${escapeHtml(a.md5)}" class="px-2 py-1 bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded text-[11px] cursor-pointer" aria-label="Slet artikel">×</button>
                 </div>
             </div>
         `).join('');
@@ -961,6 +969,7 @@ async function loadSavedArticles() {
         }
     } catch (e) { }
 }
+window.loadSavedArticles = loadSavedArticles;
 
 window.deleteSavedArticle = async function (md5) {
     try {
@@ -988,30 +997,31 @@ async function loadUdklipData() {
         if (badgeEl) badgeEl.textContent = `${highlights.length} citater · ${vocab.length} gloser`;
 
         if (highlights.length === 0 && vocab.length === 0) {
-            listEl.innerHTML = '<div class="py-3 text-slate-500 italic">Ingen synkroniserede citater eller gloser endnu.</div>';
+            listEl.innerHTML = '<div class="py-3 text-[#7D766D] italic">Ingen synkroniserede citater eller gloser endnu.</div>';
             return;
         }
         const parts = [];
         highlights.slice(0, 20).forEach(h => {
             parts.push(`
                 <div class="py-2.5 space-y-1">
-                    <div class="text-slate-200">»${escapeHtml(h.quote_text)}«</div>
-                    ${h.note ? `<div class="text-[11px] text-amber-300">Note: ${escapeHtml(h.note)}</div>` : ''}
-                    <div class="text-[10px] text-slate-500">${escapeHtml(h.book_title || 'Ukendt bog')}${h.chapter ? ' · ' + escapeHtml(h.chapter) : ''}</div>
+                    <div class="text-[#EFECE6]">»${escapeHtml(h.quote_text)}«</div>
+                    ${h.note ? `<div class="text-[11px] text-[#D4A359]">Note: ${escapeHtml(h.note)}</div>` : ''}
+                    <div class="text-[10px] text-[#7D766D]">${escapeHtml(h.book_title || 'Ukendt bog')}${h.chapter ? ' · ' + escapeHtml(h.chapter) : ''}</div>
                 </div>
             `);
         });
         vocab.slice(0, 20).forEach(v => {
             parts.push(`
                 <div class="py-2 space-y-0.5">
-                    <div class="font-semibold text-cyan-300">${escapeHtml(v.word)} <span class="text-[10px] font-normal text-slate-500">(${escapeHtml(v.book_title || 'Glosebog')})</span></div>
-                    ${v.context ? `<div class="text-[11px] text-slate-400">${escapeHtml(v.context)}</div>` : ''}
+                    <div class="font-semibold text-[#9AC0DE]">${escapeHtml(v.word)} <span class="text-[10px] font-normal text-[#7D766D]">(${escapeHtml(v.book_title || 'Glosebog')})</span></div>
+                    ${v.context ? `<div class="text-[11px] text-[#9E978D]">${escapeHtml(v.context)}</div>` : ''}
                 </div>
             `);
         });
         listEl.innerHTML = parts.join('');
     } catch (e) { }
 }
+window.loadUdklipData = loadUdklipData;
 
 function initV16Panels() {
     const saveBtn = document.getElementById('article-save-btn');
@@ -1100,11 +1110,11 @@ function initEpubUpload() {
         const wash = washCheckbox ? washCheckbox.checked : true;
         statusBox.classList.remove('hidden');
         statusBox.innerHTML = `
-            <div class="flex items-center gap-3 text-cyan-300">
+            <div class="flex items-center gap-3 text-[#8DC3A5]">
                 <span class="animate-spin text-lg">↻</span>
                 <div>
-                    <div class="font-bold">Uploader "${escapeHtml(file.name)}"...</div>
-                    <div class="text-[11px] text-slate-400">
+                    <div class="font-semibold">Uploader "${escapeHtml(file.name)}"...</div>
+                    <div class="text-[11px] text-[#9E978D]">
                         ${wash ? 'Kører Bogvaskeri v2.0: DOM OCR-heling, typografi, CSS/billed-rens og offline leksikoncache...' : 'Gemmer i arkivet...'}
                     </div>
                 </div>
@@ -1133,22 +1143,22 @@ function initEpubUpload() {
             let statsHtml = '';
             if (b.washed && l) {
                 statsHtml = `
-                    <div class="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-300 bg-slate-950/60 p-2.5 rounded-lg border border-slate-800">
-                        <div>Helede afsnit: <strong class="text-cyan-400 font-mono">${l.paragraphs_healed || 0}</strong></div>
-                        <div>Indlejrede ord: <strong class="text-amber-400 font-mono">${l.prewarmed_words || 0}</strong></div>
-                        <div>Sprog: <strong class="text-emerald-400 font-mono">${(l.detected_language || 'da').toUpperCase()}</strong></div>
-                        <div>Tid: <strong class="text-slate-400 font-mono">${l.processing_ms || 0} ms</strong></div>
+                    <div class="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-[#CFC9BF] hairline-box p-2.5 rounded-lg">
+                        <div>Helede afsnit: <strong class="text-[#8DC3A5] font-mono">${l.paragraphs_healed || 0}</strong></div>
+                        <div>Indlejrede ord: <strong class="text-[#D4A359] font-mono">${l.prewarmed_words || 0}</strong></div>
+                        <div>Sprog: <strong class="text-[#8DC3A5] font-mono">${(l.detected_language || 'da').toUpperCase()}</strong></div>
+                        <div>Tid: <strong class="text-[#9E978D] font-mono">${l.processing_ms || 0} ms</strong></div>
                     </div>
                 `;
             }
 
             statusBox.innerHTML = `
-                <div class="space-y-1.5 text-emerald-400">
-                    <div class="flex items-center gap-2 font-bold text-sm">
+                <div class="space-y-1.5 text-[#8DC3A5]">
+                    <div class="flex items-center gap-2 font-semibold text-sm">
                         <span>✓</span> <span>Bogen "${escapeHtml(b.title || file.name)}" er klar!</span>
                     </div>
-                    <p class="text-[11px] text-slate-300">
-                        Gemt som <code class="text-amber-300 font-mono">${escapeHtml(b.filename || '')}</code> i arkivet. Den kan nu hentes med det samme på din Kindle eller CrossPoint via OPDS!
+                    <p class="text-[11px] text-[#CFC9BF]">
+                        Gemt som <code class="text-[#D4A359] font-mono">${escapeHtml(b.filename || '')}</code> i arkivet. Den kan nu hentes med det samme på din Kindle eller CrossPoint via OPDS!
                     </p>
                     ${statsHtml}
                 </div>
@@ -1182,28 +1192,28 @@ function _applyStatusBadge(el, mode, labels) {
         el.className = 'text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-2.5 py-0.5 rounded-full font-mono shrink-0';
     } else {
         el.textContent = labels.unconfigured;
-        el.className = 'text-[10px] bg-slate-800 text-slate-400 border border-slate-700 px-2.5 py-0.5 rounded-full font-mono shrink-0';
+        el.className = 'text-[10px] bg-[#221F1B] text-[#9E978D] border border-[#2C2823] px-2.5 py-0.5 rounded-full font-mono shrink-0';
     }
 }
 
 function _applyStatusDot(dotEl, cardEl, mode) {
     if (dotEl) {
         if (mode === 'active') {
-            dotEl.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-sm shadow-emerald-400/50 animate-pulse shrink-0';
+            dotEl.className = 'w-2.5 h-2.5 rounded-full bg-[#6BA384] shadow-sm shadow-[#6BA384]/50 animate-pulse shrink-0';
         } else if (mode === 'expired' || mode === 'error') {
             dotEl.className = 'w-2.5 h-2.5 rounded-full bg-red-400 shrink-0';
         } else if (mode === 'inactive') {
-            dotEl.className = 'w-2.5 h-2.5 rounded-full bg-amber-400 shrink-0';
+            dotEl.className = 'w-2.5 h-2.5 rounded-full bg-[#D4A359] shrink-0';
         } else {
-            dotEl.className = 'w-2.5 h-2.5 rounded-full bg-slate-600 shrink-0';
+            dotEl.className = 'w-2.5 h-2.5 rounded-full bg-[#504940] shrink-0';
         }
     }
     if (cardEl) {
-        cardEl.classList.remove('border-emerald-500/40', 'border-red-500/40', 'border-amber-500/30', 'border-slate-800');
-        if (mode === 'active') cardEl.classList.add('border-emerald-500/40');
+        cardEl.classList.remove('border-emerald-500/40', 'border-red-500/40', 'border-amber-500/30', 'border-slate-800', 'border-[#2C2823]', 'border-[#6BA384]/40', 'border-[#D4A359]/35');
+        if (mode === 'active') cardEl.classList.add('border-[#6BA384]/40');
         else if (mode === 'expired' || mode === 'error') cardEl.classList.add('border-red-500/40');
-        else if (mode === 'inactive') cardEl.classList.add('border-amber-500/30');
-        else cardEl.classList.add('border-slate-800');
+        else if (mode === 'inactive') cardEl.classList.add('border-[#D4A359]/35');
+        else cardEl.classList.add('border-[#2C2823]');
     }
 }
 
@@ -1242,16 +1252,16 @@ async function loadGoodreadsStatus() {
         const archiveGrDetail = document.getElementById('archive-gr-detail');
         if (archiveGrDetail) {
             if (grMode === 'active') archiveGrDetail.textContent = `Aktiv · Forbundet som ${cfg.user_name || cfg.user_id || 'bruger'} · ${data.want_to_read_count || 0} Want-to-Read`;
-            else if (grMode === 'expired') archiveGrDetail.textContent = cfg.last_error || 'Session udløbet — forny cookie i Admin';
-            else if (grMode === 'inactive') archiveGrDetail.textContent = 'Cookie gemt, men synk er slået fra i Admin';
-            else archiveGrDetail.textContent = 'Ikke konfigureret endnu — opsæt i Admin';
+            else if (grMode === 'expired') archiveGrDetail.textContent = cfg.last_error || 'Session udløbet — forny cookie i Opsætning';
+            else if (grMode === 'inactive') archiveGrDetail.textContent = 'Cookie gemt, men synk er slået fra i Opsætning';
+            else archiveGrDetail.textContent = 'Ikke konfigureret endnu — opsæt i Opsætning';
         }
         const archiveCpDetail = document.getElementById('archive-cp-detail');
         if (archiveCpDetail) {
             if (cpMode === 'active') archiveCpDetail.textContent = `Aktiv · Bruger: ${cfg.crosspoint_username} · Poller hver ${cfg.crosspoint_poll_seconds || 300}s${cfg.crosspoint_last_poll_at ? ' · Sidst: ' + cfg.crosspoint_last_poll_at.slice(11, 19) : ''}`;
             else if (cpMode === 'error') archiveCpDetail.textContent = cfg.crosspoint_last_error || 'Forbindelsesfejl';
-            else if (cpMode === 'inactive') archiveCpDetail.textContent = `Bruger '${cfg.crosspoint_username}' gemt, men poller er slået fra i Admin`;
-            else archiveCpDetail.textContent = 'Ikke konfigureret endnu — opsæt i Admin';
+            else if (cpMode === 'inactive') archiveCpDetail.textContent = `Bruger '${cfg.crosspoint_username}' gemt, men poller er slået fra i Opsætning`;
+            else archiveCpDetail.textContent = 'Ikke konfigureret endnu — opsæt i Opsætning';
         }
 
         // Admin summary cards
@@ -1293,14 +1303,19 @@ async function loadGoodreadsStatus() {
 
         const warningEl = document.getElementById('gr-auth-warning');
         const warningText = document.getElementById('gr-auth-warning-text');
+        const grNeedsAuth = !!(cfg.enabled && !cfg.session_valid);
         if (warningEl && warningText) {
-            if (cfg.enabled && !cfg.session_valid) {
+            if (grNeedsAuth) {
                 warningEl.classList.remove('hidden');
-                warningText.textContent = cfg.last_error || 'Indsæt ny Goodreads-cookie i Admin for at genoptage og afvikle ventende synkroniseringer.';
+                warningText.textContent = cfg.last_error || 'Indsæt ny Goodreads-cookie under Opsætning → Integrationer & AI for at genoptage synkroniseringer.';
             } else {
                 warningEl.classList.add('hidden');
             }
         }
+        ['nav-settings-alert-dot', 'mobile-settings-alert-dot', 'settings-integrations-dot'].forEach(dotId => {
+            const dotEl = document.getElementById(dotId);
+            if (dotEl) dotEl.classList.toggle('hidden', !grNeedsAuth);
+        });
 
         // Populate Admin settings inputs
         const enEl = document.getElementById('gr-enabled-checkbox');
@@ -1363,7 +1378,7 @@ function _setGoodreadsActionStatus(text, tone = 'muted') {
     if (tone === 'ok') el.className = 'text-[11px] text-emerald-400 shrink-0';
     else if (tone === 'warn') el.className = 'text-[11px] text-amber-300 shrink-0';
     else if (tone === 'err') el.className = 'text-[11px] text-red-400 shrink-0';
-    else el.className = 'text-[11px] text-slate-400 shrink-0';
+    else el.className = 'text-[11px] text-[#9E978D] shrink-0';
     el.textContent = text || '';
 }
 
@@ -1374,6 +1389,15 @@ function renderGoodreadsPendingReviews(pending) {
     if (!box || !list) return;
 
     if (badge) badge.textContent = String(pending.length);
+    const syncTabBadge = document.getElementById('archive-sync-pending-badge');
+    if (syncTabBadge) {
+        if (pending.length > 0) {
+            syncTabBadge.textContent = String(pending.length);
+            syncTabBadge.classList.remove('hidden');
+        } else {
+            syncTabBadge.classList.add('hidden');
+        }
+    }
     if (pending.length === 0) {
         box.classList.add('hidden');
         list.innerHTML = '';
@@ -1386,21 +1410,21 @@ function renderGoodreadsPendingReviews(pending) {
         const candHtml = cands.map(c => {
             const safeCover = safeHttpUrl(c.cover_url);
             return `
-            <div class="p-3 rounded-lg bg-slate-900/90 border border-slate-800 flex items-center justify-between gap-3">
+            <div class="p-3 rounded-lg bg-[#1A1815] border border-[#2C2823] flex items-center justify-between gap-3">
                 <div class="flex items-center gap-3 min-w-0">
-                    ${safeCover ? `<img src="${escapeHtml(safeCover)}" alt="" class="w-9 h-12 object-cover rounded border border-slate-700 shrink-0">` : ''}
+                    ${safeCover ? `<img src="${escapeHtml(safeCover)}" alt="" class="w-9 h-12 object-cover rounded border border-[#2C2823] shrink-0">` : ''}
                     <div class="min-w-0">
-                        <div class="font-semibold text-white truncate">
+                        <div class="font-semibold text-[#EFECE6] truncate">
                             ${escapeHtml(c.title || m.title)}
-                            ${c.in_want_to_read ? '<span class="ml-1 text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-1.5 py-0.5 rounded">Want to Read</span>' : ''}
+                            ${c.in_want_to_read ? '<span class="ml-1 text-[10px] bg-[#D4A359]/20 text-[#D4A359] border border-[#D4A359]/35 px-1.5 py-0.5 rounded">Want to Read</span>' : ''}
                         </div>
-                        <div class="text-[11px] text-slate-400">
+                        <div class="text-[11px] text-[#9E978D]">
                             ${escapeHtml(c.author || m.author)} · ${escapeHtml(c.edition_format || 'Udgave')} · ${escapeHtml(c.num_pages || '?')} s.${c.pub_year ? ' · ' + escapeHtml(c.pub_year) : ''}${c.ratings_count ? ' · ' + Number(c.ratings_count).toLocaleString('da-DK') + ' ratings' : ''}
                         </div>
                     </div>
                 </div>
                 <button type="button" data-action="gr-resolve" data-book-key="${escapeHtml(m.book_key)}" data-book-id="${escapeHtml(String(c.goodreads_book_id || ''))}"
-                    class="px-3 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer">
+                    class="px-3 py-1.5 bg-[#6BA384]/20 text-[#8DC3A5] border border-[#6BA384]/40 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer">
                     Vælg udgave
                 </button>
             </div>
@@ -1408,26 +1432,26 @@ function renderGoodreadsPendingReviews(pending) {
         }).join('');
 
         return `
-            <div class="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3" data-gr-pending-card="1">
+            <div class="p-4 rounded-xl hairline-box space-y-3" data-gr-pending-card="1">
                 <div class="flex items-center justify-between gap-2">
                     <div>
-                        <div class="text-sm font-bold text-white">${escapeHtml(m.title || m.book_key)}</div>
-                        <div class="text-[11px] text-slate-400">${escapeHtml(m.author || 'Ukendt forfatter')}</div>
+                        <div class="text-sm font-semibold text-[#EFECE6]">${escapeHtml(m.title || m.book_key)}</div>
+                        <div class="text-[11px] text-[#9E978D]">${escapeHtml(m.author || 'Ukendt forfatter')}</div>
                     </div>
                     <div class="flex items-center gap-1.5 shrink-0">
-                        ${m.has_bound_edition ? `<button type="button" data-action="gr-restore-key" data-book-key="${escapeHtml(m.book_key)}" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[11px] cursor-pointer">Annuller</button>` : ''}
+                        ${m.has_bound_edition ? `<button type="button" data-action="gr-restore-key" data-book-key="${escapeHtml(m.book_key)}" class="px-2.5 py-1 bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] rounded text-[11px] cursor-pointer">Annuller</button>` : ''}
                         <button type="button" data-action="gr-ignore" data-book-key="${escapeHtml(m.book_key)}"
-                            class="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 rounded text-[11px] cursor-pointer">
+                            class="px-2.5 py-1 bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded text-[11px] cursor-pointer">
                             Ignorer
                         </button>
                     </div>
                 </div>
-                <div class="space-y-2">${candHtml || '<div class="text-xs text-slate-500 italic">Ingen automatiske kandidater fundet.</div>'}</div>
+                <div class="space-y-2">${candHtml || '<div class="text-xs text-[#7D766D] italic">Ingen automatiske kandidater fundet.</div>'}</div>
                 <div class="flex items-center gap-2 pt-1">
                     <input type="text" placeholder="Eller indsæt Goodreads URL / book ID..."
-                        class="gr-manual-id-input flex-1 px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200">
+                        class="gr-manual-id-input flex-1 px-2.5 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs text-[#EFECE6]">
                     <button type="button" data-action="gr-manual" data-book-key="${escapeHtml(m.book_key)}"
-                        class="px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-lg text-xs font-semibold cursor-pointer">
+                        class="px-3 py-1.5 bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/35 rounded-lg text-xs font-semibold cursor-pointer">
                         Bind ID
                     </button>
                 </div>
@@ -1505,8 +1529,8 @@ function renderUnifiedGoodreadsBooks(books) {
             if (labels[key]) btn.textContent = labels[key];
             const active = _grActiveFilter === key;
             btn.className = active
-                ? 'gr-filter-btn px-3 py-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 font-semibold cursor-pointer'
-                : 'gr-filter-btn px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-800/70 text-slate-300 hover:text-white font-semibold cursor-pointer';
+                ? 'gr-filter-btn px-3 py-1.5 rounded-lg border domain-pill-active font-medium cursor-pointer'
+                : 'gr-filter-btn px-3 py-1.5 rounded-lg border border-[#2C2823] bg-[#1A1815] text-[#CFC9BF] font-medium cursor-pointer';
         });
         if (!filterContainer.dataset.bound) {
             filterContainer.dataset.bound = '1';
@@ -1527,32 +1551,32 @@ function renderUnifiedGoodreadsBooks(books) {
     const renderMatchedRow = (b, isFinished) => {
         const pct = Math.max(0, Math.min(100, Math.round(b.display_pct || 0)));
         const shelfBadge = isFinished
-            ? '<span class="text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2 py-0.5 rounded-full shrink-0">Læst</span>'
-            : '<span class="text-[10px] bg-blue-500/15 text-blue-300 border border-blue-500/30 px-2 py-0.5 rounded-full shrink-0">Læser nu</span>';
-        const barColor = isFinished ? 'bg-emerald-500' : 'bg-blue-400';
+            ? '<span class="text-[10px] bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35 px-2 py-0.5 rounded-full shrink-0">Læst</span>'
+            : '<span class="text-[10px] bg-[#6E9BC0]/15 text-[#9AC0DE] border border-[#6E9BC0]/35 px-2 py-0.5 rounded-full shrink-0">Læser nu</span>';
+        const barColor = isFinished ? 'bg-[#6BA384]' : 'bg-[#6E9BC0]';
         return `
             <div class="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div class="min-w-0 flex-1 space-y-1.5">
                     <div class="flex flex-wrap items-center gap-1.5">
-                        <span class="font-semibold text-white">${escapeHtml(b.matched_title || b.title)}</span>
+                        <span class="font-semibold text-[#EFECE6]">${escapeHtml(b.matched_title || b.title)}</span>
                         ${shelfBadge}
-                        ${b.is_reread ? '<span class="text-[10px] bg-purple-500/15 text-purple-300 border border-purple-500/30 px-2 py-0.5 rounded-full">Genlæsning</span>' : ''}
+                        ${b.is_reread ? '<span class="text-[10px] bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/35 px-2 py-0.5 rounded-full">Genlæsning</span>' : ''}
                     </div>
-                    <div class="text-[11px] text-slate-400">${_formatBookMetaLine(b)}</div>
+                    <div class="text-[11px] text-[#9E978D]">${_formatBookMetaLine(b)}</div>
                     <div class="flex items-center gap-2 max-w-xs">
-                        <div class="flex-1 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                        <div class="flex-1 h-1.5 bg-[#2C2823] rounded-full overflow-hidden">
                             <div class="${barColor} h-full rounded-full" style="width: ${pct}%"></div>
                         </div>
-                        <span class="text-[10px] font-mono text-slate-400 tabular-nums">${pct}%</span>
+                        <span class="text-[10px] font-mono text-[#9E978D] tabular-nums">${pct}%</span>
                     </div>
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
                     <button type="button" data-action="gr-reopen" data-book-key="${escapeHtml(b.book_key)}"
-                        class="px-2.5 py-1 bg-slate-800 hover:bg-amber-500/20 text-slate-300 hover:text-amber-300 border border-slate-700 rounded-lg text-[11px] cursor-pointer" title="Skift Goodreads-udgave">
+                        class="px-2.5 py-1 bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] rounded-lg text-[11px] cursor-pointer" data-tip="Skift Goodreads-udgave">
                         Skift udgave
                     </button>
                     <button type="button" data-action="gr-ignore-idx" data-book-idx="${b._idx}"
-                        class="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 rounded-lg text-[11px] cursor-pointer" title="Stop synk til Goodreads og skjul">
+                        class="px-2.5 py-1 bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded-lg text-[11px] cursor-pointer" data-tip="Stop synk til Goodreads og skjul">
                         Stop synk
                     </button>
                 </div>
@@ -1561,28 +1585,28 @@ function renderUnifiedGoodreadsBooks(books) {
     };
 
     readingList.innerHTML = reading.length === 0
-        ? '<div class="py-4 text-slate-500 italic">Ingen aktive bøger synkes med Goodreads lige nu.</div>'
+        ? '<div class="py-4 text-[#7D766D] italic">Ingen aktive bøger synkes med Goodreads lige nu.</div>'
         : reading.map(b => renderMatchedRow(b, false)).join('');
 
     localList.innerHTML = local.length === 0
-        ? '<div class="py-4 text-slate-500 italic">Ingen bøger venter på dine læsere.</div>'
+        ? '<div class="py-4 text-[#7D766D] italic">Ingen bøger venter på dine læsere.</div>'
         : local.map(b => `
             <div class="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div class="min-w-0 flex-1 space-y-1">
                     <div class="flex flex-wrap items-center gap-1.5">
-                        <span class="font-semibold text-white">${escapeHtml(b.title || b.filename || b.book_key)}</span>
-                        ${b.in_want_to_read ? '<span class="text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded-full">Want to Read</span>' : ''}
-                        ${b.reason_label ? `<span class="text-[10px] bg-slate-800 text-slate-300 border border-slate-700 px-2 py-0.5 rounded-full">${escapeHtml(b.reason_label)}</span>` : ''}
+                        <span class="font-semibold text-[#EFECE6]">${escapeHtml(b.title || b.filename || b.book_key)}</span>
+                        ${b.in_want_to_read ? '<span class="text-[10px] bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/35 px-2 py-0.5 rounded-full">Want to Read</span>' : ''}
+                        ${b.reason_label ? `<span class="text-[10px] bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] px-2 py-0.5 rounded-full">${escapeHtml(b.reason_label)}</span>` : ''}
                     </div>
-                    <div class="text-[11px] text-slate-400">${_formatBookMetaLine(b)}</div>
+                    <div class="text-[11px] text-[#9E978D]">${_formatBookMetaLine(b)}</div>
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
                     <button type="button" data-action="gr-sync-idx" data-book-idx="${b._idx}"
-                        class="px-2.5 py-1 bg-blue-500/15 hover:bg-blue-500/25 text-blue-300 border border-blue-500/30 rounded-lg text-[11px] font-semibold cursor-pointer">
+                        class="px-2.5 py-1 bg-[#6E9BC0]/15 text-[#9AC0DE] border border-[#6E9BC0]/35 rounded-lg text-[11px] font-semibold cursor-pointer">
                         Synk til Goodreads
                     </button>
                     <button type="button" data-action="gr-ignore-idx" data-book-idx="${b._idx}"
-                        class="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 rounded-lg text-[11px] cursor-pointer">
+                        class="px-2.5 py-1 bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded-lg text-[11px] cursor-pointer">
                         Ignorer
                     </button>
                 </div>
@@ -1590,19 +1614,19 @@ function renderUnifiedGoodreadsBooks(books) {
         `).join('');
 
     finishedList.innerHTML = finished.length === 0
-        ? '<div class="py-4 text-slate-500 italic">Ingen færdiglæste bøger endnu.</div>'
+        ? '<div class="py-4 text-[#7D766D] italic">Ingen færdiglæste bøger endnu.</div>'
         : finished.map(b => renderMatchedRow(b, true)).join('');
 
     ignoredList.innerHTML = ignored.length === 0
-        ? '<div class="py-4 text-slate-500 italic">Ingen ignorerede bøger.</div>'
+        ? '<div class="py-4 text-[#7D766D] italic">Ingen ignorerede bøger.</div>'
         : ignored.map(b => `
             <div class="py-3 flex items-center justify-between gap-3">
                 <div class="min-w-0 space-y-0.5">
-                    <div class="font-semibold text-slate-300 truncate">${escapeHtml(b.title || b.matched_title || b.book_key)}</div>
-                    <div class="text-[11px] text-slate-500">${_formatBookMetaLine(b)}</div>
+                    <div class="font-semibold text-[#CFC9BF] truncate">${escapeHtml(b.title || b.matched_title || b.book_key)}</div>
+                    <div class="text-[11px] text-[#7D766D]">${_formatBookMetaLine(b)}</div>
                 </div>
                 <button type="button" data-action="gr-restore-idx" data-book-idx="${b._idx}"
-                    class="px-2.5 py-1 bg-slate-800 hover:bg-emerald-500/20 text-slate-300 hover:text-emerald-300 border border-slate-700 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer">
+                    class="px-2.5 py-1 bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer">
                     Gendan
                 </button>
             </div>
@@ -1666,7 +1690,7 @@ window.syncUnifiedBook = async function (book, btnEl) {
         if (data.status === 'needs_auth') {
             _setGoodreadsActionStatus('⚠️ Goodreads-session udløbet', 'err');
         } else if (data.status === 'disabled') {
-            _setGoodreadsActionStatus('⚠️ Slå Goodreads-synk til i Admin først', 'warn');
+            _setGoodreadsActionStatus('⚠️ Slå Goodreads-synk til i Opsætning først', 'warn');
         } else {
             _setGoodreadsActionStatus(`✓ Synket "${book.title || 'bog'}"`, 'ok');
         }
@@ -1821,7 +1845,7 @@ window.showLibrarianMetadata = async function (md5) {
     const copyAllBtn = document.getElementById('librarian-copy-all-btn');
     if (!modal || !body) return;
     if (statusEl) statusEl.textContent = '';
-    body.innerHTML = '<div class="py-4 text-slate-400">Henter EPUB-metadata...</div>';
+    body.innerHTML = '<div class="py-4 text-[#9E978D]">Henter EPUB-metadata...</div>';
     modal.classList.remove('hidden');
 
     try {
@@ -1842,27 +1866,27 @@ window.showLibrarianMetadata = async function (md5) {
         ];
         const coverUrl = `/api/books/${encodeURIComponent(md5)}/cover`;
         const coverCardHtml = `
-            <div class="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 flex items-center gap-3.5" data-librarian-cover-box="1">
+            <div class="p-2.5 rounded-lg hairline-box flex items-center gap-3.5" data-librarian-cover-box="1">
                 <img src="${escapeHtml(coverUrl)}" alt=""
                     onerror="const box = this.closest('[data-librarian-cover-box]'); if(box) box.style.display='none';"
-                    class="w-14 h-20 object-cover rounded border border-slate-700 shrink-0">
+                    class="w-14 h-20 object-cover rounded border border-[#2C2823] shrink-0">
                 <div class="min-w-0 space-y-1">
-                    <div class="text-[10px] uppercase tracking-wider text-slate-500">Bogforside</div>
-                    <div class="text-xs text-slate-300 truncate">${escapeHtml(m.title || '')}</div>
+                    <div class="text-[10px] text-[#9E978D]">Bogforside</div>
+                    <div class="text-xs text-[#EFECE6] truncate">${escapeHtml(m.title || '')}</div>
                     <a href="${escapeHtml(coverUrl)}" download="${escapeHtml((m.title || 'cover').replace(/[^a-zA-Z0-9_-]+/g, '_'))}.jpg"
-                        class="inline-flex items-center gap-1 px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded text-[10px] transition-colors">
+                        class="inline-flex items-center gap-1 px-2 py-0.5 bg-[#221F1B] text-[#EFECE6] border border-[#2C2823] rounded text-[10px]">
                         <span>⬇</span><span>Hent forside (.jpg)</span>
                     </a>
                 </div>
             </div>
         `;
         body.innerHTML = coverCardHtml + rows.map(([label, val], idx) => `
-            <div class="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800 flex items-start justify-between gap-3">
+            <div class="p-2.5 rounded-lg hairline-box flex items-start justify-between gap-3">
                 <div class="min-w-0">
-                    <div class="text-[10px] uppercase tracking-wider text-slate-500">${escapeHtml(label)}</div>
-                    <div class="text-slate-200 mt-0.5 break-words">${val ? escapeHtml(String(val)) : '<span class="text-slate-600 italic">-</span>'}</div>
+                    <div class="text-[10px] text-[#9E978D]">${escapeHtml(label)}</div>
+                    <div class="text-[#EFECE6] mt-0.5 break-words">${val ? escapeHtml(String(val)) : '<span class="text-[#7D766D] italic">-</span>'}</div>
                 </div>
-                ${val ? `<button type="button" data-copy-idx="${idx}" class="librarian-row-copy px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-[10px] shrink-0 cursor-pointer">Kopiér</button>` : ''}
+                ${val ? `<button type="button" data-copy-idx="${idx}" class="librarian-row-copy px-2 py-1 bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] rounded text-[10px] shrink-0 cursor-pointer">Kopiér</button>` : ''}
             </div>
         `).join('');
         body.querySelectorAll('.librarian-row-copy').forEach(btn => {
@@ -1896,7 +1920,7 @@ window.openBookConvertModal = function (md5, title, isFxl) {
     const pdfRadio = document.querySelector('input[name="convert-output-format"][value="pdf"]');
     if (pdfRadio) pdfRadio.checked = true;
     if (statusEl) {
-        statusEl.className = 'text-[11px] text-slate-400 min-h-[1rem]';
+        statusEl.className = 'text-[11px] text-[#9E978D] min-h-[1rem]';
         statusEl.textContent = '';
     }
     if (submitBtn) {
@@ -2053,6 +2077,19 @@ window.pollBookJobs = async function (force = false) {
             window.loadDiscoveryTab();
         }
 
+        const headerJobsPill = document.getElementById('header-jobs-pill');
+        const headerJobsCount = document.getElementById('header-jobs-count');
+        if (headerJobsPill && headerJobsCount) {
+            if (activeCount > 0) {
+                headerJobsCount.textContent = `${activeCount} aktive`;
+                headerJobsPill.classList.remove('hidden');
+                headerJobsPill.classList.add('inline-flex');
+            } else {
+                headerJobsPill.classList.add('hidden');
+                headerJobsPill.classList.remove('inline-flex');
+            }
+        }
+
         if (jobs.length === 0) {
             tray.classList.add('hidden');
             listEl.innerHTML = '';
@@ -2073,22 +2110,22 @@ window.pollBookJobs = async function (force = false) {
             const fmtBadge = isDiscovery
                 ? 'opdag'
                 : (j.convert_to ? `${j.target_format || 'epub'} → ${j.convert_to}` : (j.target_format || ''));
-            const barClass = isFailed ? 'bg-red-500' : (isDone ? 'bg-emerald-500' : 'bg-amber-400');
-            const stageColor = isFailed ? 'text-red-400' : (isDone ? 'text-emerald-400' : 'text-amber-200');
+            const barClass = isFailed ? 'bg-red-500' : (isDone ? 'bg-[#6BA384]' : 'bg-[#D4A359]');
+            const stageColor = isFailed ? 'text-red-400' : (isDone ? 'text-[#8DC3A5]' : 'text-[#D4A359]');
             return `
-                <div class="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-1.5">
+                <div class="p-2.5 rounded-xl bg-[#12110F]/80 border border-[#2C2823] space-y-1.5">
                     <div class="flex items-center justify-between gap-2">
                         <div class="flex items-center gap-2 min-w-0">
                             <span>${icon}</span>
-                            <span class="font-semibold text-slate-100 truncate">${escapeHtml(j.title)}</span>
-                            <span class="px-1.5 py-0.5 rounded font-mono text-[9px] uppercase bg-slate-800 text-slate-300 border border-slate-700">${escapeHtml(fmtBadge)}</span>
+                            <span class="font-semibold text-[#EFECE6] truncate">${escapeHtml(j.title)}</span>
+                            <span class="px-1.5 py-0.5 rounded font-mono text-[9px] uppercase bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823]">${escapeHtml(fmtBadge)}</span>
                         </div>
                         <div class="flex items-center gap-2 shrink-0">
                             <span class="text-[11px] ${stageColor}">${escapeHtml(j.stage || j.status)}</span>
-                            ${(isDone || isFailed) ? `<button type="button" onclick="dismissBookJob('${escapeHtml(j.id)}')" class="text-slate-500 hover:text-white px-1 cursor-pointer" title="Fjern">&times;</button>` : ''}
+                            ${(isDone || isFailed) ? `<button type="button" onclick="dismissBookJob('${escapeHtml(j.id)}')" class="text-[#9E978D] px-1 cursor-pointer" aria-label="Fjern">&times;</button>` : ''}
                         </div>
                     </div>
-                    <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                    <div class="w-full h-1.5 bg-[#2C2823] rounded-full overflow-hidden">
                         <div class="${barClass} h-full transition-all duration-300" style="width: ${pct}%"></div>
                     </div>
                 </div>
@@ -2168,7 +2205,7 @@ function initGoodreadsPanel() {
         saveBtn.addEventListener('click', async () => {
             const stEl = document.getElementById('gr-config-status');
             if (stEl) {
-                stEl.className = 'text-[11px] text-slate-400';
+                stEl.className = 'text-[11px] text-[#9E978D]';
                 stEl.textContent = 'Gemmer og verificerer...';
             }
             saveBtn.disabled = true;
@@ -2201,7 +2238,7 @@ function initGoodreadsPanel() {
                         stEl.textContent = `⚠️ ${data.verification.error}`;
                     }
                 } else if (stEl) {
-                    stEl.className = 'text-[11px] text-slate-300';
+                    stEl.className = 'text-[11px] text-[#CFC9BF]';
                     stEl.textContent = 'Indstillinger gemt.';
                 }
                 loadGoodreadsStatus();
@@ -2213,7 +2250,7 @@ function initGoodreadsPanel() {
 
     const runWtrRefresh = async (stEl) => {
         if (stEl) {
-            stEl.className = 'text-[11px] text-slate-400';
+            stEl.className = 'text-[11px] text-[#9E978D]';
             stEl.textContent = 'Henter Want-to-Read...';
         }
         const res = await fetch('/api/v1/goodreads/want-to-read/refresh', { method: 'POST' });
@@ -2248,7 +2285,7 @@ function initGoodreadsPanel() {
         cpSaveBtn.addEventListener('click', async () => {
             const stEl = document.getElementById('cp-config-status');
             if (stEl) {
-                stEl.className = 'text-[11px] text-slate-400';
+                stEl.className = 'text-[11px] text-[#9E978D]';
                 stEl.textContent = 'Forbinder til CrossPoint Sync...';
             }
             cpSaveBtn.disabled = true;
@@ -2283,7 +2320,7 @@ function initGoodreadsPanel() {
                         stEl.textContent = `⚠️ ${data.verification.error}`;
                     }
                 } else if (stEl) {
-                    stEl.className = 'text-[11px] text-slate-300';
+                    stEl.className = 'text-[11px] text-[#CFC9BF]';
                     stEl.textContent = 'Gemt.';
                 }
                 loadGoodreadsStatus();
@@ -2295,7 +2332,7 @@ function initGoodreadsPanel() {
 
     const runCpSyncNow = async (stEl) => {
         if (stEl) {
-            stEl.className = 'text-[11px] text-slate-400';
+            stEl.className = 'text-[11px] text-[#9E978D]';
             stEl.textContent = 'Synkroniserer fra CrossPoint...';
         }
         const res = await fetch('/api/v1/goodreads/crosspoint/sync', {
@@ -2322,7 +2359,7 @@ function initGoodreadsPanel() {
             const stEl = document.getElementById('gr-config-status');
             const url = (document.getElementById('gr-webhook-input')?.value || '').trim();
             if (stEl) {
-                stEl.className = 'text-[11px] text-slate-400';
+                stEl.className = 'text-[11px] text-[#9E978D]';
                 stEl.textContent = 'Sender test-webhook...';
             }
             const res = await fetch('/api/v1/goodreads/webhook/test', {

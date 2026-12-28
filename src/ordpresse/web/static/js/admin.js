@@ -114,9 +114,9 @@ function initAdmin() {
         });
     }
 
-    // Refresh stats if in view
-    loadAdminStats();
+    // Loaded lazily when entering Opsætning -> System & Sikkerhed
 }
+window.loadAdminStats = loadAdminStats;
 
 document.addEventListener('DOMContentLoaded', initAdmin);
 

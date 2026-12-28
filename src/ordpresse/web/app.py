@@ -191,7 +191,7 @@ async def enforce_two_zone_boundary_and_auth(request: Request, call_next):
         resp = await call_next(request)
     elif _has_valid_worker_token(request, path):
         resp = await call_next(request)
-    elif path.startswith("/static/"):
+    elif path.startswith("/static/") or path == "/sw.js":
         resp = await call_next(request)
         resp.headers["Cache-Control"] = "no-cache"
     elif (

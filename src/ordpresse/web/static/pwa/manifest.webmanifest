@@ -1,0 +1,25 @@
+{
+  "name": "Den Danske Ordpresse",
+  "short_name": "Ordpresse",
+  "description": "Bogopdagelse, bibliotek, Goodreads-synk og StarDict-ordbog til e-læsere.",
+  "start_url": "/#tab-discovery",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#12110F",
+  "theme_color": "#12110F",
+  "lang": "da",
+  "icons": [
+    {
+      "src": "/static/pwa/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/static/pwa/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

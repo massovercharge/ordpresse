@@ -212,15 +212,15 @@ function updateFileList() {
     for (let i = 0; i < files.length; i++) {
         const file = files[i];
         const pill = document.createElement('div');
-        pill.className = 'flex items-center gap-2 bg-slate-900 border border-slate-700/80 px-3 py-1.5 rounded-lg text-xs text-slate-200 shadow-sm';
+        pill.className = 'flex items-center gap-2 bg-[#1A1815] border border-[#2C2823] px-3 py-1.5 rounded-lg text-xs text-[#EFECE6]';
         const sizeStr = file.size > 1024 * 1024
             ? (file.size / (1024 * 1024)).toFixed(1) + ' MB'
             : Math.round(file.size / 1024) + ' KB';
         pill.innerHTML = `
-            <span class="text-amber-400 text-sm">📚</span>
+            <span class="text-[#E0AA84] text-sm">📚</span>
             <span class="truncate max-w-[200px]" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</span>
-            <span class="text-slate-500 text-[11px] font-mono">(${sizeStr})</span>
-            <button type="button" class="text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 rounded px-1 transition-colors font-bold text-sm leading-none ml-1 cursor-pointer" title="Fjern fil" data-index="${i}">×</button>
+            <span class="text-[#9E978D] text-[11px] font-mono">(${sizeStr})</span>
+            <button type="button" class="text-[#9E978D] rounded px-1 font-bold text-sm leading-none ml-1 cursor-pointer" aria-label="Fjern fil" data-index="${i}">×</button>
         `;
         const removeBtn = pill.querySelector('button');
         removeBtn.addEventListener('click', (ev) => {
@@ -278,25 +278,25 @@ async function loadArchivePickerBooks() {
     try {
         const res = await fetch('/api/books');
         if (!res.ok) {
-            wrap.innerHTML = '<div class="text-slate-500 italic text-[11px]">Log ind eller upload en bog for at vælge fra arkivet.</div>';
+            wrap.innerHTML = '<div class="text-[#7D766D] italic text-[11px]">Log ind eller upload en bog for at vælge fra arkivet.</div>';
             return;
         }
         const books = await res.json();
         if (!Array.isArray(books) || books.length === 0) {
-            wrap.innerHTML = '<div class="text-slate-500 italic text-[11px]">Ingen EPUB-bøger i Bogarkivet endnu.</div>';
+            wrap.innerHTML = '<div class="text-[#7D766D] italic text-[11px]">Ingen EPUB-bøger i Bogarkivet endnu.</div>';
             return;
         }
         wrap.innerHTML = books
             .filter(b => (b.format || 'epub').toLowerCase() === 'epub')
             .map(b => `
-                <label class="flex items-center gap-2 px-2 py-1 rounded hover:bg-slate-900/70 cursor-pointer">
-                    <input type="checkbox" class="archive-book-checkbox rounded bg-slate-950 border-slate-700 text-amber-500 focus:ring-amber-500" value="${escapeHtml(b.md5)}">
-                    <span class="truncate text-slate-200 font-medium">${escapeHtml(b.title)}</span>
-                    <span class="text-slate-500 text-[11px] truncate">— ${escapeHtml(b.author)}</span>
+                <label class="flex items-center gap-2 px-2 py-1 rounded cursor-pointer">
+                    <input type="checkbox" class="archive-book-checkbox rounded bg-[#12110F] border-[#3C362E] accent-[#C9875B]" value="${escapeHtml(b.md5)}">
+                    <span class="truncate text-[#EFECE6] font-medium">${escapeHtml(b.title)}</span>
+                    <span class="text-[#9E978D] text-[11px] truncate">— ${escapeHtml(b.author)}</span>
                 </label>
-            `).join('') || '<div class="text-slate-500 italic text-[11px]">Ingen EPUB-bøger fundet.</div>';
+            `).join('') || '<div class="text-[#7D766D] italic text-[11px]">Ingen EPUB-bøger fundet.</div>';
     } catch (e) {
-        wrap.innerHTML = '<div class="text-slate-500 italic text-[11px]">Kunne ikke hente bogarkivet.</div>';
+        wrap.innerHTML = '<div class="text-[#7D766D] italic text-[11px]">Kunne ikke hente bogarkivet.</div>';
     }
 }
 window.loadArchivePickerBooks = loadArchivePickerBooks;
@@ -318,9 +318,9 @@ async function loadLookupMisses() {
         }
         box.classList.remove('hidden');
         chips.innerHTML = items.map(it => `
-            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-900 border border-indigo-500/30 text-[11px] text-indigo-200">
-                <button type="button" class="miss-add-word hover:text-white cursor-pointer" data-word="${escapeHtml(it.word)}" title="Tilføj ord">+ ${escapeHtml(it.word)}${it.miss_count > 1 ? ` (${it.miss_count}×)` : ''}</button>
-                <button type="button" class="miss-del-word text-slate-500 hover:text-rose-400 cursor-pointer ml-0.5" data-word="${escapeHtml(it.word)}" title="Fjern">×</button>
+            <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#1A1815] border border-[#6E9BC0]/35 text-[11px] text-[#9AC0DE]">
+                <button type="button" class="miss-add-word cursor-pointer" data-word="${escapeHtml(it.word)}" data-tip="Tilføj ord">+ ${escapeHtml(it.word)}${it.miss_count > 1 ? ` (${it.miss_count}×)` : ''}</button>
+                <button type="button" class="miss-del-word text-[#9E978D] cursor-pointer ml-0.5" data-word="${escapeHtml(it.word)}" aria-label="Fjern">×</button>
             </span>
         `).join('');
         chips.querySelectorAll('.miss-add-word').forEach(btn => {
@@ -337,6 +337,7 @@ async function loadLookupMisses() {
         }
     } catch (e) { }
 }
+window.loadLookupMisses = loadLookupMisses;
 
 function renderCoverageReport(report) {
     const panel = document.getElementById('coverage-report-panel');
@@ -357,7 +358,7 @@ function renderCoverageReport(report) {
     if (unresolved.length > 0 && wrap && chips) {
         wrap.classList.remove('hidden');
         chips.innerHTML = unresolved.map(u => `
-            <button type="button" class="cov-add-word px-2 py-0.5 rounded bg-slate-900 hover:bg-amber-500/20 text-slate-300 hover:text-amber-300 border border-slate-700 text-[11px] font-mono cursor-pointer" data-word="${escapeHtml(u.word)}">
+            <button type="button" class="cov-add-word px-2 py-0.5 rounded bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] text-[11px] font-mono cursor-pointer" data-word="${escapeHtml(u.word)}">
                 + ${escapeHtml(u.word)} (${u.count})
             </button>
         `).join('');
@@ -397,9 +398,7 @@ function initBuild() {
     fullDictRadios.forEach(r => r.addEventListener('change', toggleDictionaryScope));
     toggleDictionaryScope();
 
-    // Load archive books picker & KOReader lookup misses
-    loadArchivePickerBooks();
-    loadLookupMisses();
+    // Archive books picker & KOReader lookup misses are loaded lazily when entering Ordbog -> Byg ordbog
     const selAllBtn = document.getElementById('archive-select-all-btn');
     const clrAllBtn = document.getElementById('archive-clear-all-btn');
     if (selAllBtn) {
@@ -418,14 +417,14 @@ function initBuild() {
         dropzone.addEventListener('click', () => epubInput.click());
         dropzone.addEventListener('dragover', (e) => {
             e.preventDefault();
-            dropzone.classList.add('border-amber-400', 'bg-slate-900/80');
+            dropzone.classList.add('border-[#C9875B]', 'bg-[#1A1815]');
         });
         dropzone.addEventListener('dragleave', () => {
-            dropzone.classList.remove('border-amber-400', 'bg-slate-900/80');
+            dropzone.classList.remove('border-[#C9875B]', 'bg-[#1A1815]');
         });
         dropzone.addEventListener('drop', (e) => {
             e.preventDefault();
-            dropzone.classList.remove('border-amber-400', 'bg-slate-900/80');
+            dropzone.classList.remove('border-[#C9875B]', 'bg-[#1A1815]');
             if (e.dataTransfer.files.length > 0) {
                 epubInput.files = e.dataTransfer.files;
                 updateFileList();
@@ -445,11 +444,11 @@ function initBuild() {
     document.querySelectorAll('.batch-chip').forEach(btn => {
         btn.addEventListener('click', () => {
             document.querySelectorAll('.batch-chip').forEach(b => {
-                b.classList.remove('bg-amber-500/20', 'text-amber-300', 'border-amber-500/50', 'active');
-                b.classList.add('bg-slate-800', 'text-slate-300', 'border-slate-700');
+                b.classList.remove('bg-[#C9875B]/20', 'text-[#E0AA84]', 'border-[#C9875B]/50', 'active');
+                b.classList.add('bg-[#221F1B]', 'text-[#CFC9BF]', 'border-[#2C2823]');
             });
-            btn.classList.remove('bg-slate-800', 'text-slate-300', 'border-slate-700');
-            btn.classList.add('bg-amber-500/20', 'text-amber-300', 'border-amber-500/50', 'active');
+            btn.classList.remove('bg-[#221F1B]', 'text-[#CFC9BF]', 'border-[#2C2823]');
+            btn.classList.add('bg-[#C9875B]/20', 'text-[#E0AA84]', 'border-[#C9875B]/50', 'active');
 
             const val = btn.dataset.batch;
             selectedBatchLimit = (val === 'all') ? null : parseInt(val, 10);
@@ -548,7 +547,7 @@ function initBuild() {
             if (progressBarFill) progressBarFill.style.width = '5%';
             if (progressPercent) progressPercent.textContent = '5%';
             if (progressMessage) progressMessage.textContent = 'Sender forespørgsel til server...';
-            if (logBox) logBox.innerHTML = '<div class="text-slate-400">[Start] Initialiserer opgave...</div>';
+            if (logBox) logBox.innerHTML = '<div class="text-[#9E978D]">[Start] Initialiserer opgave...</div>';
 
             const formData = new FormData(buildForm);
             const selectedArchiveMd5s = Array.from(document.querySelectorAll('.archive-book-checkbox:checked')).map(cb => cb.value);

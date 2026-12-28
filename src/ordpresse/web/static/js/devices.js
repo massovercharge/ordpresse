@@ -14,7 +14,7 @@ async function loadApiKeys() {
         }
         const keys = await res.json();
         if (!Array.isArray(keys) || keys.length === 0) {
-            apiKeysTbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-slate-500 italic">Ingen enhedsnøgler oprettet endnu. Generer en ovenfor!</td></tr>';
+            apiKeysTbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-[#7D766D] italic">Ingen enhedsnøgler oprettet endnu. Generer en ovenfor!</td></tr>';
             return;
         }
 
@@ -35,19 +35,19 @@ async function loadApiKeys() {
             }
 
             const actionBtn = isActive
-                ? `<button type="button" onclick="revokeApiKey(${k.id})" class="px-2.5 py-1 bg-red-500/10 hover:bg-red-500/20 text-red-300 border border-red-500/30 rounded-lg text-[11px] font-medium transition-all active:scale-95 cursor-pointer">Tilbagekald</button>`
-                : `<button type="button" onclick="deleteApiKey(${k.id})" class="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 hover:border-red-500/30 rounded-lg text-[11px] font-medium transition-all active:scale-95 cursor-pointer">Slet</button>`;
+                ? `<button type="button" onclick="revokeApiKey(${k.id})" class="px-2.5 py-1 bg-red-500/15 text-red-300 border border-red-500/30 rounded-lg text-[11px] font-medium cursor-pointer">Tilbagekald</button>`
+                : `<button type="button" onclick="deleteApiKey(${k.id})" class="px-2.5 py-1 bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded-lg text-[11px] font-medium cursor-pointer">Slet</button>`;
 
             const lookups = (typeof k.lookup_count === 'number') ? k.lookup_count.toLocaleString('da-DK') : (k.lookup_count || 0);
 
             return `
-                <tr class="hover:bg-slate-900/40 transition-colors">
-                    <td class="py-2.5 px-4 font-semibold text-slate-200">${escapeHtml(k.device_name)}</td>
-                    <td class="py-2.5 px-4"><span class="font-mono text-[11px] bg-slate-900 text-amber-300 px-2 py-0.5 rounded border border-slate-800">${escapeHtml(k.key_prefix)}...</span></td>
-                    <td class="py-2.5 px-4">${statusBadge}</td>
-                    <td class="py-2.5 px-4 text-slate-300 font-mono">${lookups}</td>
-                    <td class="py-2.5 px-4 text-slate-400 text-[11px]">${lastUsedStr}</td>
-                    <td class="py-2.5 px-4 text-right">${actionBtn}</td>
+                <tr>
+                    <td class="py-2.5 px-3 font-medium text-[#EFECE6]">${escapeHtml(k.device_name)}</td>
+                    <td class="py-2.5 px-3"><span class="font-mono text-[11px] bg-[#12110F] text-[#D4A359] px-2 py-0.5 rounded border border-[#2C2823]">${escapeHtml(k.key_prefix)}...</span></td>
+                    <td class="py-2.5 px-3">${statusBadge}</td>
+                    <td class="py-2.5 px-3 text-[#CFC9BF] font-mono hidden sm:table-cell">${lookups}</td>
+                    <td class="py-2.5 px-3 text-[#9E978D] text-[11px] hidden md:table-cell">${lastUsedStr}</td>
+                    <td class="py-2.5 px-3 text-right">${actionBtn}</td>
                 </tr>
             `;
         }).join('');
@@ -171,9 +171,9 @@ function initDevices() {
         });
     }
 
-    // Initial load
-    loadApiKeys();
+    // Loaded lazily when entering Opsætning -> Enheder & Nøgler
 }
+window.loadApiKeys = loadApiKeys;
 
 document.addEventListener('DOMContentLoaded', initDevices);
 

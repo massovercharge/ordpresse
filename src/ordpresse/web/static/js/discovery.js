@@ -22,9 +22,9 @@
             return;
         }
         const styles = {
-            info: 'bg-slate-800/80 border-slate-700 text-slate-200',
-            ok: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300',
-            warn: 'bg-amber-500/10 border-amber-500/30 text-amber-300',
+            info: 'bg-[#1A1815] border-[#2C2823] text-[#EFECE6]',
+            ok: 'bg-[#6BA384]/15 border-[#6BA384]/35 text-[#8DC3A5]',
+            warn: 'bg-[#D4A359]/15 border-[#D4A359]/35 text-[#D4A359]',
             err: 'bg-red-500/10 border-red-500/30 text-red-300',
         };
         el.className = `text-xs px-3.5 py-2.5 rounded-xl border ${styles[tone] || styles.info}`;
@@ -40,22 +40,25 @@
                 (state.activeMode === 'tbr' && target === 'tbr') ||
                 (state.activeMode === 'hunt' && huntId && Number(huntId) === Number(state.activeHuntId));
             if (isActive) {
-                btn.className = 'discovery-pill px-3.5 py-1.5 rounded-full text-xs font-semibold border border-amber-400/70 bg-amber-500/15 text-amber-300 whitespace-nowrap cursor-pointer transition-all';
+                btn.className = 'discovery-pill px-3.5 py-1.5 rounded-full text-xs font-medium border border-[#D4A359]/60 bg-[#D4A359]/15 text-[#D4A359] whitespace-nowrap cursor-pointer tap-feedback';
             } else {
-                btn.className = 'discovery-pill px-3.5 py-1.5 rounded-full text-xs font-semibold border border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white whitespace-nowrap cursor-pointer transition-all';
+                btn.className = 'discovery-pill px-3.5 py-1.5 rounded-full text-xs font-medium border border-[#2C2823] bg-[#1A1815] text-[#CFC9BF] whitespace-nowrap cursor-pointer tap-feedback';
             }
         });
         const runBtn = document.getElementById('discovery-run-btn');
         if (runBtn) {
             if (state.activeMode === 'hunt') {
                 runBtn.textContent = '↻ Kør aktiv jagt';
-                runBtn.title = 'Søger nye kandidater til den aktive bog-jagt og scorer dem på både emne-match (koncept-score ≥ 60) og din smagsprofil. Kører i baggrundskøen.';
+                runBtn.removeAttribute('title');
+                runBtn.setAttribute('data-tip', 'Søger nye kandidater til den aktive bog-jagt og scorer dem på både emne-match (koncept-score ≥ 60) og din smagsprofil. Kører i baggrundskøen.');
             } else if (state.activeMode === 'tbr') {
-                runBtn.textContent = '✨ Rank Min TBR';
-                runBtn.title = 'Profilerer og rangerer dine ulæste Want-to-Read-bøger i batches á 10 ud fra din smagsprofil, så du ser hvilken TBR-bog der passer bedst lige nu. Kører i baggrundskøen.';
+                runBtn.textContent = '✨ Rangér min TBR';
+                runBtn.removeAttribute('title');
+                runBtn.setAttribute('data-tip', 'Profilerer og rangerer dine ulæste Want-to-Read-bøger i batches á 10 ud fra din smagsprofil, så du ser hvilken TBR-bog der passer bedst lige nu. Kører i baggrundskøen.');
             } else {
-                runBtn.textContent = '✨ Kør opdagelse';
-                runBtn.title = 'Finder op til 30 bogkandidater (beslægtede bøger + verificerede AI-wildcards), opbygger bogprofiler og rangerer dem blindt i 3×10 batches ud fra din smagsprofil. Kører i baggrundskøen.';
+                runBtn.textContent = '✨ Find nye bøger';
+                runBtn.removeAttribute('title');
+                runBtn.setAttribute('data-tip', 'Finder op til 30 bogkandidater (beslægtede bøger + verificerede AI-wildcards), opbygger bogprofiler og rangerer dem blindt i 3×10 batches ud fra din smagsprofil. Kører i baggrundskøen.');
             }
         }
     }
@@ -71,8 +74,8 @@
             container.innerHTML = state.hunts.map(h => {
                 const cnt = Number(h.match_count || 0);
                 return `<button type="button" data-hunt-id="${escapeHtml(h.id)}"
-                    title="${escapeHtml(h.description || 'Stående bog-jagt — klik for at se matches')}"
-                    class="discovery-pill px-3.5 py-1.5 rounded-full text-xs font-semibold border border-slate-700 bg-slate-800/80 text-slate-300 hover:text-white whitespace-nowrap cursor-pointer transition-all">
+                    data-tip="${escapeHtml(h.description || 'Stående bog-jagt — klik for at se matches')}"
+                    class="discovery-pill px-3.5 py-1.5 rounded-full text-xs font-medium border border-[#2C2823] bg-[#1A1815] text-[#CFC9BF] whitespace-nowrap cursor-pointer tap-feedback">
                     🎯 ${escapeHtml(h.name)}${cnt > 0 ? ` <span class="ml-1 font-mono text-[10px] opacity-80">(${cnt})</span>` : ''}
                 </button>`;
             }).join('');
@@ -80,6 +83,7 @@
                 btn.addEventListener('click', () => {
                     state.activeMode = 'hunt';
                     state.activeHuntId = Number(btn.getAttribute('data-hunt-id'));
+                    if (typeof window.switchSubTab === 'function') window.switchSubTab('discovery', 'feeds', false);
                     _updatePillStyles();
                     loadActiveFeed();
                 });
@@ -89,6 +93,8 @@
             console.error('Kunne ikke hente bog-jagter:', err);
         }
     }
+
+    window._refreshDiscoveryPillStyles = _updatePillStyles;
 
     function _renderHuntInfo(hunt) {
         const box = document.getElementById('discovery-hunt-info');
@@ -121,10 +127,10 @@
         if (countEl) countEl.textContent = `${items.length} bøger`;
 
         if (!items.length) {
-            grid.innerHTML = `<div class="md:col-span-2 bg-slate-950/50 border border-slate-800 rounded-xl p-8 text-center text-xs text-slate-400 space-y-2">
+            grid.innerHTML = `<div class="md:col-span-2 surface-card rounded-2xl p-8 text-center text-xs text-[#9E978D] space-y-2">
                 <div class="text-2xl">📚</div>
-                <div class="font-semibold text-slate-200">${isHunt ? 'Ingen matches for denne jagt endnu.' : 'Ingen anbefalinger klar endnu.'}</div>
-                <div>Tryk <strong>Synk signaler</strong> og derefter <strong>${isHunt ? 'Kør jagt' : 'Kør opdagelse'}</strong> for at generere et nyt feed.</div>
+                <div class="font-semibold text-[#EFECE6]">${isHunt ? 'Ingen matches for denne jagt endnu.' : 'Ingen anbefalinger klar endnu.'}</div>
+                <div>Tryk <strong>Opdatér læsedata</strong> og derefter <strong>${isHunt ? 'Kør jagt' : 'Find nye bøger'}</strong> for at bygge et nyt feed.</div>
             </div>`;
             return;
         }
@@ -142,10 +148,10 @@
             }
             const score = Math.round(Number(isHunt ? (item.combined_score ?? item.rerank_score ?? 0) : (item.rerank_score ?? 0)));
             const scoreCls = score >= 80
-                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                ? 'bg-[#6BA384]/15 text-[#8DC3A5] border-[#6BA384]/35'
                 : score >= 65
-                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                    : 'bg-slate-800 text-slate-300 border-slate-700';
+                    ? 'bg-[#D4A359]/15 text-[#D4A359] border-[#D4A359]/35'
+                    : 'bg-[#221F1B] text-[#CFC9BF] border-[#2C2823]';
 
             const metaBits = [];
             if (item.pages) metaBits.push(`${escapeHtml(item.pages)} s.`);
@@ -154,11 +160,11 @@
 
             const reasonHtml = isHunt
                 ? `<div class="space-y-1 text-[11px]">
-                    ${item.evidence_summary ? `<p class="text-amber-200/90"><strong>Jagt:</strong> ${escapeHtml(item.evidence_summary)}</p>` : ''}
-                    ${item.taste_match_reason ? `<p class="text-slate-300"><strong>Smag:</strong> ${escapeHtml(item.taste_match_reason)}</p>` : ''}
-                    <div class="text-[10px] font-mono text-slate-400">Koncept: ${Math.round(Number(item.concept_score || 0))} · Smag: ${Math.round(Number(item.taste_score || 0))}</div>
+                    ${item.evidence_summary ? `<p class="text-[#E0AA84]"><strong>Jagt:</strong> ${escapeHtml(item.evidence_summary)}</p>` : ''}
+                    ${item.taste_match_reason ? `<p class="text-[#CFC9BF]"><strong>Smag:</strong> ${escapeHtml(item.taste_match_reason)}</p>` : ''}
+                    <div class="text-[10px] font-mono text-[#9E978D]">Koncept: ${Math.round(Number(item.concept_score || 0))} · Smag: ${Math.round(Number(item.taste_score || 0))}</div>
                    </div>`
-                : `<p class="text-[11px] text-slate-300 leading-relaxed">${escapeHtml(item.match_reason || '')}</p>`;
+                : `<p class="text-[11px] text-[#CFC9BF] leading-relaxed">${escapeHtml(item.match_reason || '')}</p>`;
 
             const wtrDisabled = item.in_want_to_read ? 'disabled' : '';
             const wtrLabel = item.in_want_to_read ? '✓ På Want-to-Read' : '+ Want-to-Read';
@@ -166,56 +172,56 @@
 
             const prof = item.profile && typeof item.profile === 'object' ? item.profile : null;
             const profileHtml = prof
-                ? `<details class="pt-1 text-[10px] text-slate-400">
-                    <summary class="cursor-pointer text-slate-400 hover:text-amber-300 select-none">Vis bogprofil</summary>
-                    <div class="mt-1.5 space-y-1 bg-slate-900/70 border border-slate-800 rounded-lg p-2.5">
-                        ${prof.prose_style ? `<div><strong class="text-slate-300">Stil:</strong> ${escapeHtml(prof.prose_style)}</div>` : ''}
-                        ${prof.pacing ? `<div><strong class="text-slate-300">Tempo:</strong> ${escapeHtml(prof.pacing)}</div>` : ''}
-                        ${Array.isArray(prof.strengths) && prof.strengths.length ? `<div class="text-emerald-300/90"><strong>+</strong> ${escapeHtml(prof.strengths.join(' · '))}</div>` : ''}
-                        ${Array.isArray(prof.common_criticisms) && prof.common_criticisms.length ? `<div class="text-orange-300/90"><strong>−</strong> ${escapeHtml(prof.common_criticisms.join(' · '))}</div>` : ''}
+                ? `<details class="pt-1 text-[10px] text-[#9E978D]">
+                    <summary class="cursor-pointer text-[#9E978D] select-none">Vis bogprofil</summary>
+                    <div class="mt-1.5 space-y-1 hairline-box rounded-lg p-2.5">
+                        ${prof.prose_style ? `<div><strong class="text-[#EFECE6]">Stil:</strong> ${escapeHtml(prof.prose_style)}</div>` : ''}
+                        ${prof.pacing ? `<div><strong class="text-[#EFECE6]">Tempo:</strong> ${escapeHtml(prof.pacing)}</div>` : ''}
+                        ${Array.isArray(prof.strengths) && prof.strengths.length ? `<div class="text-[#8DC3A5]"><strong>+</strong> ${escapeHtml(prof.strengths.join(' · '))}</div>` : ''}
+                        ${Array.isArray(prof.common_criticisms) && prof.common_criticisms.length ? `<div class="text-[#E2A16F]"><strong>−</strong> ${escapeHtml(prof.common_criticisms.join(' · '))}</div>` : ''}
                     </div>
                    </details>`
                 : '';
 
             return `<article data-candidate-card="${escapeHtml(item.id)}"
-                class="bg-slate-950/70 border border-slate-800 hover:border-slate-700 rounded-xl p-4 flex flex-col justify-between gap-3 transition-colors">
+                class="surface-card surface-card-hover rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-3.5 transition-colors">
                 <div class="flex gap-3.5 min-w-0">
                     ${coverUrl
-                        ? `<img src="${escapeHtml(coverUrl)}" alt="" onerror="this.style.display='none'; if(this.nextElementSibling) this.nextElementSibling.classList.remove('hidden');" class="w-14 h-20 object-cover rounded-lg border border-slate-700 shrink-0"><div class="hidden w-14 h-20 rounded-lg border border-slate-800 bg-slate-900 flex items-center justify-center text-slate-600 text-xl shrink-0">📖</div>`
-                        : `<div class="w-14 h-20 rounded-lg border border-slate-800 bg-slate-900 flex items-center justify-center text-slate-600 text-xl shrink-0">📖</div>`}
+                        ? `<img src="${escapeHtml(coverUrl)}" alt="" onerror="this.style.display='none'; if(this.nextElementSibling) this.nextElementSibling.classList.remove('hidden');" class="w-16 h-24 object-cover rounded-lg border border-[#2C2823] shrink-0"><div class="hidden w-16 h-24 rounded-lg border border-[#2C2823] bg-[#12110F] flex items-center justify-center text-[#504940] text-xl shrink-0">📖</div>`
+                        : `<div class="w-16 h-24 rounded-lg border border-[#2C2823] bg-[#12110F] flex items-center justify-center text-[#504940] text-xl shrink-0">📖</div>`}
                     <div class="flex-1 min-w-0 space-y-1.5">
                         <div class="flex items-start justify-between gap-2">
                             <div class="min-w-0">
-                                <h5 class="text-sm font-bold text-white leading-snug line-clamp-2">${escapeHtml(item.title || '')}</h5>
-                                <div class="text-xs text-slate-400 truncate">${escapeHtml(item.author || 'Ukendt forfatter')}</div>
+                                <h5 class="font-book-serif text-[16px] font-semibold text-[#EFECE6] leading-snug line-clamp-2">${escapeHtml(item.title || '')}</h5>
+                                <div class="text-xs text-[#9E978D] truncate mt-0.5">${escapeHtml(item.author || 'Ukendt forfatter')}</div>
                             </div>
-                            <span title="${isHunt ? 'Samlet score (0–100): 45 % koncept-match + 55 % smags-match.' : 'AI-rerank score (0–100): Hvor godt bogen matcher din smagsprofil.'}"
-                                class="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold border shrink-0 ${scoreCls}">${score}</span>
+                            <span data-tip="${isHunt ? 'Samlet score (0–100): 45 % koncept-match + 55 % smags-match.' : 'AI-rerank score (0–100): Hvor godt bogen matcher din smagsprofil.'}"
+                                class="px-2 py-0.5 rounded-full text-[11px] font-semibold border shrink-0 ${scoreCls}">${score}</span>
                         </div>
-                        <div class="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-400">
-                            ${metaBits.map(b => `<span class="px-1.5 py-0.5 bg-slate-900 border border-slate-800 rounded">${b}</span>`).join('')}
-                            ${item.is_wildcard_rescue ? '<span title="Wildcard-redning: Et utraditionelt AI-forslag der slog batch-medianen og scorede mindst 70." class="px-1.5 py-0.5 bg-purple-500/15 text-purple-300 border border-purple-500/30 rounded font-sans font-semibold">✨ Uden for boksen</span>' : ''}
-                            ${item.in_archive ? '<span title="Bogen findes allerede i dit lokale Ordpresse-bogarkiv." class="px-1.5 py-0.5 bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 rounded font-sans">I arkiv</span>' : ''}
+                        <div class="flex flex-wrap items-center gap-1.5 text-[10px] text-[#9E978D]">
+                            ${metaBits.map(b => `<span class="px-1.5 py-0.5 bg-[#12110F] border border-[#2C2823] rounded">${b}</span>`).join('')}
+                            ${item.is_wildcard_rescue ? '<span data-tip="Wildcard-redning: Et utraditionelt AI-forslag der slog batch-medianen og scorede mindst 70." class="px-1.5 py-0.5 bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/30 rounded font-medium">✨ Uden for boksen</span>' : ''}
+                            ${item.in_archive ? '<span data-tip="Bogen findes allerede i dit lokale Ordpresse-bibliotek." class="px-1.5 py-0.5 bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/30 rounded">I biblioteket</span>' : ''}
                         </div>
                         ${reasonHtml}
                         ${profileHtml}
                     </div>
                 </div>
-                <div class="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80 text-[11px]">
+                <div class="flex flex-wrap items-center gap-2 pt-2.5 border-t border-[#2C2823] text-[11px]">
                     <button type="button" data-disc-action="wtr" data-cid="${escapeHtml(item.id)}" ${wtrDisabled}
-                        title="${item.in_want_to_read ? 'Allerede på din Want-to-Read-liste.' : 'Tilføj bogen til Goodreads Want-to-Read og til Min TBR i Opdag.'}"
-                        class="px-2.5 py-1.5 rounded-lg border font-semibold cursor-pointer transition-colors ${item.in_want_to_read ? 'bg-slate-800 text-slate-500 border-slate-800 cursor-default' : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/30'}">
+                        data-tip="${item.in_want_to_read ? 'Allerede på din Want-to-Read-liste.' : 'Tilføj bogen til Goodreads Want-to-Read og til Min TBR.'}"
+                        class="px-2.5 py-1.5 rounded-lg border font-medium cursor-pointer tap-feedback ${item.in_want_to_read ? 'bg-[#221F1B] text-[#7D766D] border-[#2C2823] cursor-default' : 'bg-[#6BA384]/15 text-[#8DC3A5] border-[#6BA384]/35'}">
                         ${wtrLabel}
                     </button>
                     <button type="button" data-disc-action="search" data-query="${escapeHtml(searchQuery)}"
-                        title="Åbn Bogsøgning med titel og forfatter forudfyldt for at hente EPUB/PDF direkte til arkiv og OPDS."
-                        class="px-2.5 py-1.5 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded-lg font-semibold cursor-pointer transition-colors">
-                        🔍 Find &amp; Hent
+                        data-tip="Åbn Søg med titel og forfatter forudfyldt for at hente EPUB/PDF direkte."
+                        class="px-2.5 py-1.5 bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/35 rounded-lg font-medium cursor-pointer tap-feedback">
+                        Find og hent
                     </button>
                     <button type="button" data-disc-action="dismiss" data-cid="${escapeHtml(item.id)}"
-                        title="Fjern bogen fra feedet og gem et negativt signal, så fremtidige anbefalinger bliver skarpere."
-                        class="ml-auto px-2.5 py-1.5 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 hover:border-red-500/30 rounded-lg font-semibold cursor-pointer transition-colors">
-                        Afvis / Ikke mig
+                        data-tip="Fjern bogen og gem et negativt signal i din smagsprofil."
+                        class="ml-auto px-2.5 py-1.5 bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded-lg font-medium cursor-pointer tap-feedback">
+                        Ikke mig
                     </button>
                 </div>
             </article>`;
@@ -307,14 +313,27 @@
             state.items = data.items || [];
             const badge = document.getElementById('discovery-mode-badge');
             if (badge) {
+                badge.removeAttribute('title');
                 if (data.llm_configured) {
-                    badge.className = 'text-[11px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 px-2.5 py-0.5 rounded-full font-mono font-semibold';
-                    badge.textContent = 'AI + 3×10 Reranker aktiv';
-                    badge.title = 'LLM API-nøgle er konfigureret — Opdag genererer bogprofiler, smagsprofil, verificerede wildcards og kører blind 3×10 reranking.';
+                    badge.className = 'text-[11px] bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35 px-2.5 py-0.5 rounded-full font-medium';
+                    badge.textContent = 'AI aktiv';
+                    badge.setAttribute('data-tip', 'LLM API-nøgle er konfigureret — Opdag genererer bogprofiler, smagsprofil, verificerede wildcards og kører blind 3×10 reranking.');
                 } else {
-                    badge.className = 'text-[11px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-2.5 py-0.5 rounded-full font-mono font-semibold';
-                    badge.textContent = 'Metadata-tilstand (ingen LLM-nøgle)';
-                    badge.title = 'Ingen LLM API-nøgle aktiv — Opdag bruger kun OpenLibrary/Goodreads-metadata og simpel filtrering. Tilføj en nøgle under Admin → Smagsprofil for AI-reranking.';
+                    badge.className = 'text-[11px] bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/35 px-2.5 py-0.5 rounded-full font-medium';
+                    badge.textContent = 'Metadata-tilstand';
+                    badge.setAttribute('data-tip', 'Ingen LLM API-nøgle aktiv — Opdag bruger kun OpenLibrary/Goodreads-metadata og simpel filtrering. Tilføj en nøgle under Opsætning → Integrationer & AI.');
+                }
+            }
+            const onboarding = document.getElementById('discovery-onboarding-strip');
+            const llmStep = document.getElementById('disc-step-llm-label');
+            if (llmStep) {
+                llmStep.textContent = data.llm_configured ? '1. ✓ AI-nøgle klar' : '1. AI-nøgle mangler';
+            }
+            if (onboarding) {
+                if (state.items.length === 0 && !sessionStorage.getItem('disc_onboarding_dismissed')) {
+                    onboarding.classList.remove('hidden');
+                } else if (state.items.length > 0 && onboarding.dataset.manualOpen !== '1') {
+                    onboarding.classList.add('hidden');
                 }
             }
             _renderCards(state.items, false);
@@ -404,11 +423,11 @@
         const c = data.signal_counts || {};
         if (countsEl) {
             countsEl.innerHTML = [
-                `<span title="Goodreads 5★-bøger (vægt 2.0) — fungerer altid som permanent kerne-anker i din smagsprofil." class="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono text-[10px]">5★ Favoritter: ${c.favorite || 0}</span>`,
-                `<span title="Goodreads 4★-bøger (vægt 1.0) — stærke positive smagssignaler." class="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono text-[10px]">4★ Likes: ${c.like || 0}</span>`,
-                `<span title="Goodreads 1–2★-bøger og bøger du har afvist i Opdag — bruges til at opdage dealbreakers." class="px-2 py-0.5 rounded-full bg-red-500/15 text-red-300 border border-red-500/30 font-mono text-[10px]">Dislikes: ${c.dislike || 0}</span>`,
-                `<span title="Bøger stoppet ved 15–35 % uden fremgang i ≥ 60 dage (kan tilsidesættes nedenfor)." class="px-2 py-0.5 rounded-full bg-orange-500/15 text-orange-300 border border-orange-500/30 font-mono text-[10px]">Implicit DNF: ${c.dnf || 0}</span>`,
-                `<span title="Antal gemte svar fra 'Kalibrér min smag (A/B)'." class="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30 font-mono text-[10px]">A/B-svar: ${c.calibration || 0}</span>`,
+                `<span data-tip="Goodreads 5★-bøger (vægt 2.0) — fungerer altid som permanent kerne-anker i din smagsprofil." class="px-2.5 py-0.5 rounded-full bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/30 text-[11px] font-medium">5★ Favoritter: ${c.favorite || 0}</span>`,
+                `<span data-tip="Goodreads 4★-bøger (vægt 1.0) — stærke positive smagssignaler." class="px-2.5 py-0.5 rounded-full bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/30 text-[11px] font-medium">4★ Likes: ${c.like || 0}</span>`,
+                `<span data-tip="Goodreads 1–2★-bøger og bøger du har afvist i Opdag — bruges til at opdage dealbreakers." class="px-2.5 py-0.5 rounded-full bg-red-500/15 text-red-300 border border-red-500/30 text-[11px] font-medium">Dislikes: ${c.dislike || 0}</span>`,
+                `<span data-tip="Bøger stoppet ved 15–35 % uden fremgang i ≥ 60 dage (kan tilsidesættes nedenfor)." class="px-2.5 py-0.5 rounded-full bg-[#C9875B]/15 text-[#E0AA84] border border-[#C9875B]/30 text-[11px] font-medium">DNF: ${c.dnf || 0}</span>`,
+                `<span data-tip="Antal gemte svar fra 'Kalibrér med A/B'." class="px-2.5 py-0.5 rounded-full bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/30 text-[11px] font-medium">A/B-svar: ${c.calibration || 0}</span>`,
             ].join('');
         }
 
@@ -422,33 +441,33 @@
         if (!listEl) return;
         const hyps = (summary && Array.isArray(summary.hypotheses)) ? summary.hypotheses : [];
         if (!hyps.length) {
-            listEl.innerHTML = '<div class="text-slate-500 italic">Ingen hypoteser endnu.</div>';
+            listEl.innerHTML = '<div class="text-[#7D766D] italic">Ingen hypoteser endnu.</div>';
             return;
         }
         listEl.innerHTML = hyps.map(h => {
             const polCls = h.polarity === 'like'
-                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/20'
+                ? 'bg-[#6BA384]/15 text-[#8DC3A5] border-[#6BA384]/30'
                 : h.polarity === 'dislike'
-                    ? 'bg-red-500/10 text-red-300 border-red-500/20'
-                    : 'bg-sky-500/10 text-sky-300 border-sky-500/20';
+                    ? 'bg-red-500/15 text-red-300 border-red-500/30'
+                    : 'bg-[#6E9BC0]/15 text-[#9AC0DE] border-[#6E9BC0]/30';
             const statusTxt = h.status === 'confirmed' ? 'Bekræftet' : (h.status === 'rejected' ? 'Afvist' : 'Udledt');
-            return `<div class="flex items-start justify-between gap-3 bg-slate-900/70 border border-slate-800 rounded-lg px-3 py-2">
+            return `<div class="flex items-start justify-between gap-3 hairline-box rounded-xl px-3.5 py-2.5">
                 <div class="space-y-1 min-w-0">
-                    <div class="text-slate-200 leading-snug ${h.status === 'rejected' ? 'line-through opacity-60' : ''}">${escapeHtml(h.statement)}</div>
-                    <div class="flex items-center gap-1.5 text-[10px] font-mono">
+                    <div class="text-[#EFECE6] leading-snug ${h.status === 'rejected' ? 'line-through opacity-60' : ''}">${escapeHtml(h.statement)}</div>
+                    <div class="flex items-center gap-1.5 text-[10px]">
                         <span class="px-1.5 py-0.5 rounded border ${polCls}">${escapeHtml(h.polarity)}</span>
-                        <span class="text-slate-500">${escapeHtml(statusTxt)}</span>
+                        <span class="text-[#9E978D]">${escapeHtml(statusTxt)}</span>
                     </div>
                 </div>
-                <div class="flex items-center gap-1 shrink-0">
-                    <button type="button" data-hyp-action="confirm" data-hid="${escapeHtml(h.id)}" title="Bekræft"
-                        class="px-2 py-1 bg-slate-800 hover:bg-emerald-500/20 text-emerald-300 rounded cursor-pointer">✓</button>
-                    <button type="button" data-hyp-action="reject" data-hid="${escapeHtml(h.id)}" title="Afvis"
-                        class="px-2 py-1 bg-slate-800 hover:bg-red-500/20 text-red-300 rounded cursor-pointer">✕</button>
-                    <button type="button" data-hyp-action="edit" data-hid="${escapeHtml(h.id)}" data-stmt="${escapeHtml(h.statement)}" title="Redigér"
-                        class="px-2 py-1 bg-slate-800 hover:bg-amber-500/20 text-amber-300 rounded cursor-pointer">✎</button>
-                    <button type="button" data-hyp-action="delete" data-hid="${escapeHtml(h.id)}" title="Slet"
-                        class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-red-300 rounded cursor-pointer">🗑</button>
+                <div class="flex items-center gap-1.5 shrink-0">
+                    <button type="button" data-hyp-action="confirm" data-hid="${escapeHtml(h.id)}" data-tip="Bekræft" aria-label="Bekræft hypotese"
+                        class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] border border-[#2C2823] text-[#8DC3A5] rounded-lg cursor-pointer">✓</button>
+                    <button type="button" data-hyp-action="reject" data-hid="${escapeHtml(h.id)}" data-tip="Afvis" aria-label="Afvis hypotese"
+                        class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] border border-[#2C2823] text-red-300 rounded-lg cursor-pointer">✕</button>
+                    <button type="button" data-hyp-action="edit" data-hid="${escapeHtml(h.id)}" data-stmt="${escapeHtml(h.statement)}" data-tip="Redigér" aria-label="Redigér hypotese"
+                        class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] border border-[#2C2823] text-[#D4A359] rounded-lg cursor-pointer">✎</button>
+                    <button type="button" data-hyp-action="delete" data-hid="${escapeHtml(h.id)}" data-tip="Slet" aria-label="Slet hypotese"
+                        class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] border border-[#2C2823] text-[#9E978D] rounded-lg cursor-pointer">🗑</button>
                 </div>
             </div>`;
         }).join('');
@@ -461,6 +480,8 @@
                 if (action === 'edit') {
                     statement = window.prompt('Redigér hypotese:', btn.getAttribute('data-stmt') || '');
                     if (!statement || !statement.trim()) return;
+                } else if (action === 'delete' && !window.confirm('Vil du slette denne hypotese?')) {
+                    return;
                 }
                 const statusEl = document.getElementById('disc-taste-status');
                 if (statusEl) statusEl.textContent = 'Opdaterer...';
@@ -501,20 +522,20 @@
             const data = await res.json();
             const items = Array.isArray(data.signals) ? data.signals : [];
             if (!items.length) {
-                listEl.innerHTML = '<div class="text-slate-500 italic">Ingen implicit DNF-signaler registreret endnu.</div>';
+                listEl.innerHTML = '<div class="text-[#7D766D] italic">Ingen implicitte DNF-signaler registreret endnu.</div>';
                 return;
             }
             listEl.innerHTML = items.map(s => {
                 const overridden = !!s.dnf_overridden;
-                return `<div class="flex items-center justify-between gap-3 bg-slate-900/70 border border-slate-800 rounded-lg px-3 py-2">
+                return `<div class="flex items-center justify-between gap-3 hairline-box rounded-xl px-3.5 py-2.5">
                     <div class="min-w-0">
-                        <div class="font-semibold text-slate-200 truncate ${overridden ? 'line-through opacity-60' : ''}">${escapeHtml(s.title)}</div>
-                        <div class="text-[10px] text-slate-400 font-mono">${escapeHtml(s.author || '')} · Stoppet ved ${Math.round(Number(s.progress_pct || 0))} % · ${escapeHtml(s.signal_date || '')}</div>
+                        <div class="font-medium text-[#EFECE6] truncate ${overridden ? 'line-through opacity-60' : ''}">${escapeHtml(s.title)}</div>
+                        <div class="text-[10px] text-[#9E978D]">${escapeHtml(s.author || '')} · Stoppet ved ${Math.round(Number(s.progress_pct || 0))} % · ${escapeHtml(s.signal_date || '')}</div>
                     </div>
                     <button type="button" data-dnf-key="${escapeHtml(s.signal_key)}" data-dnf-override="${overridden ? '0' : '1'}"
-                        title="${overridden ? 'Aktivér igen som et implicit DNF-signal (negativt) i smagsprofilen.' : 'Ignorér dette DNF-signal i smagsprofilen (f.eks. hvis du blot holder en læsepause).'}"
-                        class="px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer shrink-0 ${overridden ? 'bg-slate-800 text-slate-300 border-slate-700' : 'bg-orange-500/15 hover:bg-orange-500/25 text-orange-300 border-orange-500/30'}">
-                        ${overridden ? 'Gendan DNF' : 'Tilsidesæt / Ikke DNF'}
+                        data-tip="${overridden ? 'Aktivér igen som negativt DNF-signal i smagsprofilen.' : 'Ignorér dette DNF-signal (f.eks. hvis du blot holder en læsepause).'}"
+                        class="px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer shrink-0 ${overridden ? 'bg-[#221F1B] text-[#CFC9BF] border-[#2C2823]' : 'bg-[#C9875B]/15 text-[#E0AA84] border-[#C9875B]/35'}">
+                        ${overridden ? 'Gendan DNF' : 'Tilsidesæt'}
                     </button>
                 </div>`;
             }).join('');
@@ -542,39 +563,63 @@
         }
     }
 
-    async function loadAdminDiscoverySection() {
-        if (!document.getElementById('discovery-taste-admin-section')) return;
+    async function loadDiscoveryConfigSection() {
+        const baseEl = document.getElementById('disc-llm-base-url');
+        if (!baseEl) return;
         try {
-            const [cfgRes, tasteRes] = await Promise.all([
-                fetch('/api/discovery/config'),
-                fetch('/api/discovery/taste-summary'),
-            ]);
-            if (cfgRes.ok) {
-                const cfg = await cfgRes.json();
-                document.getElementById('disc-llm-base-url').value = cfg.llm_api_base_url || 'https://api.openai.com/v1';
-                document.getElementById('disc-llm-model').value = cfg.llm_model || 'gpt-4o-mini';
-                const llmHint = cfg.llm_key_source === 'disabled'
+            const cfgRes = await fetch('/api/discovery/config');
+            if (!cfgRes.ok) return;
+            const cfg = await cfgRes.json();
+            baseEl.value = cfg.llm_api_base_url || 'https://api.openai.com/v1';
+            const modelEl = document.getElementById('disc-llm-model');
+            if (modelEl) modelEl.value = cfg.llm_model || 'gpt-4o-mini';
+            const llmHintEl = document.getElementById('disc-llm-key-hint');
+            if (llmHintEl) {
+                llmHintEl.textContent = cfg.llm_key_source === 'disabled'
                     ? 'Deaktiveret (metadata-tilstand — gem ny nøgle for at aktivere)'
                     : cfg.llm_key_source === 'env'
                         ? `Fra miljøvariabel: ${cfg.llm_api_key_masked || 'konfigureret'}`
                         : (cfg.llm_api_key_masked ? `Gemt nøgle: ${cfg.llm_api_key_masked}` : 'Ingen nøgle gemt');
-                document.getElementById('disc-llm-key-hint').textContent = llmHint;
-                const hcHint = cfg.hardcover_token_source === 'disabled'
+            }
+            const hcHintEl = document.getElementById('disc-hc-key-hint');
+            if (hcHintEl) {
+                hcHintEl.textContent = cfg.hardcover_token_source === 'disabled'
                     ? 'Deaktiveret (ryddet — gem ny token for at aktivere)'
                     : cfg.hardcover_token_source === 'env'
                         ? `Fra miljøvariabel: ${cfg.hardcover_token_masked || 'konfigureret'}`
                         : (cfg.hardcover_token_masked ? `Gemt token: ${cfg.hardcover_token_masked}` : 'Ikke konfigureret');
-                document.getElementById('disc-hc-key-hint').textContent = hcHint;
-                document.getElementById('disc-blocked-authors').value = (cfg.blocked_authors || []).join(', ');
-                document.getElementById('disc-blocked-genres').value = (cfg.blocked_genres || []).join(', ');
             }
+            const baEl = document.getElementById('disc-blocked-authors');
+            if (baEl) baEl.value = (cfg.blocked_authors || []).join(', ');
+            const bgEl = document.getElementById('disc-blocked-genres');
+            if (bgEl) bgEl.value = (cfg.blocked_genres || []).join(', ');
+        } catch (err) {
+            console.error('Kunne ikke indlæse discovery-konfiguration:', err);
+        }
+    }
+
+    async function loadDiscoveryTasteSection() {
+        if (!document.getElementById('discovery-taste-admin-section')) return;
+        try {
+            const tasteRes = await fetch('/api/discovery/taste-summary');
             if (tasteRes.ok) {
-                _renderTasteState(await tasteRes.json());
+                const tData = await tasteRes.json();
+                _renderTasteState(tData);
+                const sigStep = document.getElementById('disc-step-sig-label');
+                const c = tData.signal_counts || {};
+                const totalSigs = (c.favorite || 0) + (c.like || 0) + (c.dislike || 0) + (c.dnf || 0);
+                if (sigStep && totalSigs > 0) {
+                    sigStep.textContent = `2. ✓ ${totalSigs} læsesignaler`;
+                }
             }
             await loadDnfSignalsAdmin();
         } catch (err) {
-            console.error('Kunne ikke indlæse discovery admin:', err);
+            console.error('Kunne ikke indlæse smagsprofil:', err);
         }
+    }
+
+    async function loadAdminDiscoverySection() {
+        await Promise.all([loadDiscoveryTasteSection(), loadDiscoveryConfigSection()]);
     }
 
     async function loadDiscoveryTab() {
@@ -583,6 +628,8 @@
     }
 
     window.loadDiscoveryTab = loadDiscoveryTab;
+    window.loadDiscoveryTasteSection = loadDiscoveryTasteSection;
+    window.loadDiscoveryConfigSection = loadDiscoveryConfigSection;
     window.loadAdminDiscoverySection = loadAdminDiscoverySection;
 
     function _renderCalibrationModal() {
@@ -591,13 +638,13 @@
         box.innerHTML = state.calibrationQuestions.map((q, idx) => {
             const cur = state.calibrationChoices[idx] || {};
             const btnCls = (val) => cur.choice === val
-                ? 'bg-amber-500 text-slate-950 border-amber-400 font-bold'
-                : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700';
-            return `<div class="bg-slate-950/70 border border-slate-800 rounded-xl p-4 space-y-3">
-                <div class="text-[11px] font-bold uppercase tracking-wider text-amber-300">${escapeHtml(q.tested_axis)}</div>
+                ? 'bg-[#D4A359] text-[#14110C] border-[#D4A359] font-semibold'
+                : 'bg-[#221F1B] text-[#EFECE6] border-[#2C2823]';
+            return `<div class="hairline-box rounded-xl p-4 space-y-3">
+                <div class="text-[11px] font-semibold text-[#D4A359]">${escapeHtml(q.tested_axis)}</div>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div class="p-3 rounded-lg bg-slate-900 border border-slate-800"><strong class="text-white">A:</strong> ${escapeHtml(q.premise_a)}</div>
-                    <div class="p-3 rounded-lg bg-slate-900 border border-slate-800"><strong class="text-white">B:</strong> ${escapeHtml(q.premise_b)}</div>
+                    <div class="p-3 rounded-lg bg-[#1A1815] border border-[#2C2823]"><strong class="text-[#EFECE6]">A:</strong> ${escapeHtml(q.premise_a)}</div>
+                    <div class="p-3 rounded-lg bg-[#1A1815] border border-[#2C2823]"><strong class="text-[#EFECE6]">B:</strong> ${escapeHtml(q.premise_b)}</div>
                 </div>
                 <div class="flex flex-wrap gap-2">
                     ${[['A', 'A'], ['B', 'B'], ['both', 'Begge'], ['neither', 'Ingen af dem']].map(([v, lbl]) =>
@@ -607,7 +654,7 @@
                 </div>
                 <input type="text" data-cal-note="${idx}" value="${escapeHtml(cur.optional_note || '')}"
                     placeholder="Valgfri kort note..."
-                    class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-xs text-slate-200">
+                    class="w-full px-3 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs text-[#EFECE6]">
             </div>`;
         }).join('');
 
@@ -633,10 +680,28 @@
             btn.addEventListener('click', () => {
                 state.activeMode = btn.getAttribute('data-feed-pill');
                 state.activeHuntId = null;
+                if (typeof window.switchSubTab === 'function') window.switchSubTab('discovery', 'feeds', false);
                 _updatePillStyles();
                 loadActiveFeed();
             });
         });
+
+        const helpToggle = document.getElementById('discovery-help-toggle-btn');
+        const onboarding = document.getElementById('discovery-onboarding-strip');
+        const onboardingClose = document.getElementById('discovery-onboarding-close');
+        if (helpToggle && onboarding) {
+            helpToggle.addEventListener('click', () => {
+                const nowHidden = onboarding.classList.toggle('hidden');
+                onboarding.dataset.manualOpen = nowHidden ? '0' : '1';
+            });
+        }
+        if (onboardingClose && onboarding) {
+            onboardingClose.addEventListener('click', () => {
+                onboarding.classList.add('hidden');
+                onboarding.dataset.manualOpen = '0';
+                try { sessionStorage.setItem('disc_onboarding_dismissed', '1'); } catch (_) {}
+            });
+        }
 
         const langEl = document.getElementById('discovery-filter-lang');
         if (langEl) langEl.addEventListener('change', loadActiveFeed);
@@ -660,6 +725,7 @@
                 if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
                 _setBanner(`Synkroniseret: ${data.rated_synced || 0} ratings, ${data.dnf_synced || 0} DNF, ${data.tbr_synced || 0} TBR.`, 'ok');
                 await loadActiveFeed();
+                await loadDiscoveryTasteSection();
             } catch (err) {
                 _setBanner(`Fejl under synkronisering: ${err.message}`, 'err');
             } finally {
@@ -669,6 +735,8 @@
 
         const runBtn = document.getElementById('discovery-run-btn');
         if (runBtn) runBtn.addEventListener('click', async () => {
+            if (typeof window.switchSubTab === 'function') window.switchSubTab('discovery', 'feeds', false);
+            _updatePillStyles();
             if (state.activeMode === 'hunt' && state.activeHuntId) {
                 _setBanner('Starter bog-jagt i baggrundskøen...', 'info');
                 try {
@@ -898,13 +966,13 @@
             const box = document.getElementById('disc-cal-cards');
             const st = document.getElementById('disc-cal-status');
             st.textContent = '';
-            box.innerHTML = '<div class="text-slate-400 italic py-4 text-center">Genererer 3–5 A/B-kort ud fra din smagsprofil...</div>';
+            box.innerHTML = '<div class="text-[#9E978D] italic py-4 text-center">Genererer 3–5 A/B-kort ud fra din smagsprofil...</div>';
             try {
                 const r = await fetch('/api/discovery/calibration/generate', { method: 'POST' });
                 const data = await r.json();
                 if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
                 if (data.status === 'not_configured') {
-                    box.innerHTML = '<div class="text-amber-300 py-4">Konfigurér en LLM-API-nøgle ovenfor for at generere A/B-kalibreringskort.</div>';
+                    box.innerHTML = '<div class="text-[#D4A359] py-4">Konfigurér en LLM-API-nøgle under Opsætning → Integrationer &amp; AI for at generere A/B-kalibreringskort.</div>';
                     return;
                 }
                 state.calibrationQuestions = data.questions || [];
