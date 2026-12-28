@@ -248,15 +248,20 @@
                         </div>
                         <div>
                             <div class="flex items-center justify-between mb-1">
-                                <label for="disc-hardcover-token" class="text-[11px] text-[#9E978D]">Hardcover API-token (valgfri)</label>
+                                <label for="disc-hardcover-token" class="text-[11px] text-[#9E978D]">Hardcover API-token (anbefalet — primær læsesynk &amp; metadata)</label>
                                 <button type="button" id="disc-clear-hc-key-btn"
-                                    data-tip="Fjerner gemt Hardcover-token og deaktiverer Hardcover-opslag."
+                                    data-tip="Fjerner gemt Hardcover-token og deaktiverer Hardcover-synk."
                                     class="text-[10px] text-[#9E978D] underline cursor-pointer">Ryd token</button>
                             </div>
                             <input type="password" id="disc-hardcover-token" placeholder="valgfri token fra hardcover.app" autocomplete="new-password"
-                                data-tip="Gratis token fra hardcover.app/account/api — giver ekstra stemninger (moods), tags og backup-verifikation."
+                                data-tip="Gratis token fra hardcover.app/account/api — primær kilde til dine ratings, Want-to-Read, DNF samt moods og tags uden anti-bot-blokering."
                                 class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-lg font-mono text-[#EFECE6] focus:outline-none focus:border-[#6E9BC0]">
-                            <div id="disc-hc-key-hint" class="text-[10px] text-[#7D766D] mt-1 font-mono"></div>
+                            <div class="flex flex-wrap items-center justify-between gap-2 mt-1">
+                                <div id="disc-hc-key-hint" class="text-[10px] text-[#7D766D] font-mono"></div>
+                                <button type="button" data-action="import-goodreads-csv"
+                                    data-tip="Importér din officielle goodreads_library_export.csv direkte ind i Opdag."
+                                    class="text-[10px] text-[#D4A359] underline cursor-pointer">📥 Importér Goodreads CSV</button>
+                            </div>
                         </div>
                         <div>
                             <label for="disc-blocked-authors" class="block text-[11px] text-[#9E978D] mb-1">Blokerede forfattere (komma-separeret)</label>

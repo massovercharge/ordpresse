@@ -360,6 +360,24 @@ def is_login_response(html: str, final_url: str = "") -> bool:
     return False
 
 
+def is_bot_challenge_response(status_code: int, html_text: str) -> bool:
+    """Detect AWS WAF / CAPTCHA bot challenge responses (commonly HTTP 202 on Goodreads)."""
+    if status_code == 202:
+        return True
+    if not html_text:
+        return False
+    low = html_text.lower()
+    return any(
+        marker in low
+        for marker in (
+            "verify that you're not a robot",
+            "awswaf",
+            "captcha-delivery",
+            "challenge-container",
+        )
+    )
+
+
 def extract_csrf_token(html: str) -> str:
     """Extract Goodreads Rails CSRF authenticity_token from HTML meta or form input."""
     if not html:
@@ -1256,6 +1274,7 @@ class GoodreadsSyncService:
         self.base_url = base_url.rstrip("/")
         self.transport = transport
         self._date_provider = date_provider or (lambda: datetime.now().strftime("%Y-%m-%d"))
+        self.last_shelf_warning: str = ""
 
     @property
     def db(self) -> Database:
@@ -1341,6 +1360,10 @@ class GoodreadsSyncService:
             raise GoodreadsAuthError(f"Goodreads afviste sessionen (HTTP {resp.status_code}).")
         if is_login_response(resp.text, str(resp.url)):
             raise GoodreadsAuthError("Goodreads-sessionen er udløbet (omdirigeret til login-side).")
+        if is_bot_challenge_response(resp.status_code, resp.text):
+            raise GoodreadsSyncError(
+                f"Goodreads blokerede opslaget med anti-bot-tjek (HTTP {resp.status_code})."
+            )
         if resp.status_code >= 400:
             raise GoodreadsSyncError(f"Goodreads GET {path} fejlede med HTTP {resp.status_code}.")
         return resp
@@ -1493,6 +1516,7 @@ class GoodreadsSyncService:
 
     async def fetch_read_shelf(self, max_pages: int = 3) -> list[dict]:
         """Fetch user's Goodreads 'read' shelf including ratings and review text."""
+        self.last_shelf_warning = ""
         cfg = self.db.get_goodreads_config()
         cookie = cfg.get("cookie_header", "").strip()
         user_id = cfg.get("user_id", "").strip()
@@ -1526,9 +1550,15 @@ class GoodreadsSyncService:
                 self._persist_client_cookies(client, cookie)
                 return all_items
         except GoodreadsAuthError as exc:
+            self.last_shelf_warning = str(exc)
             await self._mark_session_expired(str(exc))
             return []
+        except GoodreadsSyncError as exc:
+            self.last_shelf_warning = str(exc)
+            logger.warning(f"Kunne ikke hente Goodreads 'read'-hylde: {exc}")
+            return []
         except Exception as exc:
+            self.last_shelf_warning = str(exc)
             logger.warning(f"Kunne ikke hente Goodreads 'read'-hylde: {exc}")
             return []
 

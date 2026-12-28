@@ -457,6 +457,240 @@ async def fetch_hardcover_book(
     return _parse_hardcover_result_fields(best_doc, title, author)
 
 
+def _extract_hardcover_author(cached_contributors: Any) -> str:
+    """Extract primary author name from Hardcover book.cached_contributors (list or JSON string)."""
+    data = cached_contributors
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except Exception:
+            return ""
+    if not isinstance(data, list):
+        return ""
+    for entry in data:
+        if isinstance(entry, dict):
+            author_obj = entry.get("author")
+            if isinstance(author_obj, dict) and author_obj.get("name"):
+                return str(author_obj["name"]).strip()
+            if entry.get("name"):
+                return str(entry["name"]).strip()
+        elif isinstance(entry, str) and entry.strip():
+            return entry.strip()
+    return ""
+
+
+async def fetch_hardcover_user_library(
+    client: httpx.AsyncClient,
+    token: str,
+    *,
+    max_books: int = 500,
+) -> dict[str, Any]:
+    """Fetch authenticated user's Hardcover library (Want to Read, Reading, Read, DNF, ratings)."""
+    clean_tok = (token or "").strip()
+    if not clean_tok:
+        return {"status": "not_configured", "username": "", "items": [], "error": ""}
+    auth_header = clean_tok if clean_tok.lower().startswith("bearer ") else f"Bearer {clean_tok}"
+    query = """
+    query MeUserBooks($limit: Int!, $offset: Int!) {
+      me {
+        id
+        username
+        user_books(limit: $limit, offset: $offset, order_by: {updated_at: desc}) {
+          id
+          status_id
+          rating
+          review_raw
+          updated_at
+          last_read_date
+          book {
+            id
+            title
+            pages
+            release_year
+            cached_contributors
+            cached_tags
+            image { url }
+            default_physical_edition { isbn_13 }
+          }
+        }
+      }
+    }
+    """
+    items: list[dict[str, Any]] = []
+    username = ""
+    page_size = 100
+    offset = 0
+    while offset < max_books:
+        limit = min(page_size, max_books - offset)
+        try:
+            resp = await client.post(
+                "https://api.hardcover.app/v1/graphql",
+                json={"query": query, "variables": {"limit": limit, "offset": offset}},
+                headers={
+                    "Authorization": auth_header,
+                    "Content-Type": "application/json",
+                    "User-Agent": _UA,
+                },
+                timeout=15.0,
+            )
+        except Exception as exc:
+            return {"status": "error", "username": username, "items": items, "error": str(exc)[:200]}
+        if resp.status_code != 200:
+            return {
+                "status": "error",
+                "username": username,
+                "items": items,
+                "error": f"Hardcover API svarede HTTP {resp.status_code}",
+            }
+        try:
+            payload = resp.json() or {}
+        except Exception as exc:
+            return {"status": "error", "username": username, "items": items, "error": str(exc)[:200]}
+        errors = payload.get("errors")
+        if errors:
+            msg = str(errors[0].get("message") if isinstance(errors[0], dict) else errors[0])
+            return {"status": "error", "username": username, "items": items, "error": msg[:200]}
+
+        raw_me = (payload.get("data") or {}).get("me")
+        me_obj = raw_me[0] if isinstance(raw_me, list) and raw_me else (raw_me if isinstance(raw_me, dict) else None)
+        if not isinstance(me_obj, dict):
+            return {
+                "status": "error",
+                "username": username,
+                "items": items,
+                "error": "Ugyldigt svar fra Hardcover me-query.",
+            }
+        if not username and me_obj.get("username"):
+            username = str(me_obj["username"]).strip()
+
+        user_books = me_obj.get("user_books") or []
+        if not isinstance(user_books, list) or not user_books:
+            break
+
+        for ub in user_books:
+            if not isinstance(ub, dict):
+                continue
+            book = ub.get("book") or {}
+            if not isinstance(book, dict):
+                continue
+            title = str(book.get("title") or "").strip()
+            if not title:
+                continue
+            hc_id = str(book.get("id") or "").strip()
+            author = _extract_hardcover_author(book.get("cached_contributors"))
+            moods, tags = _extract_hardcover_tags(book.get("cached_tags"))
+            img = book.get("image")
+            cover_url = str(img.get("url") if isinstance(img, dict) else (img or "")).strip()
+            def_ed = book.get("default_physical_edition")
+            isbn13 = str(def_ed.get("isbn_13") if isinstance(def_ed, dict) else "").strip()
+            rating_raw = ub.get("rating")
+            rating: Optional[float] = None
+            if rating_raw not in (None, ""):
+                try:
+                    rv = float(rating_raw)
+                    if rv > 0:
+                        rating = rv
+                except (TypeError, ValueError):
+                    rating = None
+            sig_date = str(ub.get("last_read_date") or "").strip()
+            if not sig_date and ub.get("updated_at"):
+                sig_date = str(ub["updated_at"])[:10]
+            try:
+                status_id = int(ub.get("status_id") or 0)
+            except (TypeError, ValueError):
+                status_id = 0
+            try:
+                pages = int(book.get("pages") or 0)
+            except (TypeError, ValueError):
+                pages = 0
+            items.append({
+                "hardcover_id": hc_id,
+                "title": title,
+                "author": author,
+                "status_id": status_id,
+                "rating": rating,
+                "review_text": str(ub.get("review_raw") or "").strip()[:2000],
+                "signal_date": sig_date,
+                "pages": pages,
+                "pub_year": book.get("release_year"),
+                "isbn13": isbn13,
+                "cover_url": cover_url,
+                "moods": moods,
+                "tags": tags,
+            })
+
+        if len(user_books) < limit:
+            break
+        offset += len(user_books)
+
+    return {"status": "ok", "username": username, "items": items, "error": ""}
+
+
+async def add_hardcover_want_to_read(
+    client: httpx.AsyncClient,
+    token: str,
+    *,
+    hardcover_id: str = "",
+    title: str = "",
+    author: str = "",
+) -> dict[str, Any]:
+    """Add a book to the authenticated user's Hardcover Want to Read shelf (status_id=1)."""
+    clean_tok = (token or "").strip()
+    if not clean_tok:
+        return {"synced": False, "hardcover_id": "", "detail": "Hardcover-token ikke konfigureret."}
+
+    resolved_id = str(hardcover_id or "").strip()
+    if not resolved_id.isdigit() or int(resolved_id) <= 0:
+        found = await fetch_hardcover_book(client, clean_tok, title, author, strict_match=True)
+        resolved_id = str(found.get("hardcover_id") or "").strip()
+    if not resolved_id.isdigit() or int(resolved_id) <= 0:
+        return {"synced": False, "hardcover_id": "", "detail": "Kunne ikke finde bogen på Hardcover."}
+
+    book_id_int = int(resolved_id)
+    auth_header = clean_tok if clean_tok.lower().startswith("bearer ") else f"Bearer {clean_tok}"
+    mutation = """
+    mutation AddHardcoverWtr($bookId: Int!) {
+      insert_user_book(object: { book_id: $bookId, status_id: 1 }) {
+        id
+        error
+      }
+    }
+    """
+    try:
+        resp = await client.post(
+            "https://api.hardcover.app/v1/graphql",
+            json={"query": mutation, "variables": {"bookId": book_id_int}},
+            headers={
+                "Authorization": auth_header,
+                "Content-Type": "application/json",
+                "User-Agent": _UA,
+            },
+            timeout=12.0,
+        )
+        if resp.status_code != 200:
+            return {
+                "synced": False,
+                "hardcover_id": str(book_id_int),
+                "detail": f"Hardcover svarede HTTP {resp.status_code}.",
+            }
+        payload = resp.json() or {}
+        errors = payload.get("errors")
+        if errors:
+            msg = str(errors[0].get("message") if isinstance(errors[0], dict) else errors[0])
+            return {"synced": False, "hardcover_id": str(book_id_int), "detail": msg[:200]}
+        res = (payload.get("data") or {}).get("insert_user_book") or {}
+        if res.get("error"):
+            return {"synced": False, "hardcover_id": str(book_id_int), "detail": str(res["error"])[:200]}
+        return {
+            "synced": True,
+            "hardcover_id": str(book_id_int),
+            "user_book_id": res.get("id"),
+            "detail": "",
+        }
+    except Exception as exc:
+        return {"synced": False, "hardcover_id": str(book_id_int), "detail": str(exc)[:200]}
+
+
 async def fetch_goodreads_book_context(
     client: httpx.AsyncClient,
     goodreads_id: str,

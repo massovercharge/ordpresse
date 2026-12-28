@@ -23,8 +23,9 @@
                 </p>
             </div>
             <div class="flex flex-wrap items-center gap-2 shrink-0">
+                <input type="file" id="disc-goodreads-csv-input" accept=".csv,text/csv" class="hidden">
                 <button type="button" id="discovery-sync-signals-btn"
-                    data-tip="Henter nye ratings (4–5★ / 1–2★), Want-to-Read og implicitte DNF-signaler fra Goodreads, CrossPoint og KOReader."
+                    data-tip="Henter ratings, Want-to-Read og DNF fra Hardcover (primær) samt Goodreads, CrossPoint og KOReader."
                     class="px-3.5 py-2 bg-[#1A1815] border border-[#2C2823] text-[#EFECE6] rounded-xl text-xs font-medium cursor-pointer tap-feedback">
                     ↻ Opdatér læsedata
                 </button>
@@ -87,7 +88,10 @@
                     </div>
                     <div class="hairline-box rounded-xl p-3 space-y-1">
                         <div class="font-semibold text-[#EFECE6]" id="disc-step-sig-label">2. Opdatér læsedata</div>
-                        <p class="text-[11px] text-[#9E978D]" id="disc-step-sig-desc">Henter dine ratings, Want-to-Read og læsestop fra Goodreads og dine læsere.</p>
+                        <p class="text-[11px] text-[#9E978D]" id="disc-step-sig-desc">Synkroniserer fra Hardcover (primær), CrossPoint/KOReader eller importeret Goodreads CSV.</p>
+                        <button type="button" data-action="import-goodreads-csv"
+                            data-tip="Importér din officielle goodreads_library_export.csv direkte — hurtig genvej til alle ratings og Want-to-Read."
+                            class="text-[11px] text-[#D4A359] underline cursor-pointer">📥 Importér Goodreads CSV</button>
                     </div>
                     <div class="hairline-box rounded-xl p-3 space-y-1">
                         <div class="font-semibold text-[#EFECE6]">3. Find nye bøger</div>
@@ -174,6 +178,11 @@
                         </p>
                     </div>
                     <div class="flex flex-wrap items-center gap-2 shrink-0">
+                        <button type="button" data-action="import-goodreads-csv"
+                            data-tip="Importér din officielle goodreads_library_export.csv direkte — hurtig genvej til alle ratings og Want-to-Read."
+                            class="px-3.5 py-2 bg-[#221F1B] border border-[#2C2823] text-[#CFC9BF] rounded-xl text-xs font-medium cursor-pointer tap-feedback">
+                            📥 Importér CSV
+                        </button>
                         <button type="button" id="disc-calibrate-btn"
                             data-tip="Genererer 3–5 korte A/B-bogpitches mod blinde vinkler i din smagsprofil."
                             class="px-3.5 py-2 domain-pill-active border rounded-xl text-xs font-medium cursor-pointer tap-feedback">

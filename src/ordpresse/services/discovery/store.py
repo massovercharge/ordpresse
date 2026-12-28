@@ -1041,10 +1041,16 @@ def list_non_signal_candidates(db: Database, *, limit: int = 1000) -> list[dict[
     return [_candidate_row_to_dict(r) for r in rows]
 
 
-def promote_candidate_to_tbr(db: Database, candidate_id: int, goodreads_id: str = "") -> Optional[dict[str, Any]]:
-    """Mark an existing candidate as source='tbr' (and attach numeric goodreads_id if safe)."""
+def promote_candidate_to_tbr(
+    db: Database,
+    candidate_id: int,
+    goodreads_id: str = "",
+    hardcover_id: str = "",
+) -> Optional[dict[str, Any]]:
+    """Mark an existing candidate as source='tbr' (and attach numeric goodreads_id / hardcover_id if safe)."""
     now = utc_now_iso()
     clean_gr = str(goodreads_id or "").strip() if str(goodreads_id or "").isdigit() else ""
+    clean_hc = str(hardcover_id or "").strip() if str(hardcover_id or "").isdigit() else ""
     with db._write_lock:
         existing = db.cache_conn.execute(
             "SELECT * FROM book_candidates WHERE id = ?", (int(candidate_id),)
@@ -1065,10 +1071,11 @@ def promote_candidate_to_tbr(db: Database, candidate_id: int, goodreads_id: str 
                 UPDATE book_candidates SET
                     source = 'tbr',
                     goodreads_id = COALESCE(goodreads_id, ?),
+                    hardcover_id = CASE WHEN ? != '' THEN ? ELSE hardcover_id END,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (safe_gr, now, int(candidate_id)),
+                (safe_gr, clean_hc, clean_hc, now, int(candidate_id)),
             )
         row = db.cache_conn.execute(
             "SELECT * FROM book_candidates WHERE id = ?", (int(candidate_id),)

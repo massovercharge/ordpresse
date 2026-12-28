@@ -16,8 +16,10 @@ from starlette.testclient import TestClient
 from ordpresse import config as ordpresse_config
 from ordpresse.db import Database
 from ordpresse.services.discovery.enrichment import (
+    add_hardcover_want_to_read,
     ensure_author_profile,
     ensure_book_profile,
+    fetch_hardcover_user_library,
     verify_book_candidate_externally,
 )
 from ordpresse.services.discovery.hunts import run_book_hunt
@@ -27,7 +29,7 @@ from ordpresse.services.discovery.pipeline import (
     rerank_batches_blind,
     run_discovery_pipeline,
 )
-from ordpresse.services.discovery.signals import sync_discovery_signals
+from ordpresse.services.discovery.signals import import_goodreads_csv, sync_discovery_signals
 from ordpresse.services.discovery.store import (
     create_hunt,
     get_hunt_feed,
@@ -48,7 +50,12 @@ from ordpresse.services.discovery.taste import (
     save_calibration_responses,
     synthesize_taste_summary,
 )
-from ordpresse.services.goodreads_sync import parse_book_page_discovery_context, parse_read_shelf_html
+from ordpresse.services.goodreads_sync import (
+    GoodreadsSyncService,
+    is_bot_challenge_response,
+    parse_book_page_discovery_context,
+    parse_read_shelf_html,
+)
 from ordpresse.web.app import app
 from ordpresse.web.auth import create_session_token
 from ordpresse.web.state import book_job_queue, goodreads_service
@@ -1340,6 +1347,363 @@ def test_taste_synthesis_preserves_mid_flight_confirm_and_shares_lock(tmp_path, 
         await svc.wait_until_idle(timeout=2.0)
 
     asyncio.run(_check_cancel())
+
+
+def test_hardcover_primary_library_sync_and_stale_tbr_demotion(tmp_path, monkeypatch):
+    """Hardcover me { user_books } maps status_id 1/2/3/5 + half-star ratings and demotes stale HC TBR."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    save_discovery_config(db, hardcover_api_token="hc_test_token_123")
+
+    # Seed a stale Hardcover-only TBR book that should be demoted when omitted from remote library
+    stale = upsert_book_candidate(
+        db,
+        {"hardcover_id": "999", "title": "Old TBR Book", "author": "Old Author", "source": "tbr"},
+    )
+    assert stale["source"] == "tbr"
+
+    def hc_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert request.headers["Authorization"] == "Bearer hc_test_token_123"
+        assert "MeUserBooks" in body["query"]
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "me": [
+                        {
+                            "id": 7,
+                            "username": "walnut",
+                            "user_books": [
+                                {
+                                    "id": 1,
+                                    "status_id": 1,
+                                    "rating": None,
+                                    "review_raw": None,
+                                    "updated_at": "2026-12-01T10:00:00Z",
+                                    "last_read_date": None,
+                                    "book": {
+                                        "id": 101,
+                                        "title": "Want Book",
+                                        "pages": 320,
+                                        "release_year": 2024,
+                                        "cached_contributors": [{"author": {"name": "Author A"}}],
+                                        "cached_tags": {"Mood": ["reflective"], "Genre": ["history"]},
+                                        "image": {"url": "https://assets.hardcover.app/101.jpg"},
+                                        "default_physical_edition": {"isbn_13": "9781234567897"},
+                                    },
+                                },
+                                {
+                                    "id": 2,
+                                    "status_id": 2,
+                                    "rating": None,
+                                    "review_raw": None,
+                                    "updated_at": "2026-12-10T10:00:00Z",
+                                    "last_read_date": None,
+                                    "book": {
+                                        "id": 102,
+                                        "title": "Reading Now",
+                                        "pages": 250,
+                                        "release_year": 2022,
+                                        "cached_contributors": [{"name": "Author B"}],
+                                        "cached_tags": [],
+                                        "image": None,
+                                        "default_physical_edition": None,
+                                    },
+                                },
+                                {
+                                    "id": 3,
+                                    "status_id": 3,
+                                    "rating": 4.5,
+                                    "review_raw": "Brilliant craft!",
+                                    "updated_at": "2026-11-10T10:00:00Z",
+                                    "last_read_date": "2026-11-09",
+                                    "book": {
+                                        "id": 103,
+                                        "title": "Loved Book",
+                                        "pages": 410,
+                                        "release_year": 2019,
+                                        "cached_contributors": [{"author": {"name": "Author C"}}],
+                                        "cached_tags": {"Mood": ["tense"]},
+                                        "image": None,
+                                        "default_physical_edition": None,
+                                    },
+                                },
+                                {
+                                    "id": 4,
+                                    "status_id": 3,
+                                    "rating": 2.0,
+                                    "review_raw": "Too melodramatic",
+                                    "updated_at": "2026-10-01T10:00:00Z",
+                                    "last_read_date": "2026-10-01",
+                                    "book": {
+                                        "id": 104,
+                                        "title": "Disliked Book",
+                                        "pages": 300,
+                                        "release_year": 2020,
+                                        "cached_contributors": [{"author": {"name": "Author D"}}],
+                                        "cached_tags": [],
+                                        "image": None,
+                                        "default_physical_edition": None,
+                                    },
+                                },
+                                {
+                                    "id": 5,
+                                    "status_id": 5,
+                                    "rating": None,
+                                    "review_raw": "Dropped early",
+                                    "updated_at": "2026-09-01T10:00:00Z",
+                                    "last_read_date": None,
+                                    "book": {
+                                        "id": 105,
+                                        "title": "Stopped Book",
+                                        "pages": 500,
+                                        "release_year": 2021,
+                                        "cached_contributors": [{"author": {"name": "Author E"}}],
+                                        "cached_tags": [],
+                                        "image": None,
+                                        "default_physical_edition": None,
+                                    },
+                                },
+                                {
+                                    "id": 6,
+                                    "status_id": 3,
+                                    "rating": None,
+                                    "review_raw": None,
+                                    "updated_at": "2026-08-01T10:00:00Z",
+                                    "last_read_date": "2026-08-01",
+                                    "book": {
+                                        "id": 106,
+                                        "title": "Unrated Read",
+                                        "pages": 210,
+                                        "release_year": 2018,
+                                        "cached_contributors": [{"author": {"name": "Author F"}}],
+                                        "cached_tags": [],
+                                        "image": None,
+                                        "default_physical_edition": None,
+                                    },
+                                },
+                            ],
+                        }
+                    ]
+                }
+            },
+        )
+
+    transport = httpx.MockTransport(hc_handler)
+    res = asyncio.run(sync_discovery_signals(db, None, fetch_remote=True, hardcover_transport=transport))
+    assert res["status"] == "ok"
+    assert res["hardcover_username"] == "walnut"
+    assert res["rated_synced"] == 2
+    assert res["dnf_synced"] == 1
+    assert res["tbr_synced"] == 1
+    assert res["read_excluded_synced"] == 2
+    assert res["counts"]["favorite"] == 1
+    assert res["counts"]["dislike"] == 1
+    assert res["counts"]["dnf"] == 1
+
+    sigs = {s["signal_key"]: s for s in list_signals(db, limit=50)}
+    assert sigs["hc:103"]["signal_type"] == "favorite"
+    assert sigs["hc:104"]["signal_type"] == "dislike"
+    assert sigs["hc:105"]["signal_type"] == "dnf"
+    assert sigs["hc:102"]["signal_type"] == "reading"
+    assert sigs["hc:106"]["signal_type"] == "read"
+
+    cands = {c["hardcover_id"]: c for c in list_book_candidates(db, limit=50)}
+    assert cands["101"]["source"] == "tbr"
+    assert cands["999"]["source"] == "cf"  # demoted
+
+
+def test_hardcover_wtr_mutation_primary_with_goodreads_failing(tmp_path, monkeypatch):
+    """Hardcover WTR mutation succeeds even when Goodreads returns HTTP 202 anti-bot."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    save_discovery_config(db, hardcover_api_token="hc_tok_xyz")
+    db.save_goodreads_config(enabled=True, cookie_header="session_id=abc", user_id="42", session_valid=True)
+
+    cand = upsert_book_candidate(
+        db,
+        {"title": "Project Hail Mary", "author": "Andy Weir", "hardcover_id": "555", "source": "cf"},
+    )
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, headers=None, timeout=None):
+            assert "AddHardcoverWtr" in json["query"]
+            assert json["variables"]["bookId"] == 555
+            return httpx.Response(200, json={"data": {"insert_user_book": {"id": 88, "error": None}}})
+
+    import ordpresse.web.routers.discovery as disc_router
+
+    monkeypatch.setattr(disc_router.httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(
+        goodreads_service,
+        "add_to_want_to_read",
+        AsyncMock(side_effect=RuntimeError("Goodreads HTTP 202")),
+    )
+
+    client = TestClient(app)
+    client.cookies.set("ordpresse_session", create_session_token(db))
+    resp = client.post(f"/api/discovery/candidates/{cand['id']}/want-to-read")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["remote_synced"] is True
+    assert data["hardcover_synced"] is True
+    assert data["goodreads_synced"] is False
+    assert "Hardcover" in data["detail"]
+
+    refreshed = list_book_candidates(db, source="tbr")
+    assert any(c["id"] == cand["id"] for c in refreshed)
+
+
+def test_goodreads_http_202_preserves_wtr_cache_and_warns(tmp_path, monkeypatch):
+    """Goodreads HTTP 202 WAF challenge must preserve local WTR cache and report goodreads_warning."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    db.save_goodreads_config(enabled=True, cookie_header="session_id=abc", user_id="182948353", session_valid=True)
+    db.replace_goodreads_want_to_read([
+        {
+            "goodreads_book_id": "12345",
+            "title": "Preserved Book",
+            "author": "Safe Author",
+            "isbn13": "9780000000001",
+            "num_pages": 250,
+            "pub_year": "2020",
+        }
+    ])
+
+    assert is_bot_challenge_response(202, "") is True
+    assert is_bot_challenge_response(200, "In order to continue, we need to verify that you're not a robot.") is True
+    assert is_bot_challenge_response(200, "<html><title>My Books</title></html>") is False
+
+    gr_transport = httpx.MockTransport(
+        lambda req: httpx.Response(202, text="<html>JavaScript is disabled. verify that you're not a robot.</html>")
+    )
+    gr_svc = GoodreadsSyncService(db, transport=gr_transport)
+    res = asyncio.run(sync_discovery_signals(db, gr_svc, fetch_remote=True))
+    assert "anti-bot" in res["goodreads_warning"].lower()
+    assert res["tbr_synced"] == 1
+    assert len(db.list_goodreads_want_to_read()) == 1
+
+
+def test_import_goodreads_csv_function_and_endpoint(tmp_path, monkeypatch):
+    """Goodreads CSV import handles Excel-escaped ISBN13, ratings, 3-star nuance, read exclusions, and WTR."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    csv_data = (
+        "\ufeffBook Id,Title,Author,ISBN,ISBN13,My Rating,Number of Pages,Year Published,Original Publication Year,Date Read,Date Added,Exclusive Shelf,My Review\n"
+        '1001,Udvandrerne,Vilhelm Moberg,"=""8700000001""","=""9788700000001""",5,480,1950,1949,2026/01/15,2025/12/01,read,Storslået\n'
+        '1002,Mellem Bog,Anna Eksempel,,,3,310,2020,2020,2026/02/10,2026/01/20,read,God start men tynd slutning\n'
+        '1003,Ingen Rating,Læst Forfatter,,,0,220,2018,2018,2025/05/01,2025/04/01,read,\n'
+        '1004,Ønsket Bog,Fremtid Forfatter,"=""0123456789""","=""9780123456789""",0,360,2025,2025,,2026/03/01,to-read,\n'
+        '1005,Dårlig Bog,Svag Forfatter,,,2,290,2021,2021,2026/04/01,2026/03/15,read,Alt for meget melodrama\n'
+    )
+
+    client = TestClient(app)
+    client.cookies.set("ordpresse_session", create_session_token(db))
+
+    bad_resp = client.post(
+        "/api/discovery/import-goodreads-csv",
+        files={"file": ("wrong.csv", b"foo,bar\n1,2\n", "text/csv")},
+    )
+    assert bad_resp.status_code == 400
+
+    resp = client.post(
+        "/api/discovery/import-goodreads-csv",
+        files={"file": ("goodreads_library_export.csv", csv_data.encode("utf-8"), "text/csv")},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["rows_parsed"] == 5
+    assert data["rated_synced"] == 3  # 5★, 3★ w/ review, 2★
+    assert data["read_excluded"] == 1
+    assert data["tbr_synced"] == 1
+    assert data["counts"]["favorite"] == 1
+    assert data["counts"]["neutral"] == 1
+    assert data["counts"]["dislike"] == 1
+
+    wtr = db.list_goodreads_want_to_read()
+    assert len(wtr) == 1
+    assert wtr[0]["goodreads_book_id"] == "1004"
+    assert wtr[0]["isbn13"] == "9780123456789"
+    assert wtr[0]["num_pages"] == 360
+
+    cands = {c["goodreads_id"]: c for c in list_book_candidates(db, limit=20)}
+    assert cands["1001"]["isbn13"] == "9788700000001"
+    assert cands["1004"]["source"] == "tbr"
+
+    # Re-importing same CSV should be idempotent
+    second = import_goodreads_csv(db, csv_data)
+    assert second["new_signals"] == 0
+    assert second["counts"]["favorite"] == 1
+
+
+def test_cross_source_dedup_goodreads_csv_and_hardcover(tmp_path, monkeypatch):
+    """Same book across Goodreads CSV and Hardcover creates only 1 signal; moving to read cleans WTR cache."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    save_discovery_config(db, hardcover_api_token="hc_dedup_tok")
+
+    csv_v1 = (
+        "Book Id,Title,Author,ISBN,ISBN13,My Rating,Number of Pages,Year Published,Original Publication Year,Date Read,Date Added,Exclusive Shelf,My Review\n"
+        '1001,Udvandrerne,Vilhelm Moberg,,,5,480,1950,1949,2026/01/15,2025/12/01,read,Fantastisk\n'
+        '1004,Ønsket Bog,Fremtid Forfatter,,,0,360,2025,2025,,2026/03/01,to-read,\n'
+    )
+    import_goodreads_csv(db, csv_v1)
+    assert len(db.list_goodreads_want_to_read()) == 1
+
+    # Sync same book ("Udvandrerne" / "Vilhelm Moberg") from Hardcover with its own hc_id=777
+    hc_transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200,
+            json={
+                "data": {
+                    "me": [
+                        {
+                            "id": 1,
+                            "username": "walnut",
+                            "user_books": [
+                                {
+                                    "id": 10,
+                                    "status_id": 3,
+                                    "rating": 5.0,
+                                    "review_raw": "Stadig fantastisk",
+                                    "updated_at": "2026-12-20T10:00:00Z",
+                                    "last_read_date": "2026-01-15",
+                                    "book": {
+                                        "id": 777,
+                                        "title": "Udvandrerne",
+                                        "pages": 480,
+                                        "release_year": 1949,
+                                        "cached_contributors": [{"author": {"name": "Vilhelm Moberg"}}],
+                                        "cached_tags": [],
+                                        "image": None,
+                                        "default_physical_edition": None,
+                                    },
+                                }
+                            ],
+                        }
+                    ]
+                }
+            },
+        )
+    )
+    res = asyncio.run(sync_discovery_signals(db, None, fetch_remote=True, hardcover_transport=hc_transport))
+    assert res["counts"]["favorite"] == 1
+    assert len([s for s in list_signals(db, limit=50) if s["signal_type"] == "favorite"]) == 1
+
+    # Re-import CSV where 1004 moved from to-read -> read
+    csv_v2 = (
+        "Book Id,Title,Author,ISBN,ISBN13,My Rating,Number of Pages,Year Published,Original Publication Year,Date Read,Date Added,Exclusive Shelf,My Review\n"
+        '1004,Ønsket Bog,Fremtid Forfatter,,,4,360,2025,2025,2026/05/01,2026/03/01,read,God\n'
+    )
+    import_goodreads_csv(db, csv_v2)
+    assert db.list_goodreads_want_to_read() == []
+
+
 
 
 

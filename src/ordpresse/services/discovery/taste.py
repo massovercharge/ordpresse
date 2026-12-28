@@ -579,7 +579,12 @@ async def generate_calibration_questions(
             "already_tested_axes": already_tested,
         }
     else:
-        sigs = list_signals(db, include_overridden_dnf=False, limit=30)
+        sigs = list_signals(
+            db,
+            signal_types=["favorite", "like", "dislike", "dnf"],
+            include_overridden_dnf=False,
+            limit=30,
+        )
         context = {
             "source": "signals_fallback",
             "liked_books": [f"{s['title']} — {s['author']}" for s in sigs if s["signal_type"] in ("favorite", "like")][:12],

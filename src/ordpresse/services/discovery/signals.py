@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import csv
 from datetime import datetime, timezone
+import io
 import logging
 import re
 import time
 from typing import Any, Optional
 
+import httpx
+
 from ordpresse.db import Database
+from ordpresse.services.discovery.enrichment import fetch_hardcover_user_library
 from ordpresse.services.discovery.store import (
+    get_discovery_config,
     get_signal_counts,
     list_signals,
     upsert_book_candidate,
@@ -33,6 +39,35 @@ def _rating_to_signal(rating: int) -> tuple[str, float] | None:
     if rating == 3:
         return "neutral", 0.0
     return None
+
+
+def _float_rating_to_signal(rating: Any) -> tuple[str, float, int] | None:
+    """Map integer (1-5) or half-star (0.5-5.0, e.g. Hardcover) ratings to (signal_type, weight, int_rating)."""
+    if rating in (None, "", 0, "0"):
+        return None
+    try:
+        r = float(rating)
+    except (TypeError, ValueError):
+        return None
+    if r <= 0:
+        return None
+    if r >= 4.5:
+        return "favorite", 2.0, 5
+    if r >= 3.5:
+        return "like", 1.0, 4
+    if r <= 2.5:
+        return "dislike", -1.0, 1 if r <= 1.5 else 2
+    return "neutral", 0.0, 3
+
+
+def _clean_goodreads_csv_isbn(raw: str) -> str:
+    """Clean Goodreads Excel-escaped ISBN fields like '="9781234567890"'."""
+    s = str(raw or "").strip()
+    if s.startswith('="') and s.endswith('"'):
+        s = s[2:-1]
+    elif s.startswith("="):
+        s = s.lstrip("=").strip().strip('"')
+    return re.sub(r"[^0-9Xx]", "", s)
 
 
 def _iso_date_from_ts(ts: int) -> str:
@@ -107,17 +142,43 @@ async def sync_discovery_signals(
     *,
     fetch_remote: bool = True,
     now_ts: Optional[int] = None,
+    hardcover_transport: Optional[httpx.AsyncBaseTransport] = None,
 ) -> dict[str, Any]:
-    """Harvest Goodreads ratings, implicit DNF (15-35% stagnant >= 60d), and Want-to-Read TBR pool."""
+    """Harvest Hardcover (primary) + Goodreads (secondary) ratings, implicit DNF, and Want-to-Read TBR pool."""
     current_ts = int(now_ts if now_ts is not None else time.time())
     stagnant_cutoff = current_ts - (DNF_STAGNANT_DAYS * 86400)
 
+    hc_username = ""
+    hc_warning = ""
+    hc_status = "not_configured"
+    hc_items: list[dict[str, Any]] = []
+    if fetch_remote:
+        disc_cfg = get_discovery_config(db, include_secrets=True)
+        hc_token = str(disc_cfg.get("hardcover_api_token") or "").strip()
+        if hc_token:
+            hc_kwargs: dict[str, Any] = {"timeout": httpx.Timeout(15.0, connect=8.0), "follow_redirects": True}
+            if hardcover_transport is not None:
+                hc_kwargs["transport"] = hardcover_transport
+            async with httpx.AsyncClient(**hc_kwargs) as hc_client:
+                hc_res = await fetch_hardcover_user_library(hc_client, hc_token, max_books=500)
+            hc_status = str(hc_res.get("status") or "error")
+            hc_username = str(hc_res.get("username") or "")
+            hc_items = list(hc_res.get("items") or [])
+            if hc_status == "error":
+                hc_warning = str(hc_res.get("error") or "Kunne ikke hente Hardcover-bibliotek.")
+                logger.warning("Discovery signal sync: Hardcover library failed: %s", hc_warning)
+
     remote_read_items: list[dict[str, Any]] = []
     wtr_remote_refreshed = False
+    goodreads_warning = ""
     if fetch_remote and goodreads_service is not None:
         try:
             remote_read_items = await goodreads_service.fetch_read_shelf(max_pages=3)
+            gr_warn = str(getattr(goodreads_service, "last_shelf_warning", "") or "").strip()
+            if gr_warn:
+                goodreads_warning = gr_warn
         except Exception as exc:
+            goodreads_warning = str(exc)
             logger.warning("Discovery signal sync: Goodreads read shelf failed: %s", exc)
         try:
             await goodreads_service.refresh_want_to_read(force=True)
@@ -127,6 +188,8 @@ async def sync_discovery_signals(
                 and str(gr_cfg.get("user_id") or "").strip()
             )
         except Exception as exc:
+            if not goodreads_warning:
+                goodreads_warning = str(exc)
             logger.warning("Discovery signal sync: Goodreads WTR refresh failed: %s", exc)
 
     existing_signals = {s["signal_key"]: s for s in list_signals(db, limit=2000)}
@@ -137,7 +200,7 @@ async def sync_discovery_signals(
         nk = str(s.get("normalized_key") or "").strip()
         if nk:
             existing_signals_by_norm[nk] = s
-        if s.get("signal_type") in ("favorite", "like", "dislike", "neutral"):
+        if s.get("signal_type") in ("favorite", "like", "dislike", "neutral", "read", "reading"):
             if s.get("goodreads_id"):
                 read_gr_ids.add(str(s["goodreads_id"]).strip())
             if nk:
@@ -145,15 +208,17 @@ async def sync_discovery_signals(
 
     new_signals = 0
     rated_synced = 0
+    read_excluded_synced = 0
     dnf_synced = 0
     tbr_synced = 0
 
     def _record_rating(
         *,
-        goodreads_id: str,
+        goodreads_id: str = "",
+        hardcover_id: str = "",
         title: str,
         author: str,
-        rating: int,
+        rating: Any,
         review_text: str,
         signal_date: str,
         source: str,
@@ -161,34 +226,54 @@ async def sync_discovery_signals(
         pages: int = 0,
         pub_year: Any = None,
         cover_url: str = "",
+        moods: Optional[list[str]] = None,
+        tags: Optional[list[str]] = None,
     ) -> None:
         nonlocal new_signals, rated_synced
         title = (title or "").strip()
         if not title:
             return
         gr_id = str(goodreads_id or "").strip()
+        hc_id = str(hardcover_id or "").strip()
         norm_key = db.normalize_book_key(title, author)
         if gr_id:
             read_gr_ids.add(gr_id)
         if norm_key:
             read_norm_keys.add(norm_key)
 
-        mapped = _rating_to_signal(int(rating or 0))
+        mapped = _float_rating_to_signal(rating)
         if mapped is None:
             return
-        sig_type, weight = mapped
+        sig_type, weight, int_rating = mapped
         # Only keep 3-star neutral signals when there is review nuance text
         if sig_type == "neutral" and not (review_text or "").strip():
             return
 
-        sig_key = f"gr:{gr_id}" if gr_id else f"norm:{norm_key}"
+        existing_norm = existing_signals_by_norm.get(norm_key) if norm_key else None
+        if existing_norm is not None:
+            sig_key = existing_norm["signal_key"]
+        elif gr_id:
+            sig_key = f"gr:{gr_id}"
+        elif hc_id:
+            sig_key = f"hc:{hc_id}"
+        else:
+            sig_key = f"norm:{norm_key}"
         if sig_key not in existing_signals:
             new_signals += 1
+
+        raw_ctx: dict[str, Any] = {}
+        if review_text:
+            raw_ctx["user_review"] = review_text
+        if moods:
+            raw_ctx["moods"] = moods
+        if tags:
+            raw_ctx["tags"] = tags
 
         cand = upsert_book_candidate(
             db,
             {
                 "goodreads_id": gr_id,
+                "hardcover_id": hc_id,
                 "isbn13": isbn13,
                 "title": title,
                 "author": author,
@@ -197,7 +282,7 @@ async def sync_discovery_signals(
                 "pub_year": pub_year,
                 "cover_url": cover_url,
                 "source": "signal",
-                "raw_context": {"user_review": review_text} if review_text else None,
+                "raw_context": raw_ctx or None,
             },
         )
         sig = upsert_signal(
@@ -208,7 +293,7 @@ async def sync_discovery_signals(
             author=author,
             signal_type=sig_type,
             weight=weight,
-            rating=rating,
+            rating=int_rating,
             review_text=review_text,
             source=source,
             signal_date=signal_date,
@@ -219,7 +304,217 @@ async def sync_discovery_signals(
             existing_signals_by_norm[norm_key] = sig
         rated_synced += 1
 
-    # 1a. Remote Goodreads 'read' shelf
+    # 1a. Primary: Hardcover user library (status_id: 1=TBR, 2=reading, 3=read, 5=DNF)
+    current_hc_tbr_ids: set[str] = set()
+    for item in hc_items:
+        hc_id = str(item.get("hardcover_id") or "").strip()
+        title = str(item.get("title") or "").strip()
+        author = str(item.get("author") or "").strip()
+        if not title:
+            continue
+        status_id = int(item.get("status_id") or 0)
+        rating = item.get("rating")
+        review_text = str(item.get("review_text") or "")
+        sig_date = str(item.get("signal_date") or "")
+        isbn13 = str(item.get("isbn13") or "")
+        pages = int(item.get("pages") or 0)
+        pub_year = item.get("pub_year")
+        cover_url = str(item.get("cover_url") or "")
+        moods = list(item.get("moods") or [])
+        tags = list(item.get("tags") or [])
+        norm_key = db.normalize_book_key(title, author)
+        raw_ctx: dict[str, Any] = {}
+        if moods:
+            raw_ctx["moods"] = moods
+        if tags:
+            raw_ctx["tags"] = tags
+
+        if status_id == 1:
+            if norm_key and norm_key in read_norm_keys:
+                continue
+            if hc_id:
+                current_hc_tbr_ids.add(hc_id)
+            upsert_book_candidate(
+                db,
+                {
+                    "hardcover_id": hc_id,
+                    "isbn13": isbn13,
+                    "title": title,
+                    "author": author,
+                    "language": infer_language_hint(title),
+                    "pages": pages,
+                    "pub_year": pub_year,
+                    "cover_url": cover_url,
+                    "source": "tbr",
+                    "raw_context": raw_ctx or None,
+                },
+            )
+            tbr_synced += 1
+        elif status_id == 5:
+            sig_key = f"hc:{hc_id}" if hc_id else f"norm:{norm_key}"
+            existing = existing_signals.get(sig_key) or existing_signals_by_norm.get(norm_key)
+            if existing is not None and (
+                existing["dnf_overridden"]
+                or existing["signal_type"] in ("favorite", "like", "dislike", "neutral")
+            ):
+                continue
+            if existing is not None:
+                sig_key = existing["signal_key"]
+            if sig_key not in existing_signals:
+                new_signals += 1
+            cand = upsert_book_candidate(
+                db,
+                {
+                    "hardcover_id": hc_id,
+                    "isbn13": isbn13,
+                    "title": title,
+                    "author": author,
+                    "language": infer_language_hint(title, review_text),
+                    "pages": pages,
+                    "pub_year": pub_year,
+                    "cover_url": cover_url,
+                    "source": "signal",
+                    "raw_context": raw_ctx or None,
+                },
+            )
+            sig = upsert_signal(
+                db,
+                signal_key=sig_key,
+                title=title,
+                author=author,
+                signal_type="dnf",
+                weight=-1.0,
+                review_text=review_text,
+                source="hardcover_dnf",
+                signal_date=sig_date,
+                candidate_id=cand["id"],
+            )
+            existing_signals[sig_key] = sig
+            if norm_key:
+                existing_signals_by_norm[norm_key] = sig
+                read_norm_keys.add(norm_key)
+            dnf_synced += 1
+        elif status_id == 3 or (rating is not None and float(rating or 0) > 0):
+            if norm_key:
+                read_norm_keys.add(norm_key)
+            if rating is not None and float(rating or 0) > 0:
+                _record_rating(
+                    hardcover_id=hc_id,
+                    title=title,
+                    author=author,
+                    rating=rating,
+                    review_text=review_text,
+                    signal_date=sig_date,
+                    source="hardcover_read",
+                    isbn13=isbn13,
+                    pages=pages,
+                    pub_year=pub_year,
+                    cover_url=cover_url,
+                    moods=moods,
+                    tags=tags,
+                )
+            else:
+                sig_key = f"hc:{hc_id}" if hc_id else f"norm:{norm_key}"
+                existing = existing_signals.get(sig_key) or existing_signals_by_norm.get(norm_key)
+                if existing is None:
+                    cand = upsert_book_candidate(
+                        db,
+                        {
+                            "hardcover_id": hc_id,
+                            "isbn13": isbn13,
+                            "title": title,
+                            "author": author,
+                            "language": infer_language_hint(title),
+                            "pages": pages,
+                            "pub_year": pub_year,
+                            "cover_url": cover_url,
+                            "source": "signal",
+                            "raw_context": raw_ctx or None,
+                        },
+                    )
+                    sig = upsert_signal(
+                        db,
+                        signal_key=sig_key,
+                        title=title,
+                        author=author,
+                        signal_type="read",
+                        weight=0.0,
+                        source="hardcover_read",
+                        signal_date=sig_date,
+                        candidate_id=cand["id"],
+                    )
+                    existing_signals[sig_key] = sig
+                    if norm_key:
+                        existing_signals_by_norm[norm_key] = sig
+                    read_excluded_synced += 1
+        elif status_id == 2:
+            if norm_key:
+                read_norm_keys.add(norm_key)
+            sig_key = f"hc:{hc_id}" if hc_id else f"norm:{norm_key}"
+            existing = existing_signals.get(sig_key) or existing_signals_by_norm.get(norm_key)
+            if existing is None:
+                cand = upsert_book_candidate(
+                    db,
+                    {
+                        "hardcover_id": hc_id,
+                        "isbn13": isbn13,
+                        "title": title,
+                        "author": author,
+                        "language": infer_language_hint(title),
+                        "pages": pages,
+                        "pub_year": pub_year,
+                        "cover_url": cover_url,
+                        "source": "signal",
+                        "raw_context": raw_ctx or None,
+                    },
+                )
+                sig = upsert_signal(
+                    db,
+                    signal_key=sig_key,
+                    title=title,
+                    author=author,
+                    signal_type="reading",
+                    weight=0.0,
+                    source="hardcover_reading",
+                    signal_date=sig_date,
+                    candidate_id=cand["id"],
+                )
+                existing_signals[sig_key] = sig
+                if norm_key:
+                    existing_signals_by_norm[norm_key] = sig
+                read_excluded_synced += 1
+
+    # Demote stale Hardcover-only TBR rows when remote Hardcover library succeeded
+    if hc_status == "ok":
+        with db._write_lock:
+            with db.cache_conn:
+                if current_hc_tbr_ids:
+                    placeholders = ",".join("?" for _ in current_hc_tbr_ids)
+                    db.cache_conn.execute(
+                        f"""
+                        UPDATE book_candidates
+                        SET source = 'cf'
+                        WHERE source = 'tbr'
+                          AND hardcover_id IS NOT NULL
+                          AND hardcover_id != ''
+                          AND (goodreads_id IS NULL OR goodreads_id = '')
+                          AND hardcover_id NOT IN ({placeholders})
+                        """,
+                        list(current_hc_tbr_ids),
+                    )
+                else:
+                    db.cache_conn.execute(
+                        """
+                        UPDATE book_candidates
+                        SET source = 'cf'
+                        WHERE source = 'tbr'
+                          AND hardcover_id IS NOT NULL
+                          AND hardcover_id != ''
+                          AND (goodreads_id IS NULL OR goodreads_id = '')
+                        """
+                    )
+
+    # 1b. Secondary: Remote Goodreads 'read' shelf
     for item in remote_read_items:
         _record_rating(
             goodreads_id=str(item.get("goodreads_book_id") or ""),
@@ -335,7 +630,7 @@ async def sync_discovery_signals(
         sig_key = f"norm:{norm_key}"
         existing = existing_signals.get(sig_key) or existing_signals_by_norm.get(norm_key)
         if existing is not None:
-            if existing["dnf_overridden"] or existing["signal_type"] in ("favorite", "like", "dislike", "neutral"):
+            if existing["dnf_overridden"] or existing["signal_type"] in ("favorite", "like", "dislike", "neutral", "read", "reading"):
                 continue
         else:
             new_signals += 1
@@ -443,7 +738,217 @@ async def sync_discovery_signals(
     return {
         "status": "ok",
         "rated_synced": rated_synced,
+        "read_excluded_synced": read_excluded_synced,
         "dnf_synced": dnf_synced,
+        "tbr_synced": tbr_synced,
+        "new_signals": new_signals,
+        "hardcover_username": hc_username,
+        "hardcover_warning": hc_warning,
+        "goodreads_warning": goodreads_warning,
+        "counts": counts,
+    }
+
+
+def import_goodreads_csv(db: Database, csv_text: str) -> dict[str, Any]:
+    """Import an official goodreads_library_export.csv directly into discovery signals, candidates, and WTR cache."""
+    cleaned = (csv_text or "").lstrip("\ufeff")
+    if not cleaned.strip():
+        return {
+            "status": "error",
+            "rows_parsed": 0,
+            "rated_synced": 0,
+            "read_excluded": 0,
+            "tbr_synced": 0,
+            "new_signals": 0,
+            "counts": get_signal_counts(db),
+        }
+
+    reader = csv.DictReader(io.StringIO(cleaned))
+    fieldnames = {str(f or "").strip() for f in (reader.fieldnames or [])}
+    if "Title" not in fieldnames and "Book Id" not in fieldnames:
+        return {
+            "status": "error",
+            "rows_parsed": 0,
+            "rated_synced": 0,
+            "read_excluded": 0,
+            "tbr_synced": 0,
+            "new_signals": 0,
+            "counts": get_signal_counts(db),
+        }
+
+    existing_signals = {s["signal_key"]: s for s in list_signals(db, limit=5000)}
+    existing_signals_by_norm = {
+        str(s.get("normalized_key") or "").strip(): s
+        for s in existing_signals.values()
+        if str(s.get("normalized_key") or "").strip()
+    }
+    rows_parsed = 0
+    rated_synced = 0
+    read_excluded = 0
+    tbr_synced = 0
+    new_signals = 0
+    now_ts = int(time.time())
+
+    def _remove_wtr_if_present(book_id: str) -> None:
+        if book_id and book_id.isdigit():
+            with db._write_lock:
+                with db.cache_conn:
+                    db.cache_conn.execute(
+                        "DELETE FROM goodreads_want_to_read WHERE goodreads_book_id = ?",
+                        (book_id,),
+                    )
+
+    for row in reader:
+        title = str(row.get("Title") or "").strip()
+        if not title:
+            continue
+        rows_parsed += 1
+        gr_id = str(row.get("Book Id") or "").strip()
+        author = str(row.get("Author") or "").strip()
+        shelf = str(row.get("Exclusive Shelf") or "").strip().lower()
+        review_text = str(row.get("My Review") or "").strip()[:2000]
+        isbn13 = _clean_goodreads_csv_isbn(row.get("ISBN13") or "")
+        isbn10 = _clean_goodreads_csv_isbn(row.get("ISBN") or "")
+        try:
+            pages = int(float(str(row.get("Number of Pages") or "0").strip() or 0))
+        except (TypeError, ValueError):
+            pages = 0
+        pub_year_raw = str(row.get("Original Publication Year") or row.get("Year Published") or "").strip()
+        sig_date = str(row.get("Date Read") or row.get("Date Added") or "").strip().replace("/", "-")
+        raw_rating = str(row.get("My Rating") or "0").strip()
+        mapped = _float_rating_to_signal(raw_rating)
+        norm_key = db.normalize_book_key(title, author)
+        existing_norm = existing_signals_by_norm.get(norm_key) if norm_key else None
+        if existing_norm is not None:
+            sig_key = existing_norm["signal_key"]
+        else:
+            sig_key = f"gr:{gr_id}" if gr_id else f"norm:{norm_key}"
+
+        if mapped is not None:
+            sig_type, weight, int_rating = mapped
+            _remove_wtr_if_present(gr_id)
+            if sig_type != "neutral" or review_text:
+                if sig_key not in existing_signals:
+                    new_signals += 1
+                cand = upsert_book_candidate(
+                    db,
+                    {
+                        "goodreads_id": gr_id,
+                        "isbn13": isbn13,
+                        "title": title,
+                        "author": author,
+                        "language": infer_language_hint(title, review_text),
+                        "pages": pages,
+                        "pub_year": pub_year_raw or None,
+                        "source": "signal",
+                        "raw_context": {"user_review": review_text} if review_text else None,
+                    },
+                )
+                sig = upsert_signal(
+                    db,
+                    signal_key=sig_key,
+                    goodreads_id=gr_id,
+                    title=title,
+                    author=author,
+                    signal_type=sig_type,
+                    weight=weight,
+                    rating=int_rating,
+                    review_text=review_text,
+                    source="goodreads_csv",
+                    signal_date=sig_date,
+                    candidate_id=cand["id"],
+                )
+                existing_signals[sig_key] = sig
+                if norm_key:
+                    existing_signals_by_norm[norm_key] = sig
+                rated_synced += 1
+                continue
+
+        if shelf in ("read", "currently-reading"):
+            _remove_wtr_if_present(gr_id)
+            sig_type = "read" if shelf == "read" else "reading"
+            if sig_key not in existing_signals:
+                cand = upsert_book_candidate(
+                    db,
+                    {
+                        "goodreads_id": gr_id,
+                        "isbn13": isbn13,
+                        "title": title,
+                        "author": author,
+                        "language": infer_language_hint(title),
+                        "pages": pages,
+                        "pub_year": pub_year_raw or None,
+                        "source": "signal",
+                    },
+                )
+                sig = upsert_signal(
+                    db,
+                    signal_key=sig_key,
+                    goodreads_id=gr_id,
+                    title=title,
+                    author=author,
+                    signal_type=sig_type,
+                    weight=0.0,
+                    source="goodreads_csv",
+                    signal_date=sig_date,
+                    candidate_id=cand["id"],
+                )
+                existing_signals[sig_key] = sig
+                if norm_key:
+                    existing_signals_by_norm[norm_key] = sig
+            read_excluded += 1
+        elif shelf == "to-read":
+            upsert_book_candidate(
+                db,
+                {
+                    "goodreads_id": gr_id,
+                    "isbn13": isbn13,
+                    "title": title,
+                    "author": author,
+                    "language": infer_language_hint(title),
+                    "pages": pages,
+                    "pub_year": pub_year_raw or None,
+                    "source": "tbr",
+                },
+            )
+            if gr_id and gr_id.isdigit():
+                with db._write_lock:
+                    with db.cache_conn:
+                        db.cache_conn.execute(
+                            """
+                            INSERT INTO goodreads_want_to_read (
+                                goodreads_book_id, work_id, title, author, norm_key, isbn13, isbn10,
+                                num_pages, pub_year, edition_format, cover_url, ratings_count, review_id, fetched_at
+                            ) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, '', '', 0, '', ?)
+                            ON CONFLICT(goodreads_book_id) DO UPDATE SET
+                                title = excluded.title,
+                                author = excluded.author,
+                                norm_key = excluded.norm_key,
+                                isbn13 = COALESCE(NULLIF(excluded.isbn13, ''), goodreads_want_to_read.isbn13),
+                                num_pages = CASE WHEN excluded.num_pages > 0 THEN excluded.num_pages ELSE goodreads_want_to_read.num_pages END,
+                                pub_year = COALESCE(NULLIF(excluded.pub_year, ''), goodreads_want_to_read.pub_year),
+                                fetched_at = excluded.fetched_at
+                            """,
+                            (
+                                gr_id,
+                                title,
+                                author,
+                                norm_key,
+                                isbn13,
+                                isbn10,
+                                pages,
+                                pub_year_raw,
+                                now_ts,
+                            ),
+                        )
+            tbr_synced += 1
+
+    counts = get_signal_counts(db)
+    return {
+        "status": "ok",
+        "rows_parsed": rows_parsed,
+        "rated_synced": rated_synced,
+        "read_excluded": read_excluded,
         "tbr_synced": tbr_synced,
         "new_signals": new_signals,
         "counts": counts,

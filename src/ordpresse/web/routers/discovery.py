@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse
+import httpx
 
 from ordpresse.db import Database
+from ordpresse.services.discovery.enrichment import add_hardcover_want_to_read
 from ordpresse.services.discovery.hunts import run_book_hunt
 from ordpresse.services.discovery.llm_client import validate_llm_base_url
 from ordpresse.services.discovery.pipeline import run_discovery_pipeline
@@ -22,7 +24,7 @@ from ordpresse.services.discovery.schemas import (
     SignalPatchPayload,
     TasteSummaryPatchPayload,
 )
-from ordpresse.services.discovery.signals import sync_discovery_signals
+from ordpresse.services.discovery.signals import import_goodreads_csv, sync_discovery_signals
 from ordpresse.services.discovery.store import (
     create_hunt,
     delete_hunt,
@@ -135,6 +137,42 @@ async def api_sync_signals(fetch_remote: bool = Query(default=True)):
         return res
 
 
+@router.post("/import-goodreads-csv")
+async def api_import_goodreads_csv(file: UploadFile = File(...)):
+    raw = await file.read(10 * 1024 * 1024 + 1)
+    if len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="CSV-filen er for stor (maks. 10 MB).")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1", errors="replace")
+
+    with Database() as db:
+        res = import_goodreads_csv(db, text)
+        if res.get("status") != "ok" or int(res.get("rows_parsed") or 0) == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Filen ligner ikke en Goodreads CSV-eksport (mangler kolonnerne Title/Book Id).",
+            )
+        cfg = get_discovery_config(db, include_secrets=True)
+        taste_update: Optional[dict[str, Any]] = None
+        if cfg["llm_configured"] and is_taste_summary_stale(db) and not _taste_recompute_lock.locked():
+            try:
+                await ensure_signal_profiles(db, cfg)
+            except Exception as exc:
+                logger.warning("Pre-profiling after CSV import failed: %s", exc)
+            if not _taste_recompute_lock.locked():
+                async with _taste_recompute_lock:
+                    try:
+                        taste_update = await synthesize_taste_summary(db, cfg, force_full=False, pre_profile=False)
+                    except Exception as exc:
+                        logger.warning("Taste auto-update after CSV import failed: %s", exc)
+                        taste_update = {"status": "error", "error": str(exc)}
+        res["taste_update"] = taste_update
+        res["taste_state"] = get_taste_summary_state(db)
+        return res
+
+
 @router.get("/signals")
 def api_list_signals(signal_type: Optional[str] = Query(default=None)):
     with Database() as db:
@@ -241,19 +279,74 @@ async def api_candidate_want_to_read(candidate_id: int):
         cand = get_book_candidate(db, candidate_id)
         if cand is None:
             raise HTTPException(status_code=404, detail="Bogkandidat ikke fundet.")
-    res = await goodreads_service.add_to_want_to_read(
-        goodreads_book_id=cand.get("goodreads_id") or "",
-        title=cand.get("title") or "",
-        author=cand.get("author") or "",
-        isbn13=cand.get("isbn13") or "",
-        num_pages=int(cand.get("pages") or 0),
-        pub_year=str(cand.get("pub_year") or ""),
-        cover_url=cand.get("cover_url") or "",
-    )
+        disc_cfg = get_discovery_config(db, include_secrets=True)
+        gr_cfg = db.get_goodreads_config()
+
+    hc_token = str(disc_cfg.get("hardcover_api_token") or "").strip()
+    gr_cookie = str(gr_cfg.get("cookie_header") or "").strip()
+
+    hc_ok = False
+    hc_id = str(cand.get("hardcover_id") or "").strip()
+    hc_detail = ""
+    if hc_token:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(12.0, connect=6.0), follow_redirects=True) as client:
+            hc_res = await add_hardcover_want_to_read(
+                client,
+                hc_token,
+                hardcover_id=hc_id,
+                title=cand.get("title") or "",
+                author=cand.get("author") or "",
+            )
+        hc_ok = bool(hc_res.get("synced"))
+        if hc_res.get("hardcover_id"):
+            hc_id = str(hc_res["hardcover_id"])
+        hc_detail = str(hc_res.get("detail") or "")
+
+    gr_ok = False
+    gr_id = str(cand.get("goodreads_id") or "").strip()
+    gr_detail = ""
+    if gr_cookie or not hc_token:
+        try:
+            gr_res = await goodreads_service.add_to_want_to_read(
+                goodreads_book_id=gr_id,
+                title=cand.get("title") or "",
+                author=cand.get("author") or "",
+                isbn13=cand.get("isbn13") or "",
+                num_pages=int(cand.get("pages") or 0),
+                pub_year=str(cand.get("pub_year") or ""),
+                cover_url=cand.get("cover_url") or "",
+            )
+            gr_ok = bool(gr_res.get("remote_synced"))
+            if gr_res.get("goodreads_book_id"):
+                gr_id = str(gr_res["goodreads_book_id"])
+            gr_detail = str(gr_res.get("detail") or "")
+        except Exception as exc:
+            gr_detail = f"Goodreads-synk fejlede: {exc}"
+            logger.warning("Best-effort Goodreads WTR failed for candidate %s: %s", candidate_id, exc)
+
     # Immediately promote candidate to local TBR pool (no synthetic IDs in goodreads_want_to_read)
     with Database() as db:
-        promote_candidate_to_tbr(db, candidate_id, str(res.get("goodreads_book_id") or ""))
-    return res
+        promote_candidate_to_tbr(db, candidate_id, goodreads_id=gr_id, hardcover_id=hc_id)
+
+    remote_synced = hc_ok or gr_ok
+    if hc_ok and gr_ok:
+        detail = "Tilføjet til både Hardcover og Goodreads Want-to-Read!"
+    elif hc_ok:
+        detail = "Tilføjet til Hardcover Want-to-Read!"
+    elif gr_ok:
+        detail = "Tilføjet til Goodreads Want-to-Read!"
+    else:
+        detail = hc_detail or gr_detail or "Gemt lokalt på Want-to-Read."
+
+    return {
+        "status": "synced" if remote_synced else "local_only",
+        "remote_synced": remote_synced,
+        "hardcover_synced": hc_ok,
+        "goodreads_synced": gr_ok,
+        "hardcover_id": hc_id,
+        "goodreads_book_id": gr_id,
+        "detail": detail,
+    }
 
 
 @router.post("/candidates/{candidate_id}/dismiss")

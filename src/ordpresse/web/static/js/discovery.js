@@ -245,12 +245,17 @@
                         const data = await r.json().catch(() => ({}));
                         if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
                         btn.textContent = '✓ På Want-to-Read';
-                        _setBanner(
-                            data.remote_synced
-                                ? 'Tilføjet til Goodreads Want-to-Read!'
-                                : (data.detail || 'Gemt lokalt på Want-to-Read.'),
-                            data.remote_synced ? 'ok' : 'warn'
-                        );
+                        let wtrMsg = data.detail || 'Gemt lokalt på Want-to-Read.';
+                        if (!data.detail) {
+                            if (data.hardcover_synced && data.goodreads_synced) {
+                                wtrMsg = 'Tilføjet til både Hardcover og Goodreads Want-to-Read!';
+                            } else if (data.hardcover_synced) {
+                                wtrMsg = 'Tilføjet til Hardcover Want-to-Read!';
+                            } else if (data.goodreads_synced) {
+                                wtrMsg = 'Tilføjet til Goodreads Want-to-Read!';
+                            }
+                        }
+                        _setBanner(wtrMsg, data.remote_synced ? 'ok' : 'warn');
                     } catch (err) {
                         btn.disabled = false;
                         btn.textContent = '+ Want-to-Read';
@@ -715,6 +720,41 @@
             });
         }
 
+        const csvInput = document.getElementById('disc-goodreads-csv-input');
+        document.querySelectorAll('[data-action="import-goodreads-csv"]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                if (csvInput) csvInput.click();
+            });
+        });
+        const _setCsvStatus = (msg, tone) => {
+            _setBanner(msg, tone);
+            ['disc-config-status', 'disc-taste-status'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.textContent = msg;
+            });
+        };
+        if (csvInput) csvInput.addEventListener('change', async () => {
+            const file = csvInput.files && csvInput.files[0];
+            csvInput.value = '';
+            if (!file) return;
+            _setCsvStatus(`Importerer "${file.name}"...`, 'info');
+            const fd = new FormData();
+            fd.append('file', file);
+            try {
+                const r = await fetch('/api/discovery/import-goodreads-csv', { method: 'POST', body: fd });
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
+                _setCsvStatus(
+                    `CSV importeret: ${data.rated_synced || 0} ratings, ${data.tbr_synced || 0} TBR, ${data.read_excluded || 0} læste ekskluderet (fra ${data.rows_parsed || 0} rækker).`,
+                    'ok'
+                );
+                await loadActiveFeed();
+                await loadDiscoveryTasteSection();
+            } catch (err) {
+                _setCsvStatus(`Fejl ved CSV-import: ${err.message}`, 'err');
+            }
+        });
+
         const syncBtn = document.getElementById('discovery-sync-signals-btn');
         if (syncBtn) syncBtn.addEventListener('click', async () => {
             syncBtn.disabled = true;
@@ -723,7 +763,27 @@
                 const r = await fetch('/api/discovery/sync-signals', { method: 'POST' });
                 const data = await r.json().catch(() => ({}));
                 if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
-                _setBanner(`Synkroniseret: ${data.rated_synced || 0} ratings, ${data.dnf_synced || 0} DNF, ${data.tbr_synced || 0} TBR.`, 'ok');
+                const rated = data.rated_synced || 0;
+                const dnf = data.dnf_synced || 0;
+                const tbr = data.tbr_synced || 0;
+                const excl = data.read_excluded_synced || 0;
+                const hcTag = data.hardcover_username ? ` (Hardcover: ${data.hardcover_username})` : '';
+                const total = rated + dnf + tbr + excl;
+                const warnings = [];
+                if (data.hardcover_warning) warnings.push(`Hardcover: ${data.hardcover_warning}`);
+                if (data.goodreads_warning) warnings.push(`Goodreads: ${data.goodreads_warning}`);
+                if (warnings.length > 0 && total === 0) {
+                    _setBanner(
+                        `Synkroniseret: 0 ratings, 0 DNF, 0 TBR${hcTag}. ${warnings.join(' · ')} — brug Hardcover eller "Importér CSV".`,
+                        'warn'
+                    );
+                } else {
+                    const warnSuffix = warnings.length > 0 ? ` (${warnings.join(' · ')})` : '';
+                    _setBanner(
+                        `Synkroniseret${hcTag}: ${rated} ratings, ${dnf} DNF, ${tbr} TBR${excl > 0 ? `, ${excl} læste ekskl.` : ''}${warnSuffix}`,
+                        data.hardcover_warning ? 'warn' : 'ok'
+                    );
+                }
                 await loadActiveFeed();
                 await loadDiscoveryTasteSection();
             } catch (err) {
