@@ -31,6 +31,8 @@ _ALLOWED_COVER_HOSTS = {
     "books.googleusercontent.com",
     "covers.openlibrary.org",
     "archive.org",
+    "www.gutenberg.org",
+    "gutenberg.org",
     "images-na.ssl-images-amazon.com",
     "m.media-amazon.com",
     "i.gr-assets.com",

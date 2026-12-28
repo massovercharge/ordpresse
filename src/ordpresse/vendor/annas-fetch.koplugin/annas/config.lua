@@ -14,6 +14,7 @@ Config.SETTINGS_SEARCH_LANGUAGES_KEY = "annas_search_languages"
 Config.SETTINGS_SEARCH_EXTENSIONS_KEY = "annas_search_extensions"
 Config.SETTINGS_SEARCH_ORDERS_KEY = "annas_search_order"
 Config.SETTINGS_SEARCH_CATEGORY_KEY = "annas_search_category"
+Config.SETTINGS_SEARCH_SOURCE_KEY = "annas_search_source"
 Config.SETTINGS_DOWNLOAD_DIR_KEY = "annas_download_dir"
 Config.SETTINGS_CUSTOM_MIRROR_KEY = "annas_custom_mirror_url"
 Config.SETTINGS_TURN_OFF_WIFI_AFTER_DOWNLOAD_KEY = "annas_turn_off_wifi_after_download"
@@ -129,9 +130,16 @@ Config.SUPPORTED_ORDERS = {
     { name = T("Oldest"), value = "oldest" },
     { name = T("Largest"), value = "largest"},
     { name = T("Smallest"), value = "smallest"},
-    { name = T("Newest Added"), value = "newest_added"},
-    { name = T("Oldest Added"), value = "oldest_added"},
     { name = T("Random"), value = "random"}
+}
+
+Config.SUPPORTED_SOURCES = {
+    { name = T("All Sources"), value = "all" },
+    { name = "LibGen", value = "libgen" },
+    { name = "WeLib", value = "welib" },
+    { name = "Project Gutenberg", value = "gutenberg" },
+    { name = "Internet Archive", value = "archive" },
+    { name = "Anna's Archive", value = "annas" },
 }
 
 Config.SUPPORTED_CATEGORIES = {
@@ -309,6 +317,26 @@ function Config.getSearchCategoryName()
         end
     end
     return T("All Books")
+end
+
+function Config.getSearchSource()
+    local selected = Config.getSetting(Config.SETTINGS_SEARCH_SOURCE_KEY, {})
+    if type(selected) == "table" and #selected > 0 then
+        return selected[1]
+    elseif type(selected) == "string" and selected ~= "" then
+        return selected
+    end
+    return "all"
+end
+
+function Config.getSearchSourceName()
+    local src_val = Config.getSearchSource()
+    for _, v in ipairs(Config.SUPPORTED_SOURCES) do
+        if v.value == src_val then
+            return v.name
+        end
+    end
+    return T("All Sources")
 end
 
 function Config.getTurnOffWifiAfterDownload()

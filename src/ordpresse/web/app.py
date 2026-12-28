@@ -159,12 +159,25 @@ async def enforce_two_zone_boundary_and_auth(request: Request, call_next):
             "/api/v1/opds",
             "/opds/articles",
             "/api/v1/opds/articles",
+            "/opds/opensearch.xml",
+            "/api/v1/opds/opensearch.xml",
+            "/opds/search",
+            "/opds/recent",
+            "/opds/all",
+            "/opds/reading",
+            "/opds/authors",
+            "/opds/author",
+            "/opds/letters",
+            "/opds/formats",
         )
         or path.startswith("/api/v1/koreader/articles/")
         or path.startswith("/api/v1/koreader/goodreads/")
         or path.startswith("/api/v1/koreader/dictionary/")
         or path.startswith("/opds/download/")
         or path.startswith("/opds/articles/download/")
+        or path.startswith("/opds/letter/")
+        or path.startswith("/opds/format/")
+        or path.startswith("/opds/cover/")
     )
 
     # Layer 1: Strict External Zone Boundary

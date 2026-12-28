@@ -424,3 +424,287 @@ def test_api_book_cover_embedded_and_isbn_fallback_and_cleanup(monkeypatch):
         db.delete_downloaded_book(md5_isbn)
 
 
+def _seed_large_opds_archive(db: Database, count: int = 30) -> list[str]:
+    md5s: list[str] = []
+    titles = [
+        ("Zorro", "Isabel Allende", "epub"),
+        ("Æbleskiver i Julen", "Børge Hansen", "epub"),
+        ("Øst for Paradis", "John Steinbeck", "pdf"),
+        ("Årets Gang", "Børge Hansen", "epub"),
+        ("Aladdin", "Adam Oehlenschläger", "epub"),
+        ("Brødrene Løvehjerte", "Astrid Lindgren", "epub"),
+    ]
+    for idx in range(count):
+        if idx < len(titles):
+            t, a, fmt = titles[idx]
+        else:
+            t, a, fmt = (f"Bog {idx:02d}", f"Forfatter {idx % 5}", "pdf" if idx % 7 == 0 else "epub")
+        md5 = f"{idx + 1:032x}"
+        db.save_downloaded_book(
+            md5=md5,
+            title=t,
+            author=a,
+            filename=f"book_{idx:02d}.{fmt}",
+            size_bytes=1024 * (100 + idx),
+            format=fmt,
+        )
+        md5s.append(md5)
+    return md5s
+
+
+def test_opds_root_navigation_and_recent_cap():
+    import xml.etree.ElementTree as ET
+
+    client = TestClient(app)
+    db = Database()
+    raw_key, _ = db.create_api_key("OPDS Root Nav Tester")
+    md5s = _seed_large_opds_archive(db, 30)
+    db.upsert_reading_progress(
+        partial_md5=md5s[0],
+        title="Zorro",
+        author="Isabel Allende",
+        percentage=42.0,
+    )
+
+    try:
+        res = client.get(f"/opds?api_key={raw_key}")
+        assert res.status_code == 200
+        root = ET.fromstring(res.text)
+        ns = {"atom": "http://www.w3.org/2005/Atom"}
+
+        # Must expose both inline {searchTerms} template and OpenSearch XML link
+        search_links = [
+            lnk for lnk in root.findall("atom:link", ns)
+            if lnk.attrib.get("rel") == "search"
+        ]
+        assert any(
+            lnk.attrib.get("type") == "application/atom+xml"
+            and "{searchTerms}" in lnk.attrib.get("href", "")
+            and f"api_key={raw_key}" in lnk.attrib.get("href", "")
+            for lnk in search_links
+        )
+        assert any(
+            lnk.attrib.get("type") == "application/opensearchdescription+xml"
+            and "/opds/opensearch.xml" in lnk.attrib.get("href", "")
+            for lnk in search_links
+        )
+
+        entries = root.findall("atom:entry", ns)
+        nav_titles = [
+            e.findtext("atom:title", default="", namespaces=ns)
+            for e in entries
+            if any(l.attrib.get("rel") == "subsection" for l in e.findall("atom:link", ns))
+        ]
+        acq_entries = [
+            e for e in entries
+            if any(l.attrib.get("rel") == "http://opds-spec.org/acquisition" for l in e.findall("atom:link", ns))
+        ]
+
+        assert any("Fortsæt læsning" in t for t in nav_titles)
+        assert any("Senest tilføjet (30)" in t for t in nav_titles)
+        assert any("Alle bøger A-Å (30)" in t for t in nav_titles)
+        assert any("Efter forfatter" in t for t in nav_titles)
+        assert any("Efter forbogstav" in t for t in nav_titles)
+        assert any("Efter format" in t for t in nav_titles)
+        assert any("Læs Senere" in t for t in nav_titles)
+        # Root feed caps inline recent books at 5 rather than dumping all 30
+        assert len(acq_entries) == 5
+    finally:
+        for m in md5s:
+            db.delete_downloaded_book(m)
+
+
+def test_opds_pagination_and_danish_alphabetical_sorting():
+    import xml.etree.ElementTree as ET
+
+    client = TestClient(app)
+    db = Database()
+    raw_key, _ = db.create_api_key("OPDS Page Tester")
+    md5s = _seed_large_opds_archive(db, 30)
+
+    try:
+        r1 = client.get(f"/opds/all?page=1&per_page=10&api_key={raw_key}")
+        assert r1.status_code == 200
+        root1 = ET.fromstring(r1.text)
+        ns = {
+            "atom": "http://www.w3.org/2005/Atom",
+            "os": "http://a9.com/-/spec/opensearch/1.1/",
+        }
+        assert root1.findtext("os:totalResults", namespaces=ns) == "30"
+        assert root1.findtext("os:itemsPerPage", namespaces=ns) == "10"
+        links1 = {l.attrib.get("rel"): l.attrib.get("href", "") for l in root1.findall("atom:link", ns)}
+        assert "next" in links1 and "page=2" in links1["next"]
+        assert "previous" not in links1
+
+        titles1 = [e.findtext("atom:title", default="", namespaces=ns) for e in root1.findall("atom:entry", ns)]
+        assert len(titles1) == 10
+
+        r3 = client.get(f"/opds/all?page=3&per_page=10&api_key={raw_key}")
+        assert r3.status_code == 200
+        root3 = ET.fromstring(r3.text)
+        links3 = {l.attrib.get("rel"): l.attrib.get("href", "") for l in root3.findall("atom:link", ns)}
+        assert "previous" in links3 and "page=2" in links3["previous"]
+        assert "next" not in links3
+        titles3 = [e.findtext("atom:title", default="", namespaces=ns) for e in root3.findall("atom:entry", ns)]
+        assert len(titles3) == 10
+        assert set(titles1).isdisjoint(set(titles3))
+
+        # Verify Danish alphabetical ordering: Zorro < Æbleskiver < Øst for Paradis < Årets Gang
+        r_all = client.get(f"/opds/all?page=1&per_page=100&api_key={raw_key}")
+        all_titles = [
+            e.findtext("atom:title", default="", namespaces=ns).replace("[PDF] ", "")
+            for e in ET.fromstring(r_all.text).findall("atom:entry", ns)
+        ]
+        idx_z = all_titles.index("Zorro")
+        idx_ae = all_titles.index("Æbleskiver i Julen")
+        idx_oe = all_titles.index("Øst for Paradis")
+        idx_aa = all_titles.index("Årets Gang")
+        assert idx_z < idx_ae < idx_oe < idx_aa
+    finally:
+        for m in md5s:
+            db.delete_downloaded_book(m)
+
+
+def test_opds_search_and_opensearch_xml():
+    import xml.etree.ElementTree as ET
+
+    client = TestClient(app)
+    db = Database()
+    raw_key, _ = db.create_api_key("OPDS Search Tester")
+    md5s = _seed_large_opds_archive(db, 10)
+
+    try:
+        os_res = client.get(f"/opds/opensearch.xml?api_key={raw_key}")
+        assert os_res.status_code == 200
+        assert "opensearchdescription+xml" in os_res.headers["content-type"]
+        os_root = ET.fromstring(os_res.text)
+        url_el = os_root.find("{http://a9.com/-/spec/opensearch/1.1/}Url")
+        assert url_el is not None
+        tmpl = url_el.attrib.get("template", "")
+        assert "{searchTerms}" in tmpl
+        assert f"api_key={raw_key}" in tmpl
+
+        s_res = client.get(f"/opds/search?q=l%C3%B8vehjerte&api_key={raw_key}")
+        assert s_res.status_code == 200
+        ns = {"atom": "http://www.w3.org/2005/Atom"}
+        entries = ET.fromstring(s_res.text).findall("atom:entry", ns)
+        assert len(entries) == 1
+        assert entries[0].findtext("atom:title", default="", namespaces=ns) == "Brødrene Løvehjerte"
+    finally:
+        for m in md5s:
+            db.delete_downloaded_book(m)
+
+
+def test_opds_browse_by_author_letter_format_and_reading():
+    from urllib.parse import quote
+    import xml.etree.ElementTree as ET
+
+    client = TestClient(app)
+    db = Database()
+    raw_key, _ = db.create_api_key("OPDS Browse Tester")
+    md5s = _seed_large_opds_archive(db, 12)
+    db.upsert_reading_progress(
+        partial_md5=md5s[0],
+        title="Zorro",
+        author="Isabel Allende",
+        percentage=64.0,
+    )
+    ns = {"atom": "http://www.w3.org/2005/Atom"}
+
+    try:
+        # Authors feed -> specific author
+        r_authors = client.get(f"/opds/authors?api_key={raw_key}")
+        assert r_authors.status_code == 200
+        author_titles = [e.findtext("atom:title", default="", namespaces=ns) for e in ET.fromstring(r_authors.text).findall("atom:entry", ns)]
+        assert any("Børge Hansen (2 bøger)" in t for t in author_titles)
+
+        r_by_author = client.get(f"/opds/author?name={quote('Børge Hansen')}&api_key={raw_key}")
+        assert r_by_author.status_code == 200
+        b_titles = [e.findtext("atom:title", default="", namespaces=ns) for e in ET.fromstring(r_by_author.text).findall("atom:entry", ns)]
+        assert b_titles == ["Æbleskiver i Julen", "Årets Gang"]
+
+        # Letters feed -> Å
+        r_letters = client.get(f"/opds/letters?api_key={raw_key}")
+        assert r_letters.status_code == 200
+        l_titles = [e.findtext("atom:title", default="", namespaces=ns) for e in ET.fromstring(r_letters.text).findall("atom:entry", ns)]
+        assert any(t.startswith("Å (1 bog)") for t in l_titles)
+
+        r_aa = client.get(f"/opds/letter/{quote('Å')}&api_key={raw_key}".replace("&api_key", "?api_key"))
+        assert r_aa.status_code == 200
+        aa_entries = ET.fromstring(r_aa.text).findall("atom:entry", ns)
+        assert len(aa_entries) == 1
+        assert aa_entries[0].findtext("atom:title", default="", namespaces=ns) == "Årets Gang"
+
+        # Formats feed -> pdf
+        r_fmts = client.get(f"/opds/formats?api_key={raw_key}")
+        assert r_fmts.status_code == 200
+        f_titles = [e.findtext("atom:title", default="", namespaces=ns) for e in ET.fromstring(r_fmts.text).findall("atom:entry", ns)]
+        assert any("PDF (" in t for t in f_titles)
+
+        r_pdf = client.get(f"/opds/format/pdf?api_key={raw_key}")
+        assert r_pdf.status_code == 200
+        pdf_entries = ET.fromstring(r_pdf.text).findall("atom:entry", ns)
+        assert len(pdf_entries) >= 1
+        assert all("[PDF]" in e.findtext("atom:title", default="", namespaces=ns) for e in pdf_entries)
+
+        # Reading feed shows progress percentage
+        r_reading = client.get(f"/opds/reading?api_key={raw_key}")
+        assert r_reading.status_code == 200
+        read_entries = ET.fromstring(r_reading.text).findall("atom:entry", ns)
+        assert len(read_entries) == 1
+        assert "64 % læst" in read_entries[0].findtext("atom:summary", default="", namespaces=ns)
+    finally:
+        for m in md5s:
+            db.delete_downloaded_book(m)
+
+
+def test_opds_cover_endpoint():
+    import hashlib
+    import xml.etree.ElementTree as ET
+    from ordpresse.services.metadata_enrichment import _get_cover_cache_dir
+
+    client = TestClient(app)
+    db = Database()
+    raw_key, _ = db.create_api_key("OPDS Cover Tester")
+    books_dir = get_books_dir()
+
+    epub_bytes = _build_test_epub_with_optional_cover(cover_mode="epub3")
+    md5 = hashlib.md5(epub_bytes).hexdigest().lower()
+    fn = f"opdscov_{md5[:8]}.epub"
+    (books_dir / fn).write_bytes(epub_bytes)
+    db.save_downloaded_book(
+        md5=md5,
+        title="OPDS Cover Bog",
+        author="Forfatter",
+        filename=fn,
+        size_bytes=len(epub_bytes),
+    )
+
+    try:
+        # Recent feed exposes thumbnail link pointing to /opds/cover/{md5}
+        r_feed = client.get(f"/opds/recent?api_key={raw_key}")
+        assert r_feed.status_code == 200
+        ns = {"atom": "http://www.w3.org/2005/Atom"}
+        root = ET.fromstring(r_feed.text)
+        links = [
+            l.attrib.get("href", "")
+            for e in root.findall("atom:entry", ns)
+            for l in e.findall("atom:link", ns)
+            if l.attrib.get("rel") == "http://opds-spec.org/image/thumbnail"
+        ]
+        assert any(f"/opds/cover/{md5}?api_key={raw_key}" in h for h in links)
+
+        # Cover endpoint serves JPEG
+        r_cov = client.get(f"/opds/cover/{md5}?api_key={raw_key}")
+        assert r_cov.status_code == 200
+        assert r_cov.headers["content-type"] == "image/jpeg"
+        assert r_cov.content[:3] == b"\xff\xd8\xff"
+
+        # Unauthenticated request rejected
+        assert client.get(f"/opds/cover/{md5}").status_code == 401
+    finally:
+        (books_dir / fn).unlink(missing_ok=True)
+        (_get_cover_cache_dir() / f"book_{md5}.jpg").unlink(missing_ok=True)
+        db.delete_downloaded_book(md5)
+
+

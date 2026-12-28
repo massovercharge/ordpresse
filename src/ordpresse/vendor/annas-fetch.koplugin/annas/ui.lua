@@ -185,7 +185,7 @@ function Ui.showCustomMirrorUrlDialog()
 
     dialog = InputDialog:new{
         title = T("Custom Mirror URL"),
-        description = T("Enter a custom Anna's Archive mirror URL (e.g. https://annas-archive.org). Leave empty to use auto-detected mirrors."),
+        description = T("Enter a custom LibGen, WeLib, or Anna's Archive mirror URL (e.g. https://welib.org). Leave empty to use auto-detected mirrors."),
         input = current_url,
         buttons = {{
             {
@@ -261,7 +261,7 @@ function Ui.showSettingsDialog()
             text = T("Refresh Mirrors"),
             callback = function()
                 _closeAndUntrackDialog(dialog)
-                local loading_msg = Ui.showLoadingMessage(T("Fetching latest mirrors from Wikipedia..."))
+                local loading_msg = Ui.showLoadingMessage(T("Refreshing active book mirrors..."))
                 UIManager:nextTick(function()
                     local ok, msg = force_refresh_domains()
                     Ui.closeMessage(loading_msg)
@@ -428,6 +428,10 @@ function Ui.showCategoriesSelectionDialog(parent_ui, ok_callback)
     _showRadioSelectionDialog(parent_ui, T("Select content type"), Config.SETTINGS_SEARCH_CATEGORY_KEY, Config.SUPPORTED_CATEGORIES, ok_callback)
 end
 
+function Ui.showSourcesSelectionDialog(parent_ui, ok_callback)
+    _showRadioSelectionDialog(parent_ui, T("Select book source"), Config.SETTINGS_SEARCH_SOURCE_KEY, Config.SUPPORTED_SOURCES, ok_callback)
+end
+
 function Ui.showGenericInputDialog(title, setting_key, current_value_or_default, is_password, validate_and_save_callback)
     local dialog
 
@@ -484,6 +488,7 @@ function Ui.showSearchDialog(parent_annas, def_input, Ota)
     local dialog
     local search_order_name = Config.getSearchOrderName()
     local category_name = Config.getSearchCategoryName()
+    local source_name = Config.getSearchSourceName and Config.getSearchSourceName() or T("All Sources")
     
     local selected_languages = Config.getSearchLanguages()
     local selected_extensions = Config.getSearchExtensions()
@@ -519,7 +524,7 @@ function Ui.showSearchDialog(parent_annas, def_input, Ota)
     end
 
     dialog = InputDialog:new{
-        title = T("Search Annas Archive"),
+        title = T("Book Search (Ordpresse)"),
         input = def_input,
         buttons = {{{
         text = T("Search"),
@@ -539,36 +544,49 @@ function Ui.showSearchDialog(parent_annas, def_input, Ota)
         }},{{
             text = string.format("%s: %s \u{25BC}", T("Category"), category_name),
             callback = function()
+                local typed_input = dialog:getInputText() or def_input
                 _closeAndUntrackDialog(dialog)
                 Ui.showCategoriesSelectionDialog(parent_annas, function(count)
-                    Ui.showSearchDialog(parent_annas, def_input)
+                    Ui.showSearchDialog(parent_annas, typed_input)
                 end)
             end
         },{
-            text = string.format("%s: %s \u{25BC}", T("Sort by"), search_order_name),
+            text = string.format("%s: %s \u{25BC}", T("Source"), source_name),
             callback = function()
+                local typed_input = dialog:getInputText() or def_input
                 _closeAndUntrackDialog(dialog)
-                Ui.showOrdersSelectionDialog(parent_annas, function(count)
-                    Ui.showSearchDialog(parent_annas, def_input)
+                Ui.showSourcesSelectionDialog(parent_annas, function(count)
+                    Ui.showSearchDialog(parent_annas, typed_input)
                 end)
             end
         }},{{
             text = lang_text,
             callback = function()
+                local typed_input = dialog:getInputText() or def_input
                 _closeAndUntrackDialog(dialog)
                 _showMultiSelectionDialog(parent_annas, T("Select search languages"), Config.SETTINGS_SEARCH_LANGUAGES_KEY, Config.SUPPORTED_LANGUAGES, function(count)
-                    Ui.showSearchDialog(parent_annas, def_input)
+                    Ui.showSearchDialog(parent_annas, typed_input)
                 end)
             end
         },{
             text = format_text,
             callback = function()
+                local typed_input = dialog:getInputText() or def_input
                 _closeAndUntrackDialog(dialog)
                 _showMultiSelectionDialog(parent_annas, T("Select search formats"), Config.SETTINGS_SEARCH_EXTENSIONS_KEY, Config.SUPPORTED_EXTENSIONS, function(count)
-                    Ui.showSearchDialog(parent_annas, def_input)
+                    Ui.showSearchDialog(parent_annas, typed_input)
                 end)
             end
         }},{{
+            text = string.format("%s: %s \u{25BC}", T("Sort by"), search_order_name),
+            callback = function()
+                local typed_input = dialog:getInputText() or def_input
+                _closeAndUntrackDialog(dialog)
+                Ui.showOrdersSelectionDialog(parent_annas, function(count)
+                    Ui.showSearchDialog(parent_annas, typed_input)
+                end)
+            end
+        },{
             text = T("Settings"),
             keep_menu_open = true,
             callback = function()
@@ -746,6 +764,18 @@ local function _formatBookMenuFields(book_data)
     end
     if book_data.rating and book_data.rating ~= "N/A" and book_data.rating ~= "" then
         table.insert(right_parts, tostring(book_data.rating))
+    end
+    local short_source_labels = {
+        welib = "WeLib",
+        gutenberg = "Gutenberg",
+        archive = "Archive",
+        annas = "Anna",
+    }
+    if type(book_data.source) == "string" then
+        local src_badge = short_source_labels[book_data.source:lower()]
+        if src_badge then
+            table.insert(right_parts, src_badge)
+        end
     end
 
     return combined_text, table.concat(right_parts, " \u{00B7} ")
@@ -975,6 +1005,17 @@ function Ui.showBookDetails(parent_annas, book, clear_cache_callback)
     end
     if type(book.subjects) == "table" and #book.subjects > 0 then
         table.insert(details_menu_items, { text = _colon_concat(T("Subjects"), table.concat(book.subjects, ", ")), enabled = false })
+    end
+    local source_labels = {
+        libgen = "LibGen",
+        welib = "WeLib",
+        gutenberg = "Project Gutenberg",
+        archive = "Internet Archive",
+        annas = "Anna's Archive",
+    }
+    if type(book.source) == "string" and book.source ~= "" then
+        local src_label = source_labels[book.source:lower()] or book.source
+        table.insert(details_menu_items, { text = _colon_concat(T("Source"), src_label), enabled = false })
     end
     local meta_sources = book._metadata_sources or book.metadata_sources
     if type(meta_sources) == "table" and #meta_sources > 0 then

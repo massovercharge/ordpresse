@@ -23,8 +23,18 @@ local USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, l
 local DEFAULT_MIRRORS = {
     libgen = {
         "https://libgen.li",
+        "https://libgen.la",
+        "https://libgen.bz",
+        "https://libgen.vg",
+        "https://libgen.gl",
+        "https://libgen.gs",
         "https://libgen.is",
         "https://libgen.rs",
+    },
+    welib = {
+        "https://welib.org",
+        "https://welib.st",
+        "https://welib.gl",
     },
     annas = {
         "https://annas-archive.pk",
@@ -370,52 +380,132 @@ function Scraper.parseLibgenHtml(html, base_url)
     return results
 end
 
-function Scraper.parseAnnasHtml(html, base_url)
+function Scraper.parseAnnasHtml(html, base_url, source_name)
     local results = {}
+    local seen = {}
+    local src_name = source_name or "annas"
     if not html then return results end
     local lower = html:lower()
     if string.find(lower, "this domain may be for sale", 1, true)
-        or string.find(lower, "ddos-guard/js-challenge", 1, true) then
+        or string.find(lower, "ddos-guard/js-challenge", 1, true)
+        or string.find(lower, "domain has been seized", 1, true)
+        or string.find(lower, "just a moment", 1, true) then
         return results
     end
 
-    local split_pattern = "pt%-3 pb%-3 border%-b last:border%-b%-0 border%-gray%-100"
-    for block in string.gmatch(html, split_pattern .. "(.-)<div class=\"pt%-3") do
-        local md5 = string.match(block, "/md5/([0-9a-fA-F]+)")
+    -- Unwrap HTML comments that contain lazy-rendered /md5/ result cards
+    local unwrapped = html:gsub("<!%-%-(.-)%-%->", function(inner)
+        if string.find(inner, "/md5/", 1, true) then
+            return inner
+        end
+        return ""
+    end)
+
+    local function extract_card(block, md5)
+        md5 = md5:lower()
+        if seen[md5] then return end
         local title = string.match(block, "<h3[^>]*>(.-)</h3>")
-        if md5 and title then
-            title = title:gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
-            local author = string.match(block, '<div[^>]*class="[^"]*italic[^"]*"[^>]*>(.-)</div>') or "Unknown Author"
-            author = author:gsub("<[^>]+>", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
-            local ext = string.match(block, "%.(epub)") or string.match(block, "%.(pdf)") or "epub"
-            local plain = block:gsub("<[^>]+>", " "):gsub("%s+", " ")
-            local size = plain:match("(%d+%.?%d*%s*[KMG]B)")
-            local year = nil
-            for y in plain:gmatch("(%d%d%d%d)") do
-                local yn = tonumber(y)
-                if yn and yn >= 1450 and yn <= 2100 then
-                    year = y
-                    break
-                end
+            or string.match(block, "<h2[^>]*>(.-)</h2>")
+            or string.match(block, "<strong[^>]*>(.-)</strong>")
+            or string.match(block, "<b[^>]*>(.-)</b>")
+        if title then
+            title = title:gsub("<[^>]+>", " "):gsub("%s+", " "):match("^%s*(.-)%s*$")
+        end
+        if not title or title == "" then return end
+
+        local author = string.match(block, '<div[^>]*class="[^"]*italic[^"]*"[^>]*>(.-)</div>')
+            or string.match(block, '<span[^>]*class="[^"]*italic[^"]*"[^>]*>(.-)</span>')
+            or string.match(block, "<i[^>]*>(.-)</i>")
+            or string.match(block, "<em[^>]*>(.-)</em>")
+            or "Unknown Author"
+        author = author:gsub("<[^>]+>", " "):gsub("%s+", " "):match("^%s*(.-)%s*$")
+        if not author or author == "" then author = "Unknown Author" end
+
+        local plain = block:gsub("<[^>]+>", " "):gsub("%s+", " ")
+        local plain_lower = plain:lower()
+        local meta_lower = plain_lower
+        local title_lower = title:lower()
+        local t_start, t_end = string.find(plain_lower, title_lower, 1, true)
+        if t_start then
+            meta_lower = plain_lower:sub(1, t_start - 1) .. " " .. plain_lower:sub(t_end + 1)
+        end
+
+        local function find_ext(txt)
+            return string.match(txt, "%.(epub)")
+                or string.match(txt, "%.(azw3)")
+                or string.match(txt, "%.(mobi)")
+                or string.match(txt, "%.(pdf)")
+                or string.match(txt, "%.(cbz)")
+                or string.match(txt, "%.(cbr)")
+                or string.match(txt, "%.(fb2)")
+                or string.match(txt, "%.(djvu)")
+                or string.match(txt, "[%s,%[](epub)%f[%W]")
+                or string.match(txt, "[%s,%[](azw3)%f[%W]")
+                or string.match(txt, "[%s,%[](mobi)%f[%W]")
+                or string.match(txt, "[%s,%[](pdf)%f[%W]")
+                or string.match(txt, "[%s,%[](cbz)%f[%W]")
+                or string.match(txt, "[%s,%[](cbr)%f[%W]")
+                or string.match(txt, "[%s,%[](fb2)%f[%W]")
+                or string.match(txt, "[%s,%[](djvu)%f[%W]")
+        end
+
+        local ext = find_ext(meta_lower) or find_ext(plain_lower) or "epub"
+        local size = plain:match("(%d+%.?%d*%s*[KMG]B)")
+            or plain:match("(%d+%.?%d*%s*[kmg]b)")
+        if size then size = size:upper() end
+        local year = nil
+        for y in plain:gmatch("(%d%d%d%d)") do
+            local yn = tonumber(y)
+            if yn and yn >= 1450 and yn <= 2100 then
+                year = y
+                break
             end
-            local lang = plain:match("%[([a-z][a-z])%]")
-            table.insert(results, {
-                title = title,
-                author = author,
-                year = year,
-                language = lang,
-                lang = lang,
-                size = size,
-                format = ext:lower(),
-                extension = ext:lower(),
-                md5 = md5:lower(),
-                source = "annas",
-                mirror = base_url,
-                download = "annas",
-                download_page = base_url .. "/md5/" .. md5:lower(),
-            })
+        end
+        local lang = plain:match("%[([a-zA-Z][a-zA-Z])%]")
+        seen[md5] = true
+        table.insert(results, {
+            title = title,
+            author = author,
+            year = year,
+            language = lang,
+            lang = lang,
+            size = size,
+            format = ext:lower(),
+            extension = ext:lower(),
+            md5 = md5,
+            source = src_name,
+            mirror = base_url,
+            download = src_name,
+            download_page = base_url:gsub("/+$", "") .. "/md5/" .. md5,
+        })
+    end
+
+    -- Format 1: classic Anna's Archive Tailwind separator blocks
+    local split_pattern = "pt%-3 pb%-3 border%-b last:border%-b%-0 border%-gray%-100"
+    for block in string.gmatch(unwrapped, split_pattern .. "(.-)<div class=\"pt%-3") do
+        local md5 = string.match(block, "/md5/([0-9a-fA-F]+)")
+        if md5 and #md5 == 32 then
+            extract_card(block, md5)
         end
     end
+
+    -- Format 2: generic <a href="/md5/..."> card scan (WeLib & newer layouts)
+    if #results == 0 then
+        local pos = 1
+        while true do
+            local s_idx, e_idx, md5 = string.find(unwrapped, 'href=["\'][^"\']*/md5/([0-9a-fA-F]+)["\']', pos)
+            if not s_idx then break end
+            if #md5 == 32 then
+                local next_idx = string.find(unwrapped, 'href=["\'][^"\']*/md5/[0-9a-fA-F]+["\']', e_idx + 1)
+                local chunk_end = next_idx and math.min(next_idx - 1, e_idx + 2500) or math.min(#unwrapped, e_idx + 2500)
+                local chunk_start = math.max(1, s_idx - 400)
+                local block = unwrapped:sub(chunk_start, chunk_end)
+                extract_card(block, md5)
+            end
+            pos = e_idx + 1
+        end
+    end
+
     return results
 end
 
@@ -522,6 +612,25 @@ function Scraper.search(query, options)
         end
     end
 
+    local raw_extensions = (type(options) == "table" and options.extensions)
+    if not raw_extensions or #raw_extensions == 0 then
+        local ok, Config = pcall(require, "annas.config")
+        if ok and Config and Config.getSearchExtensions then
+            raw_extensions = Config.getSearchExtensions()
+        end
+    end
+    local extensions = {}
+    local seen_exts = {}
+    if type(raw_extensions) == "table" then
+        for _, ext in ipairs(raw_extensions) do
+            local e = tostring(ext or ""):lower():gsub("^%.", ""):match("^%s*(.-)%s*$")
+            if e ~= "" and e ~= "all" and not seen_exts[e] then
+                seen_exts[e] = true
+                table.insert(extensions, e)
+            end
+        end
+    end
+
     local order_val = (type(options) == "table" and options.order)
     if not order_val or order_val == "" then
         local ok, Config = pcall(require, "annas.config")
@@ -531,6 +640,16 @@ function Scraper.search(query, options)
                 order_val = ord_tbl[1]
             end
         end
+    end
+
+    local function match_ext(book_fmt, target_exts)
+        if not target_exts or #target_exts == 0 then return true end
+        local bf = tostring(book_fmt or ""):lower():gsub("^%.", ""):match("^%s*(.-)%s*$")
+        if bf == "" then return false end
+        for _, te in ipairs(target_exts) do
+            if bf == te then return true end
+        end
+        return false
     end
 
     local function match_lang(book_lang, target_langs)
@@ -560,6 +679,18 @@ function Scraper.search(query, options)
         return false
     end
 
+    local source = (type(options) == "table" and options.source) or ""
+    if not source or source == "" then
+        local ok, Config = pcall(require, "annas.config")
+        if ok and Config and Config.getSearchSource then
+            source = Config.getSearchSource()
+        else
+            source = "all"
+        end
+    end
+    source = tostring(source or "all"):lower():match("^%s*(.-)%s*$")
+    if source == "" then source = "all" end
+
     -- Step 1: Zero-config server-assisted search via Ordpresse if reachable
     local cfg = Scraper.getOrdpresseConfig()
     if cfg and cfg.endpoint_url and is_safe_http_url(cfg.endpoint_url) then
@@ -568,9 +699,17 @@ function Scraper.search(query, options)
         if category and category ~= "" then
             api_url = api_url .. "&category=" .. url_encode(category)
         end
+        if source ~= "all" then
+            api_url = api_url .. "&source=" .. url_encode(source)
+        end
         if languages and #languages > 0 then
             for _, lang in ipairs(languages) do
                 api_url = api_url .. "&lang=" .. url_encode(lang)
+            end
+        end
+        if #extensions > 0 then
+            for _, ext in ipairs(extensions) do
+                api_url = api_url .. "&ext=" .. url_encode(ext)
             end
         end
         local extra_header = (cfg.api_key and cfg.api_key ~= "") and string.format("-H %s", shell_quote("X-API-Key: " .. cfg.api_key)) or ""
@@ -589,15 +728,43 @@ function Scraper.search(query, options)
         end
         if raw and #raw > 0 then
             local ok, payload = pcall(json.decode, raw)
-            if ok and type(payload) == "table" and payload.results and #payload.results > 0 then
-                logger.info(string.format("AnnasFetch: Server search found %d hits for '%s' (category=%s)", #payload.results, query, category))
+            if ok and type(payload) == "table" and payload.status == "ok" and type(payload.results) == "table" then
+                logger.info(string.format("AnnasFetch: Server search found %d hits for '%s' (category=%s, source=%s)", #payload.results, query, category, source))
                 return Scraper.sortResults(payload.results, order_val)
             end
         end
     end
 
-    -- Step 2: Client-side Libgen scraping fallback with category mapping
+    -- Helper to prepend user's custom mirror URL (SETTINGS_CUSTOM_MIRROR_KEY)
+    local function copy_list(src_list)
+        local out = {}
+        for _, v in ipairs(src_list or {}) do table.insert(out, v) end
+        return out
+    end
     local mirrors = Scraper.getActiveMirrors()
+    local libgen_list = copy_list(mirrors.libgen or DEFAULT_MIRRORS.libgen)
+    local welib_list = copy_list(mirrors.welib or DEFAULT_MIRRORS.welib)
+    local annas_list = copy_list(mirrors.annas or DEFAULT_MIRRORS.annas)
+    do
+        local ok_c, Config = pcall(require, "annas.config")
+        if ok_c and Config and Config.getSetting and Config.SETTINGS_CUSTOM_MIRROR_KEY then
+            local custom_url = Config.getSetting(Config.SETTINGS_CUSTOM_MIRROR_KEY)
+            if type(custom_url) == "string" and is_safe_http_url(custom_url) then
+                local clean_custom = custom_url:gsub("/+$", "")
+                local custom_low = clean_custom:lower()
+                if custom_low:find("libgen", 1, true) then
+                    table.insert(libgen_list, 1, clean_custom)
+                elseif custom_low:find("welib", 1, true) then
+                    table.insert(welib_list, 1, clean_custom)
+                else
+                    table.insert(welib_list, 1, clean_custom)
+                    table.insert(annas_list, 1, clean_custom)
+                end
+            end
+        end
+    end
+
+    -- Step 2: Client-side Libgen scraping fallback with category mapping
     local encoded_q = url_encode(query)
 
     local topic_params = {}
@@ -633,7 +800,9 @@ function Scraper.search(query, options)
     local function filter_and_dedup_hits(hits, seen, out)
         for _, h in ipairs(hits) do
             if h.md5 and not seen[h.md5] then
-                if not languages or #languages == 0 or match_lang(h.language, languages) then
+                local lang_ok = (not languages or #languages == 0 or match_lang(h.language or h.lang, languages))
+                local ext_ok = (#extensions == 0 or match_ext(h.format or h.extension, extensions))
+                if lang_ok and ext_ok then
                     seen[h.md5] = true
                     table.insert(out, h)
                 end
@@ -643,98 +812,167 @@ function Scraper.search(query, options)
 
     local topics_qs = table.concat(topic_params, "&")
 
-    for _, base_url in ipairs(mirrors.libgen or DEFAULT_MIRRORS.libgen) do
-        local combined = {}
-        local seen = {}
+    if source == "all" or source == "libgen" then
+        for _, base_url in ipairs(libgen_list) do
+            local combined = {}
+            local seen = {}
 
-        if languages and #languages > 0 then
-            local gmode_codes = {}
-            local seen_codes = {}
-            for _, l in ipairs(languages) do
-                local c = lang_to_libgen[tostring(l):lower()]
-                if c and not seen_codes[c] then
-                    seen_codes[c] = true
-                    table.insert(gmode_codes, c)
+            if (languages and #languages > 0) or #extensions > 0 then
+                local gmode_codes = {}
+                local seen_codes = {}
+                if languages and #languages > 0 then
+                    for _, l in ipairs(languages) do
+                        local c = lang_to_libgen[tostring(l):lower()]
+                        if c and not seen_codes[c] then
+                            seen_codes[c] = true
+                            table.insert(gmode_codes, c)
+                        end
+                    end
+                end
+                local gmode_exprs = {}
+                if #gmode_codes > 0 and #extensions > 0 then
+                    for _, code in ipairs(gmode_codes) do
+                        for _, ext in ipairs(extensions) do
+                            if #gmode_exprs < 6 then
+                                table.insert(gmode_exprs, query .. " lang:" .. code .. " ext:" .. ext)
+                            end
+                        end
+                    end
+                elseif #gmode_codes > 0 then
+                    for _, code in ipairs(gmode_codes) do
+                        table.insert(gmode_exprs, query .. " lang:" .. code)
+                    end
+                elseif #extensions > 0 then
+                    for _, ext in ipairs(extensions) do
+                        if #gmode_exprs < 6 then
+                            table.insert(gmode_exprs, query .. " ext:" .. ext)
+                        end
+                    end
+                end
+                for _, expr in ipairs(gmode_exprs) do
+                    local g_url = string.format(
+                        "%s/index.php?req=%s&gmode=on&%s&res=100",
+                        base_url,
+                        url_encode(expr),
+                        topics_qs
+                    )
+                    local html = Scraper.execCurl(g_url, 20)
+                    filter_and_dedup_hits(Scraper.parseLibgenHtml(html, base_url), seen, combined)
+                end
+                if #combined > 0 then
+                    logger.info("AnnasFetch: Found " .. #combined .. " filtered hits via Libgen gmode mirror " .. base_url)
+                    return Scraper.sortResults(combined, order_val)
                 end
             end
-            for _, code in ipairs(gmode_codes) do
-                local g_url = string.format(
-                    "%s/index.php?req=%s&gmode=on&%s&res=100",
-                    base_url,
-                    url_encode(query .. " lang:" .. code),
-                    topics_qs
-                )
-                local html = Scraper.execCurl(g_url, 20)
+
+            local search_urls = {
+                string.format("%s/index.php?req=%s&columns%%5B%%5D=t&columns%%5B%%5D=a&%s&res=50", base_url, encoded_q, topics_qs),
+                string.format("%s/index.php?req=%s&%s&res=50", base_url, encoded_q, topics_qs),
+            }
+            for _, s_url in ipairs(search_urls) do
+                local html = Scraper.execCurl(s_url, 20)
                 filter_and_dedup_hits(Scraper.parseLibgenHtml(html, base_url), seen, combined)
+                if #combined > 0 and (not languages or #languages == 0) and #extensions == 0 then
+                    logger.info("AnnasFetch: Found " .. #combined .. " hits via Libgen mirror " .. base_url)
+                    return Scraper.sortResults(combined, order_val)
+                end
             end
             if #combined > 0 then
-                logger.info("AnnasFetch: Found " .. #combined .. " language-matched hits via Libgen gmode mirror " .. base_url)
+                logger.info("AnnasFetch: Found " .. #combined .. " filtered hits via Libgen mirror " .. base_url)
                 return Scraper.sortResults(combined, order_val)
             end
-        end
-
-        local search_urls = {
-            string.format("%s/index.php?req=%s&columns%%5B%%5D=t&columns%%5B%%5D=a&%s&res=50", base_url, encoded_q, topics_qs),
-            string.format("%s/index.php?req=%s&%s&res=50", base_url, encoded_q, topics_qs),
-        }
-        for _, s_url in ipairs(search_urls) do
-            local html = Scraper.execCurl(s_url, 20)
-            filter_and_dedup_hits(Scraper.parseLibgenHtml(html, base_url), seen, combined)
-            if #combined > 0 and (not languages or #languages == 0) then
-                logger.info("AnnasFetch: Found " .. #combined .. " hits via Libgen mirror " .. base_url)
-                return Scraper.sortResults(combined, order_val)
-            end
-        end
-        if #combined > 0 then
-            logger.info("AnnasFetch: Found " .. #combined .. " language-matched hits via Libgen mirror " .. base_url)
-            return Scraper.sortResults(combined, order_val)
         end
     end
 
-    -- Step 3: Client-side Anna's Archive scraping fallback
-    local annas_cat_param = ""
+    -- Step 3: Client-side WeLib scraping fallback
+    local content_param = ""
     if category == "fiction" then
-        annas_cat_param = "&category=book_fiction"
+        content_param = "&content=book_fiction"
     elseif category == "nonfiction" then
-        annas_cat_param = "&category=book_nonfiction"
+        content_param = "&content=book_nonfiction"
     elseif category == "comic" then
-        annas_cat_param = "&category=book_comic"
+        content_param = "&content=book_comic"
     elseif category == "magazine" then
-        annas_cat_param = "&category=magazine"
+        content_param = "&content=magazine"
     elseif category == "article" then
-        annas_cat_param = "&category=journal_article"
-    else
-        annas_cat_param = "&category=book_any"
+        content_param = "&content=journal_article"
     end
 
     local annas_lang_param = ""
     if languages and #languages > 0 then
-        local lang_to_annas = {
-            danish = "da", da = "da",
-            swedish = "sv", sv = "sv",
-            norwegian = "no", no = "no",
-            english = "en", en = "en",
-            german = "de", de = "de",
-            french = "fr", fr = "fr",
-            spanish = "es", sp = "es", es = "es",
-            italian = "it", it = "it",
-            dutch = "nl", nl = "nl",
-            polish = "pl", pl = "pl",
-            russian = "ru", ru = "ru",
+        local lang_to_iso2 = {
+            danish = "da", da = "da", dan = "da",
+            english = "en", ["en"] = "en", eng = "en",
+            norwegian = "no", no = "no", nb = "no", nn = "no", nor = "no",
+            swedish = "sv", sv = "sv", swe = "sv",
+            german = "de", de = "de", deu = "de", ger = "de",
+            french = "fr", fr = "fr", fra = "fr", fre = "fr",
+            spanish = "es", sp = "es", es = "es", spa = "es",
+            italian = "it", it = "it", ita = "it",
+            dutch = "nl", nl = "nl", nld = "nl", dut = "nl",
+            polish = "pl", pl = "pl", pol = "pl",
+            russian = "ru", ru = "ru", rus = "ru",
+            portuguese = "pt", pt = "pt", por = "pt",
+            arabic = "ar", ar = "ar", ara = "ar",
+            armenian = "hy", hy = "hy", hye = "hy", arm = "hy",
+            azerbaijani = "az", az = "az", aze = "az",
+            bengali = "bn", bn = "bn", ben = "bn",
+            chinese = "zh", ["traditional chinese"] = "zh", zh = "zh", zho = "zh", chi = "zh",
+            georgian = "ka", ka = "ka", kat = "ka", geo = "ka",
+            greek = "el", el = "el", ell = "el", gre = "el",
+            hindi = "hi", hi = "hi", hin = "hi",
+            indonesian = "id", id = "id", ind = "id",
+            japanese = "ja", ja = "ja", jpn = "ja",
+            korean = "ko", ko = "ko", kor = "ko",
+            malaysian = "ms", malay = "ms", ms = "ms", msa = "ms", may = "ms",
+            pashto = "ps", ps = "ps", pus = "ps",
+            serbian = "sr", sr = "sr", srp = "sr",
+            telugu = "te", te = "te", tel = "te",
+            thai = "th", th = "th", tha = "th",
+            turkish = "tr", tr = "tr", tur = "tr",
+            ukrainian = "uk", uk = "uk", ukr = "uk",
+            urdu = "ur", ur = "ur", urd = "ur",
+            vietnamese = "vi", vi = "vi", vie = "vi",
         }
         for _, l in ipairs(languages) do
-            local code = lang_to_annas[l:lower()] or l:lower()
+            local code = lang_to_iso2[tostring(l):lower()] or tostring(l):lower()
             annas_lang_param = annas_lang_param .. "&lang=" .. url_encode(code)
         end
     end
 
-    for _, base_url in ipairs(mirrors.annas or DEFAULT_MIRRORS.annas) do
-        local search_url = string.format("%s/search?q=%s%s%s", base_url, encoded_q, annas_cat_param, annas_lang_param)
-        local html = Scraper.execCurl(search_url, 20)
-        local hits = Scraper.parseAnnasHtml(html, base_url)
-        if #hits > 0 then
-            logger.info("AnnasFetch: Found " .. #hits .. " hits via Anna mirror " .. base_url)
-            return Scraper.sortResults(hits, order_val)
+    local annas_ext_param = ""
+    if #extensions > 0 then
+        for _, ext in ipairs(extensions) do
+            annas_ext_param = annas_ext_param .. "&ext=" .. url_encode(ext)
+        end
+    end
+
+    if source == "all" or source == "welib" then
+        for _, base_url in ipairs(welib_list) do
+            local search_url = string.format("%s/search?q=%s%s%s%s", base_url, encoded_q, content_param, annas_lang_param, annas_ext_param)
+            local html = Scraper.execCurl(search_url, 20)
+            local combined = {}
+            local seen = {}
+            filter_and_dedup_hits(Scraper.parseAnnasHtml(html, base_url, "welib"), seen, combined)
+            if #combined > 0 then
+                logger.info("AnnasFetch: Found " .. #combined .. " hits via WeLib mirror " .. base_url)
+                return Scraper.sortResults(combined, order_val)
+            end
+        end
+    end
+
+    -- Step 4: Client-side Anna's Archive scraping fallback
+    if source == "all" or source == "annas" then
+        for _, base_url in ipairs(annas_list) do
+            local search_url = string.format("%s/search?q=%s%s%s%s", base_url, encoded_q, content_param, annas_lang_param, annas_ext_param)
+            local html = Scraper.execCurl(search_url, 20)
+            local combined = {}
+            local seen = {}
+            filter_and_dedup_hits(Scraper.parseAnnasHtml(html, base_url, "annas"), seen, combined)
+            if #combined > 0 then
+                logger.info("AnnasFetch: Found " .. #combined .. " hits via Anna mirror " .. base_url)
+                return Scraper.sortResults(combined, order_val)
+            end
         end
     end
 
@@ -1200,7 +1438,13 @@ end
 function force_refresh_domains()
     pcall(os.remove, CACHE_FILE)
     local mirrors = Scraper.getActiveMirrors()
-    if type(mirrors) == "table" and ((mirrors.libgen and #mirrors.libgen > 0) or (mirrors.annas and #mirrors.annas > 0)) then
+    if type(mirrors) == "table" and (
+        (mirrors.libgen and #mirrors.libgen > 0)
+        or (mirrors.welib and #mirrors.welib > 0)
+        or (mirrors.annas and #mirrors.annas > 0)
+        or (mirrors.gutenberg and #mirrors.gutenberg > 0)
+        or (mirrors.archive and #mirrors.archive > 0)
+    ) then
         return true, "Mirrors refreshed successfully."
     end
     return false, "Could not refresh mirrors."

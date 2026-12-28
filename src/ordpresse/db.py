@@ -526,6 +526,13 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
             CREATE INDEX IF NOT EXISTS idx_book_meta_md5 ON book_metadata_cache(md5);
             CREATE INDEX IF NOT EXISTS idx_book_meta_isbn13 ON book_metadata_cache(isbn13);
             CREATE INDEX IF NOT EXISTS idx_book_meta_norm ON book_metadata_cache(norm_key);
+
+            CREATE TABLE IF NOT EXISTS book_direct_downloads (
+                md5 TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             """
         )
         # Ensure CrossPoint columns exist on pre-existing goodreads_config tables
@@ -1513,7 +1520,7 @@ class Database:
             "downloaded_at": now,
         }
 
-    def list_downloaded_books(self, limit: int = 200) -> list[dict]:
+    def list_downloaded_books(self, limit: int = 10000) -> list[dict]:
         """List all archived downloaded books sorted by newest first."""
         cur = self.cache_conn.execute(
             """
@@ -1814,7 +1821,7 @@ class Database:
             "created_at": now_iso,
         }
 
-    def list_articles(self, unread_only: bool = False, limit: int = 100) -> list[dict]:
+    def list_articles(self, unread_only: bool = False, limit: int = 1000) -> list[dict]:
         """List saved Web-to-EPUB articles sorted newest first."""
         where = "WHERE is_read = 0 " if unread_only else ""
         rows = self.cache_conn.execute(
@@ -2493,6 +2500,48 @@ class Database:
                         expires_at,
                     ),
                 )
+
+    def save_direct_download(self, md5: str, source: str, payload: dict[str, Any]) -> None:
+        """Persist a synthetic-MD5 direct download mapping (Gutenberg / Internet Archive)."""
+        clean_md5 = (md5 or "").strip().lower()
+        if not clean_md5:
+            return
+        payload_str = json.dumps(payload or {}, ensure_ascii=False)
+        now = int(time.time())
+        with self._write_lock:
+            with self.cache_conn as conn:
+                conn.execute(
+                    """
+                    INSERT INTO book_direct_downloads (md5, source, payload_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(md5) DO UPDATE SET
+                        source = excluded.source,
+                        payload_json = excluded.payload_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (clean_md5, str(source or "").strip().lower(), payload_str, now),
+                )
+
+    def get_direct_download(self, md5: str) -> Optional[dict[str, Any]]:
+        """Retrieve a persisted direct download mapping by MD5 hash."""
+        clean_md5 = (md5 or "").strip().lower()
+        if not clean_md5:
+            return None
+        row = self.cache_conn.execute(
+            "SELECT source, payload_json FROM book_direct_downloads WHERE md5 = ? LIMIT 1",
+            (clean_md5,),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if row["source"] and not payload.get("source"):
+            payload["source"] = row["source"]
+        return payload
 
 
 

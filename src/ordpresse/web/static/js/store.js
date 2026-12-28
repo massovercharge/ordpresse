@@ -17,54 +17,103 @@ async function loadStoreMirrors(forceRefresh = false) {
         if (mirrorCacheBadge) mirrorCacheBadge.textContent = `TTL: ${data.ttl_seconds || 3600}s`;
         mirrorsContainer.innerHTML = '';
 
-        // Libgen section
-        const libgenDiv = document.createElement('div');
-        libgenDiv.className = 'p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-2';
-        libgenDiv.innerHTML = `
-            <div class="flex items-center justify-between">
-                <strong class="text-white text-xs font-semibold">📚 Libgen Spejle (Primær)</strong>
-                <span class="text-[10px] text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/20">Rå HTML</span>
-            </div>
-            <div class="space-y-1.5 pt-1">
-                ${(data.sources && data.sources.libgen || []).map(m => {
-                    const safeUrl = safeHttpUrl(m.url);
-                    return `
-                    <div class="flex items-center justify-between text-[11px]">
-                        ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="text-purple-300 hover:underline font-mono">${escapeHtml(m.url)}</a>` : `<span class="text-slate-300 font-mono">${escapeHtml(m.url)}</span>`}
-                        <span class="text-slate-400 font-mono">${escapeHtml(m.latency_ms)} ms</span>
-                    </div>
-                `;
-                }).join('') || '<div class="text-slate-500 italic">Ingen aktive spejle fundet</div>'}
-            </div>
-        `;
-        mirrorsContainer.appendChild(libgenDiv);
+        const sourceGroups = [
+            {
+                key: 'libgen',
+                title: '📚 LibGen Spejle',
+                badge: 'Primær · HTML',
+                badgeClass: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/20',
+            },
+            {
+                key: 'welib',
+                title: '📘 WeLib',
+                badge: 'Fallback',
+                badgeClass: 'text-sky-400 bg-sky-500/10 border-sky-500/20',
+            },
+            {
+                key: 'gutenberg',
+                title: '🏛️ Project Gutenberg',
+                badge: 'Åbent API',
+                badgeClass: 'text-amber-300 bg-amber-500/10 border-amber-500/20',
+            },
+            {
+                key: 'archive',
+                title: '🗄️ Internet Archive',
+                badge: 'Åbent API',
+                badgeClass: 'text-teal-300 bg-teal-500/10 border-teal-500/20',
+            },
+            {
+                key: 'annas',
+                title: "🔍 Anna's Archive",
+                badge: 'Sekundær',
+                badgeClass: 'text-blue-400 bg-blue-500/10 border-blue-500/20',
+            },
+        ];
 
-        // Anna's Archive section
-        const annasDiv = document.createElement('div');
-        annasDiv.className = 'p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-2';
-        annasDiv.innerHTML = `
-            <div class="flex items-center justify-between">
-                <strong class="text-white text-xs font-semibold">🔍 Anna's Archive (Sekundær)</strong>
-                <span class="text-[10px] text-blue-400 bg-blue-500/10 px-1.5 py-0.5 rounded border border-blue-500/20">Fallback</span>
-            </div>
-            <div class="space-y-1.5 pt-1">
-                ${(data.sources && data.sources.annas || []).map(m => {
-                    const safeUrl = safeHttpUrl(m.url);
-                    return `
-                    <div class="flex items-center justify-between text-[11px]">
-                        ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="text-purple-300 hover:underline font-mono">${escapeHtml(m.url)}</a>` : `<span class="text-slate-300 font-mono">${escapeHtml(m.url)}</span>`}
-                        <div class="flex items-center gap-1.5">
-                            ${m.ddos_guard ? '<span class="text-[9px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-1 rounded">DDG</span>' : ''}
-                            <span class="text-slate-400 font-mono">${escapeHtml(m.latency_ms)} ms</span>
+        const healthMap = {};
+        const shortLabels = {
+            libgen: 'LibGen',
+            welib: 'WeLib',
+            gutenberg: 'Gutenberg',
+            archive: 'Archive',
+            annas: 'Anna',
+        };
+        const statusBar = document.getElementById('book-search-mirror-status');
+
+        sourceGroups.forEach(group => {
+            const list = (data.sources && data.sources[group.key]) || [];
+            const hasCleanOnline = list.some(m => m.healthy !== false && !m.ddos_guard);
+            const hasDdgOnly = !hasCleanOnline && list.some(m => m.healthy !== false && m.ddos_guard);
+            healthMap[group.key] = hasCleanOnline ? 'online' : (hasDdgOnly ? 'ddg' : 'offline');
+
+            const card = document.createElement('div');
+            card.className = 'p-3.5 rounded-xl bg-slate-900 border border-slate-800 space-y-2';
+            card.innerHTML = `
+                <div class="flex items-center justify-between gap-2">
+                    <strong class="text-white text-xs font-semibold">${escapeHtml(group.title)}</strong>
+                    <span class="text-[10px] px-1.5 py-0.5 rounded border whitespace-nowrap ${group.badgeClass}">${escapeHtml(group.badge)}</span>
+                </div>
+                <div class="space-y-1.5 pt-1">
+                    ${list.map(m => {
+                        const safeUrl = safeHttpUrl(m.url);
+                        const isHealthy = m.healthy !== false;
+                        const dot = isHealthy
+                            ? '<span class="text-emerald-400" title="Online">●</span>'
+                            : '<span class="text-red-400" title="Offline">○</span>';
+                        return `
+                        <div class="flex items-center justify-between gap-2 text-[11px]">
+                            <div class="flex items-center gap-1.5 min-w-0">
+                                ${dot}
+                                ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="${isHealthy ? 'text-purple-300 hover:underline' : 'text-slate-500 hover:underline'} font-mono truncate">${escapeHtml(m.url)}</a>` : `<span class="text-slate-400 font-mono truncate">${escapeHtml(m.url)}</span>`}
+                            </div>
+                            <div class="flex items-center gap-1.5 shrink-0">
+                                ${m.ddos_guard ? '<span class="text-[9px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-1 rounded">DDG</span>' : ''}
+                                <span class="${isHealthy ? 'text-slate-400' : 'text-red-400/80'} font-mono">${isHealthy ? `${escapeHtml(m.latency_ms)} ms` : 'offline'}</span>
+                            </div>
                         </div>
-                    </div>
-                `;
-                }).join('') || '<div class="text-slate-500 italic">Ingen aktive spejle fundet</div>'}
-            </div>
-        `;
-        mirrorsContainer.appendChild(annasDiv);
+                    `;
+                    }).join('') || '<div class="text-slate-500 italic">Ingen aktive spejle fundet</div>'}
+                </div>
+            `;
+            mirrorsContainer.appendChild(card);
+        });
+
+        window._mirrorHealthMap = healthMap;
+        if (statusBar) {
+            statusBar.innerHTML = '<span class="text-slate-500 mr-0.5">Kildestatus:</span>' + sourceGroups.map(group => {
+                const state = healthMap[group.key] || 'offline';
+                const label = shortLabels[group.key] || group.key;
+                if (state === 'online') {
+                    return `<span class="px-1.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-mono" title="${escapeHtml(label)} er online">● ${escapeHtml(label)}</span>`;
+                }
+                if (state === 'ddg') {
+                    return `<span class="px-1.5 py-0.5 rounded-md bg-amber-500/10 text-amber-300 border border-amber-500/25 font-mono" title="${escapeHtml(label)} er bag DDoS-Guard/CAPTCHA">◐ ${escapeHtml(label)} DDG</span>`;
+                }
+                return `<span class="px-1.5 py-0.5 rounded-md bg-slate-800/80 text-slate-500 border border-slate-700/80 font-mono" title="${escapeHtml(label)} er offline">○ ${escapeHtml(label)}</span>`;
+            }).join('');
+        }
     } catch (err) {
-        if (mirrorsContainer) mirrorsContainer.innerHTML = `<div class="p-3 text-red-400 col-span-2">Fejl ved hentning af spejle: ${escapeHtml(err.message)}</div>`;
+        if (mirrorsContainer) mirrorsContainer.innerHTML = `<div class="p-3 text-red-400 sm:col-span-2 lg:col-span-3">Fejl ved hentning af spejle: ${escapeHtml(err.message)}</div>`;
         if (mirrorCacheBadge) mirrorCacheBadge.textContent = 'Fejl';
     }
 }
@@ -183,6 +232,76 @@ window.loadBookSearchDetails = async function (idx, forceRefresh = false) {
 window._archivedBookMd5s = window._archivedBookMd5s || new Set();
 window._lastBookSearchQuery = window._lastBookSearchQuery || '';
 window._lastBookSearchLatency = null;
+window._lastBookSearchSourcesUsed = window._lastBookSearchSourcesUsed || [];
+window._lastBookSearchSourceStatus = window._lastBookSearchSourceStatus || {};
+
+const _BOOK_SOURCE_BADGES = {
+    libgen: { label: 'LibGen', cls: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25' },
+    welib: { label: 'WeLib', cls: 'bg-sky-500/10 text-sky-300 border-sky-500/25' },
+    gutenberg: { label: 'Gutenberg', cls: 'bg-amber-500/10 text-amber-300 border-amber-500/25' },
+    archive: { label: 'Archive', cls: 'bg-teal-500/10 text-teal-300 border-teal-500/25' },
+    annas: { label: 'Anna', cls: 'bg-blue-500/10 text-blue-300 border-blue-500/25' },
+};
+
+const _SOURCE_STATUS_LABELS = {
+    ddg: 'DDG-beskyttet',
+    offline: 'offline',
+    timeout: 'timeout',
+    error: 'fejl',
+    skipped_format: 'understøtter ikke formatet',
+    skipped_category: 'understøtter ikke kategorien',
+    empty: '0 hits',
+};
+
+function _getActiveSearchFilterLabels() {
+    const labels = [];
+    const catEl = document.getElementById('book-search-category');
+    const langEl = document.getElementById('book-search-language');
+    const fmtEl = document.getElementById('book-search-format');
+    const srcEl = document.getElementById('book-search-source');
+    if (catEl && catEl.value && catEl.value !== 'all_books') {
+        labels.push(catEl.options[catEl.selectedIndex]?.text || catEl.value);
+    }
+    if (langEl && langEl.value && langEl.value !== 'all') {
+        labels.push(langEl.options[langEl.selectedIndex]?.text || langEl.value);
+    }
+    if (fmtEl && fmtEl.value && fmtEl.value !== 'all') {
+        labels.push(fmtEl.options[fmtEl.selectedIndex]?.text || fmtEl.value.toUpperCase());
+    }
+    if (srcEl && srcEl.value && srcEl.value !== 'all') {
+        labels.push(srcEl.options[srcEl.selectedIndex]?.text || srcEl.value);
+    }
+    return labels;
+}
+
+function updateResetFiltersButton() {
+    const btn = document.getElementById('book-search-reset-filters-btn');
+    if (!btn) return;
+    const active = _getActiveSearchFilterLabels().length > 0;
+    btn.classList.toggle('hidden', !active);
+}
+
+function resetBookSearchFilters(rerun = false) {
+    const catEl = document.getElementById('book-search-category');
+    const langEl = document.getElementById('book-search-language');
+    const fmtEl = document.getElementById('book-search-format');
+    const srcEl = document.getElementById('book-search-source');
+    if (catEl) catEl.value = 'all_books';
+    if (langEl) langEl.value = 'all';
+    if (fmtEl) fmtEl.value = 'all';
+    if (srcEl) srcEl.value = 'all';
+    try {
+        localStorage.removeItem('ordpresse_search_cat');
+        localStorage.removeItem('ordpresse_search_lang');
+        localStorage.removeItem('ordpresse_search_fmt');
+        localStorage.removeItem('ordpresse_search_source');
+    } catch (e) { }
+    updateResetFiltersButton();
+    const input = document.getElementById('book-search-input');
+    if (rerun && input && input.value && input.value.trim()) {
+        window.runBookSearch(input.value);
+    }
+}
 
 window.renderBookSearchResults = function () {
     const bookSearchResultsBox = document.getElementById('book-search-results-box');
@@ -194,35 +313,63 @@ window.renderBookSearchResults = function () {
 
     const results = Array.isArray(window._lastBookSearchResults) ? window._lastBookSearchResults : [];
     const fmtFilter = (fmtSelect ? fmtSelect.value : 'all').toLowerCase();
+    const fmtTokens = fmtFilter === 'all'
+        ? []
+        : fmtFilter.split(',').map(s => s.trim().replace(/^\./, '')).filter(Boolean);
     const filtered = results
         .map((b, origIdx) => ({ b, origIdx }))
         .filter(({ b }) => {
-            if (fmtFilter === 'all') return true;
+            if (fmtTokens.length === 0) return true;
             const fmt = String(b.format || '').toLowerCase();
-            if (fmtFilter === 'cbz') return fmt === 'cbz' || fmt === 'cbr';
-            return fmt === fmtFilter;
+            return fmtTokens.includes(fmt);
         });
+
+    const fmtDisplay = fmtFilter === 'all'
+        ? ''
+        : fmtFilter.split(',').map(s => s.trim().replace(/^\./, '').toUpperCase()).filter(Boolean).join(' / ');
 
     if (bookSearchCount) {
         const q = window._lastBookSearchQuery || '';
+        const unit = results.length === 1 ? 'bog' : 'bøger';
         if (fmtFilter === 'all') {
-            bookSearchCount.textContent = `Fundet ${results.length} ${results.length === 1 ? 'bog' : 'bøger'} for "${q}"`;
+            bookSearchCount.textContent = `Fundet ${results.length} ${unit} for "${q}"`;
+        } else if (filtered.length === results.length) {
+            bookSearchCount.textContent = `Fundet ${results.length} ${unit} (${fmtDisplay}) for "${q}"`;
         } else {
-            bookSearchCount.textContent = `Viser ${filtered.length} af ${results.length} resultater (${fmtFilter.toUpperCase()}) for "${q}"`;
+            bookSearchCount.textContent = `Viser ${filtered.length} af ${results.length} resultater (${fmtDisplay}) for "${q}"`;
         }
     }
     if (bookSearchLatency && window._lastBookSearchLatency !== null) {
-        bookSearchLatency.textContent = `⚡ ${window._lastBookSearchLatency} ms`;
+        const srcList = Array.isArray(window._lastBookSearchSourcesUsed) && window._lastBookSearchSourcesUsed.length
+            ? ` · ${window._lastBookSearchSourcesUsed.map(s => (_BOOK_SOURCE_BADGES[s] && _BOOK_SOURCE_BADGES[s].label) || s).join(', ')}`
+            : '';
+        bookSearchLatency.textContent = `⚡ ${window._lastBookSearchLatency} ms${srcList}`;
     }
 
     if (filtered.length === 0) {
-        bookSearchResultsList.innerHTML = results.length === 0
-            ? '<div class="p-4 text-center text-slate-500 italic">Ingen bøger fundet for denne søgning.</div>'
-            : `<div class="p-4 text-center text-slate-500 italic">Ingen ${escapeHtml(fmtFilter.toUpperCase())}-resultater fundet for denne søgning. Prøv "Alle formater".</div>`;
-        return;
-    }
-
-    bookSearchResultsList.innerHTML = filtered.map(({ b, origIdx }) => {
+        const activeFilters = _getActiveSearchFilterLabels();
+        const statusMap = window._lastBookSearchSourceStatus || {};
+        const statusHints = Object.entries(statusMap)
+            .filter(([, st]) => st && st !== 'ok' && st !== 'empty')
+            .map(([src, st]) => {
+                const label = (_BOOK_SOURCE_BADGES[src] && _BOOK_SOURCE_BADGES[src].label) || src;
+                return `${label}: ${_SOURCE_STATUS_LABELS[st] || st}`;
+            });
+        const filterNote = activeFilters.length
+            ? `<div class="text-[11px] text-amber-300/90 mt-1">Aktive filtre: ${escapeHtml(activeFilters.join(' · '))}</div>`
+            : '';
+        const statusNote = statusHints.length
+            ? `<div class="text-[11px] text-slate-500 mt-1">${escapeHtml(statusHints.join(' · '))}</div>`
+            : '';
+        const resetCta = activeFilters.length
+            ? '<button type="button" data-action="reset-filters-search" class="mt-2.5 px-3 py-1 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30 rounded-lg text-[11px] font-medium cursor-pointer">✕ Nulstil filtre og søg igen</button>'
+            : '';
+        const baseMsg = results.length === 0
+            ? 'Ingen bøger fundet for denne søgning.'
+            : `Ingen ${escapeHtml(fmtDisplay)}-resultater fundet for denne søgning.`;
+        bookSearchResultsList.innerHTML = `<div class="p-5 text-center text-slate-400">${baseMsg}${filterNote}${statusNote}${resetCta}</div>`;
+    } else {
+        bookSearchResultsList.innerHTML = filtered.map(({ b, origIdx }) => {
         const safeDlPage = safeHttpUrl(b.download_page);
         const pagesTxt = _formatBookPagesText(b.pages, b.pages_estimated);
         const inArchive = b.md5 && window._archivedBookMd5s && window._archivedBookMd5s.has(String(b.md5).toLowerCase());
@@ -234,6 +381,11 @@ window.renderBookSearchResults = function () {
                 : '');
         const pdfBtn = (b.md5 && isEpubHit)
             ? `<button type="button" data-action="queue-download-pdf" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded text-[11px] font-medium transition-colors cursor-pointer flex items-center gap-1" title="Hent bogen og konvertér direkte til Kindle-optimeret PDF i baggrunden"><span>📄</span><span>Hent som PDF</span></button>`
+            : '';
+        const srcKey = String(b.source || '').toLowerCase();
+        const srcMeta = _BOOK_SOURCE_BADGES[srcKey];
+        const srcBadge = srcMeta
+            ? `<span class="px-1.5 py-0.5 rounded font-mono text-[10px] border ${srcMeta.cls}">${escapeHtml(srcMeta.label)}</span>`
             : '';
         return `
         <div class="p-3.5 hover:bg-slate-800/50 transition-colors">
@@ -253,6 +405,7 @@ window.renderBookSearchResults = function () {
                     </div>
                 </div>
                 <div class="flex items-center gap-2 self-start sm:self-center shrink-0">
+                    ${srcBadge}
                     <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${b.format === 'epub' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}">${escapeHtml((b.format || 'epub').toUpperCase())}</span>
                     <button type="button" data-action="book-details" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded text-[11px] font-medium transition-colors cursor-pointer">Detaljer</button>
                     ${actionBtn}
@@ -264,6 +417,7 @@ window.renderBookSearchResults = function () {
         </div>
     `;
     }).join('');
+    }
 
     if (bookSearchResultsBox) bookSearchResultsBox.classList.remove('hidden');
 
@@ -273,6 +427,10 @@ window.renderBookSearchResults = function () {
             const btn = ev.target.closest('button[data-action]');
             if (!btn) return;
             const action = btn.dataset.action;
+            if (action === 'reset-filters-search') {
+                resetBookSearchFilters(true);
+                return;
+            }
             const idx = Number(btn.dataset.bookIdx);
             if (!Number.isInteger(idx)) return;
             if (action === 'book-details') {
@@ -303,11 +461,15 @@ window.runBookSearch = async function (query) {
     const category = categorySelect ? categorySelect.value : 'all_books';
     const langSelect = document.getElementById('book-search-language');
     const lang = langSelect ? langSelect.value : 'all';
+    const sourceSelect = document.getElementById('book-search-source');
+    const source = sourceSelect ? sourceSelect.value : 'all';
+    const fmtSelect = document.getElementById('book-search-format');
+    const fmtVal = fmtSelect ? fmtSelect.value : 'all';
 
     if (bookSearchResultsBox) bookSearchResultsBox.classList.remove('hidden');
     if (bookSearchCount) bookSearchCount.textContent = `Søger efter "${query}"...`;
     if (bookSearchLatency) bookSearchLatency.textContent = '';
-    if (bookSearchResultsList) bookSearchResultsList.innerHTML = '<div class="p-4 text-center text-slate-400 italic">Søger over aktive spejle (Libgen / Anna)...</div>';
+    if (bookSearchResultsList) bookSearchResultsList.innerHTML = '<div class="p-4 text-center text-slate-400 italic">Søger over aktive kilder (LibGen / WeLib / Gutenberg / Archive / Anna)...</div>';
     if (bookSearchSubmitBtn) bookSearchSubmitBtn.disabled = true;
 
     const t0 = performance.now();
@@ -315,6 +477,12 @@ window.runBookSearch = async function (query) {
         let searchUrl = `/api/v1/store/search?q=${encodeURIComponent(query.trim())}&category=${encodeURIComponent(category)}`;
         if (lang && lang !== 'all') {
             searchUrl += `&lang=${encodeURIComponent(lang)}`;
+        }
+        if (source && source !== 'all') {
+            searchUrl += `&source=${encodeURIComponent(source)}`;
+        }
+        if (fmtVal && fmtVal !== 'all') {
+            searchUrl += `&ext=${encodeURIComponent(fmtVal)}`;
         }
         const res = await fetch(searchUrl);
         if (!res.ok) throw new Error('Søgning fejlede på serveren');
@@ -325,6 +493,8 @@ window.runBookSearch = async function (query) {
         window._lastBookSearchResults = results;
         window._lastBookSearchQuery = data.query || query.trim();
         window._lastBookSearchLatency = latency;
+        window._lastBookSearchSourcesUsed = Array.isArray(data.sources_used) ? data.sources_used : [];
+        window._lastBookSearchSourceStatus = (data.source_status && typeof data.source_status === 'object') ? data.source_status : {};
         window.renderBookSearchResults();
     } catch (err) {
         if (bookSearchCount) bookSearchCount.textContent = 'Fejl under søgning';
@@ -353,10 +523,168 @@ function updateOpdsUrl() {
     }
 }
 
-async function loadBooksArchive() {
+window._archivedBooksList = window._archivedBooksList || [];
+window._archivePage = 1;
+const _ARCHIVE_PAGE_SIZE = 25;
+
+window.renderBooksArchive = function () {
     const booksTbody = document.getElementById('books-tbody');
     const booksCountBadge = document.getElementById('books-count-badge');
     const booksStorageStat = document.getElementById('books-storage-stat');
+    const paginationEl = document.getElementById('archive-pagination');
+    const pageRangeEl = document.getElementById('archive-page-range');
+    const pageLabelEl = document.getElementById('archive-page-label');
+    const prevBtn = document.getElementById('archive-prev-page-btn');
+    const nextBtn = document.getElementById('archive-next-page-btn');
+    const filterInput = document.getElementById('archive-filter-input');
+    const fmtSelect = document.getElementById('archive-format-filter');
+    const sortSelect = document.getElementById('archive-sort-select');
+    if (!booksTbody) return;
+
+    const allBooks = Array.isArray(window._archivedBooksList) ? window._archivedBooksList : [];
+    const totalBytes = allBooks.reduce((sum, b) => sum + (b.size_bytes || 0), 0);
+    const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
+    if (booksStorageStat) booksStorageStat.textContent = allBooks.length ? `Samlet størrelse: ${totalMb} MB` : '';
+
+    if (allBooks.length === 0) {
+        booksTbody.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-slate-500 italic">Ingen bøger i arkivet endnu. Hent en bog via Anna Fetch på din e-bogslæser eller søgefeltet ovenfor!</td></tr>';
+        if (booksCountBadge) booksCountBadge.textContent = '0 bøger';
+        if (paginationEl) paginationEl.classList.add('hidden');
+        return;
+    }
+
+    const q = (filterInput ? filterInput.value : '').trim().toLowerCase();
+    const fmtFilter = (fmtSelect ? fmtSelect.value : 'all').toLowerCase();
+    const sortMode = sortSelect ? sortSelect.value : 'newest';
+
+    let filtered = allBooks.filter(b => {
+        if (fmtFilter !== 'all' && String(b.format || 'epub').toLowerCase() !== fmtFilter) {
+            return false;
+        }
+        if (q) {
+            const hay = `${b.title || ''} ${b.author || ''} ${b.filename || ''} ${b.format || ''}`.toLowerCase();
+            return q.split(/\s+/).every(tok => hay.includes(tok));
+        }
+        return true;
+    });
+
+    if (sortMode === 'title') {
+        filtered = [...filtered].sort((a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'da'));
+    } else if (sortMode === 'author') {
+        filtered = [...filtered].sort((a, b) => {
+            const cmp = String(a.author || '').localeCompare(String(b.author || ''), 'da');
+            return cmp !== 0 ? cmp : String(a.title || '').localeCompare(String(b.title || ''), 'da');
+        });
+    } else if (sortMode === 'size_desc') {
+        filtered = [...filtered].sort((a, b) => (b.size_bytes || 0) - (a.size_bytes || 0));
+    }
+
+    if (booksCountBadge) {
+        const unit = allBooks.length === 1 ? 'bog' : 'bøger';
+        if (filtered.length === allBooks.length) {
+            booksCountBadge.textContent = `${allBooks.length} ${unit}`;
+        } else {
+            booksCountBadge.textContent = `Viser ${filtered.length} af ${allBooks.length} ${unit}`;
+        }
+    }
+
+    if (filtered.length === 0) {
+        booksTbody.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-slate-500 italic">Ingen bøger matcher dit filter i arkivet.</td></tr>';
+        if (paginationEl) paginationEl.classList.add('hidden');
+        return;
+    }
+
+    const totalPages = Math.max(1, Math.ceil(filtered.length / _ARCHIVE_PAGE_SIZE));
+    window._archivePage = Math.max(1, Math.min(totalPages, window._archivePage || 1));
+    const startIdx = (window._archivePage - 1) * _ARCHIVE_PAGE_SIZE;
+    const pageItems = filtered.slice(startIdx, startIdx + _ARCHIVE_PAGE_SIZE);
+
+    if (paginationEl) {
+        paginationEl.classList.toggle('hidden', filtered.length <= _ARCHIVE_PAGE_SIZE);
+        if (pageRangeEl) pageRangeEl.textContent = `Viser ${startIdx + 1}–${startIdx + pageItems.length} af ${filtered.length}`;
+        if (pageLabelEl) pageLabelEl.textContent = `Side ${window._archivePage} af ${totalPages}`;
+        if (prevBtn) prevBtn.disabled = window._archivePage <= 1;
+        if (nextBtn) nextBtn.disabled = window._archivePage >= totalPages;
+    }
+
+    booksTbody.innerHTML = pageItems.map(b => {
+        const sizeStr = b.size_bytes ? (b.size_bytes > 1024 * 1024 ? `${(b.size_bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.round(b.size_bytes / 1024)} KB`) : '-';
+        const fmt = (b.format || 'epub').toUpperCase();
+
+        let dateStr = '-';
+        if (b.downloaded_at) {
+            try {
+                const d = new Date(b.downloaded_at);
+                dateStr = d.toLocaleDateString('da-DK', { day: '2-digit', month: 'short', year: 'numeric' });
+            } catch (e) {
+                dateStr = b.downloaded_at;
+            }
+        }
+
+        const coverSrc = `/api/books/${encodeURIComponent(String(b.md5 || ''))}/cover`;
+        return `
+            <tr class="hover:bg-slate-900/40 transition-colors">
+                <td class="py-3 px-4">
+                    <div class="flex items-center gap-3">
+                        <div class="w-9 h-12 rounded-md border border-slate-700/80 bg-slate-900 overflow-hidden shrink-0 flex items-center justify-center">
+                            <img src="${escapeHtml(coverSrc)}" alt="" loading="lazy"
+                                onerror="this.style.display='none'; if(this.nextElementSibling) this.nextElementSibling.classList.remove('hidden');"
+                                class="w-full h-full object-cover">
+                            <span class="hidden text-slate-600 text-sm select-none">📖</span>
+                        </div>
+                        <div class="min-w-0">
+                            <div class="font-bold text-white">${escapeHtml(b.title)}</div>
+                            <div class="text-[11px] text-slate-400">${escapeHtml(b.author)}</div>
+                        </div>
+                    </div>
+                </td>
+                <td class="py-3 px-4 font-mono text-[11px] text-amber-300/90 break-all max-w-xs">
+                    ${escapeHtml(b.filename)}
+                </td>
+                <td class="py-3 px-4">
+                    <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${fmt === 'EPUB' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : (fmt === 'PDF' ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30' : (fmt === 'CBZ' ? 'bg-violet-500/15 text-violet-300 border border-violet-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'))}">${escapeHtml(fmt)}</span>${b.is_fixed_layout ? '<span class="ml-1 px-1.5 py-0.5 rounded font-mono text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40" title="Fixed-Layout EPUB">FXL</span>' : ''}
+                </td>
+                <td class="py-3 px-4 text-slate-300 font-mono text-[11px]">${escapeHtml(sizeStr)}</td>
+                <td class="py-3 px-4 text-slate-400 text-[11px]">${escapeHtml(dateStr)}</td>
+                <td class="py-3 px-4 text-right">
+                    <div class="flex items-center justify-end gap-2">
+                        ${fmt === 'EPUB' ? `<button type="button" data-action="convert" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" data-fxl="${b.is_fixed_layout ? '1' : '0'}" class="px-2.5 py-1 ${b.is_fixed_layout ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40' : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'} rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95 cursor-pointer" title="Konvertér til PDF eller CBZ"><span>🖼️</span><span>Konvertér</span></button>` : ''}
+                        ${fmt === 'EPUB' ? `<button type="button" data-action="librarian" data-md5="${escapeHtml(b.md5)}" class="px-2.5 py-1 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95 cursor-pointer" title="Udtræk EPUB-metadata til Goodreads Librarian"><span>📚</span><span>Librarian</span></button>` : ''}
+                        <a href="/opds/download/${encodeURIComponent(String(b.md5 || ''))}" class="px-2.5 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95" title="Hent fil">
+                            <span>⬇</span> <span>Hent</span>
+                        </a>
+                        <button type="button" data-action="delete-book" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" class="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 hover:border-red-500/30 rounded-lg text-[11px] font-medium transition-colors active:scale-95 cursor-pointer" title="Slet fra arkiv">
+                            <span>🗑️</span>
+                        </button>
+                    </div>
+                </td>
+            </tr>
+        `;
+    }).join('');
+    if (!booksTbody.dataset.bound) {
+        booksTbody.dataset.bound = '1';
+        booksTbody.addEventListener('click', (ev) => {
+            const btn = ev.target.closest('button[data-action]');
+            if (!btn) return;
+            const action = btn.dataset.action;
+            if (action === 'librarian') {
+                window.showLibrarianMetadata(btn.dataset.md5 || '');
+            } else if (action === 'convert') {
+                window.openBookConvertModal(
+                    btn.dataset.md5 || '',
+                    btn.dataset.title || '',
+                    btn.dataset.fxl === '1'
+                );
+            } else if (action === 'delete-book') {
+                window.deleteArchivedBook(btn.dataset.md5 || '', btn.dataset.title || '');
+            }
+        });
+    }
+};
+
+async function loadBooksArchive() {
+    const booksTbody = document.getElementById('books-tbody');
+    const booksCountBadge = document.getElementById('books-count-badge');
     if (!booksTbody) return;
 
     try {
@@ -368,101 +696,16 @@ async function loadBooksArchive() {
         }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const books = await res.json();
+        window._archivedBooksList = Array.isArray(books) ? books : [];
         window._archivedBookMd5s = new Set(
-            (Array.isArray(books) ? books : [])
+            window._archivedBooksList
                 .map(b => String(b.md5 || '').toLowerCase())
                 .filter(Boolean)
         );
         if (Array.isArray(window._lastBookSearchResults) && window._lastBookSearchResults.length > 0) {
             window.renderBookSearchResults();
         }
-
-        if (!Array.isArray(books) || books.length === 0) {
-            booksTbody.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-slate-500 italic">Ingen bøger i arkivet endnu. Hent en bog via Anna Fetch på din e-bogslæser eller søgefeltet ovenfor!</td></tr>';
-            if (booksCountBadge) booksCountBadge.textContent = '0 bøger';
-            if (booksStorageStat) booksStorageStat.textContent = '';
-            return;
-        }
-
-        if (booksCountBadge) booksCountBadge.textContent = `${books.length} ${books.length === 1 ? 'bog' : 'bøger'}`;
-
-        const totalBytes = books.reduce((sum, b) => sum + (b.size_bytes || 0), 0);
-        const totalMb = (totalBytes / (1024 * 1024)).toFixed(1);
-        if (booksStorageStat) booksStorageStat.textContent = `Samlet størrelse: ${totalMb} MB`;
-
-        booksTbody.innerHTML = books.map(b => {
-            const sizeStr = b.size_bytes ? (b.size_bytes > 1024 * 1024 ? `${(b.size_bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.round(b.size_bytes / 1024)} KB`) : '-';
-            const fmt = (b.format || 'epub').toUpperCase();
-
-            let dateStr = '-';
-            if (b.downloaded_at) {
-                try {
-                    const d = new Date(b.downloaded_at);
-                    dateStr = d.toLocaleDateString('da-DK', { day: '2-digit', month: 'short', year: 'numeric' });
-                } catch (e) {
-                    dateStr = b.downloaded_at;
-                }
-            }
-
-            const coverSrc = `/api/books/${encodeURIComponent(String(b.md5 || ''))}/cover`;
-            return `
-                <tr class="hover:bg-slate-900/40 transition-colors">
-                    <td class="py-3 px-4">
-                        <div class="flex items-center gap-3">
-                            <div class="w-9 h-12 rounded-md border border-slate-700/80 bg-slate-900 overflow-hidden shrink-0 flex items-center justify-center">
-                                <img src="${escapeHtml(coverSrc)}" alt="" loading="lazy"
-                                    onerror="this.style.display='none'; if(this.nextElementSibling) this.nextElementSibling.classList.remove('hidden');"
-                                    class="w-full h-full object-cover">
-                                <span class="hidden text-slate-600 text-sm select-none">📖</span>
-                            </div>
-                            <div class="min-w-0">
-                                <div class="font-bold text-white">${escapeHtml(b.title)}</div>
-                                <div class="text-[11px] text-slate-400">${escapeHtml(b.author)}</div>
-                            </div>
-                        </div>
-                    </td>
-                    <td class="py-3 px-4 font-mono text-[11px] text-amber-300/90 break-all max-w-xs">
-                        ${escapeHtml(b.filename)}
-                    </td>
-                    <td class="py-3 px-4">
-                        <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${fmt === 'EPUB' ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : (fmt === 'PDF' ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30' : (fmt === 'CBZ' ? 'bg-violet-500/15 text-violet-300 border border-violet-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'))}">${escapeHtml(fmt)}</span>${b.is_fixed_layout ? '<span class="ml-1 px-1.5 py-0.5 rounded font-mono text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40" title="Fixed-Layout EPUB">FXL</span>' : ''}
-                    </td>
-                    <td class="py-3 px-4 text-slate-300 font-mono text-[11px]">${escapeHtml(sizeStr)}</td>
-                    <td class="py-3 px-4 text-slate-400 text-[11px]">${escapeHtml(dateStr)}</td>
-                    <td class="py-3 px-4 text-right">
-                        <div class="flex items-center justify-end gap-2">
-                            ${fmt === 'EPUB' ? `<button type="button" data-action="convert" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" data-fxl="${b.is_fixed_layout ? '1' : '0'}" class="px-2.5 py-1 ${b.is_fixed_layout ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40' : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700'} rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95 cursor-pointer" title="Konvertér til PDF eller CBZ"><span>🖼️</span><span>Konvertér</span></button>` : ''}
-                            ${fmt === 'EPUB' ? `<button type="button" data-action="librarian" data-md5="${escapeHtml(b.md5)}" class="px-2.5 py-1 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95 cursor-pointer" title="Udtræk EPUB-metadata til Goodreads Librarian"><span>📚</span><span>Librarian</span></button>` : ''}
-                            <a href="/opds/download/${encodeURIComponent(String(b.md5 || ''))}" class="px-2.5 py-1 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1 active:scale-95" title="Hent fil">
-                                <span>⬇</span> <span>Hent</span>
-                            </a>
-                            <button type="button" data-action="delete-book" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" class="px-2.5 py-1 bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-300 border border-slate-700 hover:border-red-500/30 rounded-lg text-[11px] font-medium transition-colors active:scale-95 cursor-pointer" title="Slet fra arkiv">
-                                <span>🗑️</span>
-                            </button>
-                        </div>
-                    </td>
-                </tr>
-            `;
-        }).join('');
-        if (!booksTbody.dataset.bound) {
-            booksTbody.dataset.bound = '1';
-            booksTbody.addEventListener('click', (ev) => {
-                const btn = ev.target.closest('button[data-action]');
-                if (!btn) return;
-                const action = btn.dataset.action;
-                if (action === 'librarian') {
-                    window.showLibrarianMetadata(btn.dataset.md5 || '');
-                } else if (action === 'convert') {
-                    window.openBookConvertModal(
-                        btn.dataset.md5 || '',
-                        btn.dataset.title || '',
-                        btn.dataset.fxl === '1'
-                    );
-                } else if (action === 'delete-book') {
-                    window.deleteArchivedBook(btn.dataset.md5 || '', btn.dataset.title || '');
-                }
-            });
-        }
+        window.renderBooksArchive();
     } catch (err) {
         console.error("Fejl ved hentning af bøger:", err);
         booksTbody.innerHTML = `<tr><td colspan="6" class="py-6 text-center text-red-400">Kunne ikke hente bogarkiv: ${escapeHtml(err.message)}</td></tr>`;
@@ -503,6 +746,44 @@ function initStore() {
         refreshBooksBtn.addEventListener('click', () => loadBooksArchive());
     }
 
+    const archiveFilterInput = document.getElementById('archive-filter-input');
+    const archiveFmtFilter = document.getElementById('archive-format-filter');
+    const archiveSortSelect = document.getElementById('archive-sort-select');
+    const archivePrevBtn = document.getElementById('archive-prev-page-btn');
+    const archiveNextBtn = document.getElementById('archive-next-page-btn');
+    if (archiveFilterInput) {
+        archiveFilterInput.addEventListener('input', () => {
+            window._archivePage = 1;
+            window.renderBooksArchive();
+        });
+    }
+    if (archiveFmtFilter) {
+        archiveFmtFilter.addEventListener('change', () => {
+            window._archivePage = 1;
+            window.renderBooksArchive();
+        });
+    }
+    if (archiveSortSelect) {
+        archiveSortSelect.addEventListener('change', () => {
+            window._archivePage = 1;
+            window.renderBooksArchive();
+        });
+    }
+    if (archivePrevBtn) {
+        archivePrevBtn.addEventListener('click', () => {
+            if ((window._archivePage || 1) > 1) {
+                window._archivePage -= 1;
+                window.renderBooksArchive();
+            }
+        });
+    }
+    if (archiveNextBtn) {
+        archiveNextBtn.addEventListener('click', () => {
+            window._archivePage = (window._archivePage || 1) + 1;
+            window.renderBooksArchive();
+        });
+    }
+
     if (normalizeBooksBtn) {
         normalizeBooksBtn.addEventListener('click', async () => {
             const origHtml = normalizeBooksBtn.innerHTML;
@@ -538,25 +819,34 @@ function initStore() {
     const searchLangSelect = document.getElementById('book-search-language');
     const searchCatSelect = document.getElementById('book-search-category');
     const searchFmtSelect = document.getElementById('book-search-format');
-    try {
-        if (searchLangSelect) {
-            const savedLang = localStorage.getItem('ordpresse_search_lang');
-            if (savedLang) searchLangSelect.value = savedLang;
-            searchLangSelect.addEventListener('change', () => {
-                try { localStorage.setItem('ordpresse_search_lang', searchLangSelect.value); } catch (e) { }
-            });
-        }
-        if (searchCatSelect) {
-            const savedCat = localStorage.getItem('ordpresse_search_cat');
-            if (savedCat) searchCatSelect.value = savedCat;
-            searchCatSelect.addEventListener('change', () => {
-                try { localStorage.setItem('ordpresse_search_cat', searchCatSelect.value); } catch (e) { }
-            });
-        }
-    } catch (e) { }
-    if (searchFmtSelect) {
-        searchFmtSelect.addEventListener('change', () => window.renderBookSearchResults());
+    const searchSourceSelect = document.getElementById('book-search-source');
+    const resetFiltersBtn = document.getElementById('book-search-reset-filters-btn');
+    const filterBindings = [
+        { el: searchLangSelect, storageKey: 'ordpresse_search_lang' },
+        { el: searchCatSelect, storageKey: 'ordpresse_search_cat' },
+        { el: searchFmtSelect, storageKey: 'ordpresse_search_fmt' },
+        { el: searchSourceSelect, storageKey: 'ordpresse_search_source' },
+    ];
+    filterBindings.forEach(({ el, storageKey }) => {
+        if (!el) return;
+        try {
+            const saved = localStorage.getItem(storageKey);
+            if (saved) el.value = saved;
+        } catch (e) { }
+        el.addEventListener('change', () => {
+            try { localStorage.setItem(storageKey, el.value); } catch (e) { }
+            updateResetFiltersButton();
+            if (bookSearchInput && bookSearchInput.value && bookSearchInput.value.trim()) {
+                runBookSearch(bookSearchInput.value);
+            } else {
+                window.renderBookSearchResults();
+            }
+        });
+    });
+    if (resetFiltersBtn) {
+        resetFiltersBtn.addEventListener('click', () => resetBookSearchFilters(true));
     }
+    updateResetFiltersButton();
 
     document.querySelectorAll('input[name="opds-host-mode"]').forEach(r => {
         r.addEventListener('change', updateOpdsUrl);
@@ -632,7 +922,6 @@ function initStore() {
     loadStoreMirrors();
     loadBooksArchive();
     pollBookJobs();
-    loadBooksArchive();
     loadSavedArticles();
     loadUdklipData();
     loadGoodreadsStatus();

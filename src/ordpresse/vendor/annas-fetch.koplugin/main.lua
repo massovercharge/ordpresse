@@ -105,14 +105,35 @@ function Annas:performSearch(query)
         end
 
         if type(res) ~= "table" or #res == 0 then
-            Ui.showInfoMessage(T("No results found for \"") .. query .. "\".")
+            local filter_parts = {}
+            local cat = Config.getSearchCategory and Config.getSearchCategory() or "all_books"
+            if cat and cat ~= "all_books" then
+                table.insert(filter_parts, (Config.getSearchCategoryName and Config.getSearchCategoryName()) or cat)
+            end
+            local src = Config.getSearchSource and Config.getSearchSource() or "all"
+            if src and src ~= "all" then
+                table.insert(filter_parts, (Config.getSearchSourceName and Config.getSearchSourceName()) or src)
+            end
+            local langs = Config.getSearchLanguages and Config.getSearchLanguages() or {}
+            if type(langs) == "table" and #langs > 0 then
+                table.insert(filter_parts, table.concat(langs, ", "))
+            end
+            local exts = Config.getSearchExtensions and Config.getSearchExtensions() or {}
+            if type(exts) == "table" and #exts > 0 then
+                table.insert(filter_parts, table.concat(exts, ", "))
+            end
+            local msg = T("No results found for \"") .. query .. "\"."
+            if #filter_parts > 0 then
+                msg = msg .. "\n" .. T("Active filters") .. ": " .. table.concat(filter_parts, " \u{00B7} ")
+            end
+            Ui.showInfoMessage(msg)
             return
         end
 
         logger.info(string.format("Annas:performSearch - Fetch successful. Results: %d", #res))
         self.current_search_query = query
         self.current_search_api_page_loaded = 1
-        self.has_more_api_results = true
+        self.has_more_api_results = false
         self.all_search_results_data = res
 
         UIManager:nextTick(function()

@@ -330,19 +330,15 @@ def api_get_book_librarian_metadata(md5: str, request: Request):
     return extract_full_epub_librarian_metadata(book_path.read_bytes(), fallback_filename=match["filename"])
 
 
-@router.get("/api/books/{md5}/cover")
-async def api_get_book_cover(md5: str, request: Request):
-    """Serve normalized JPEG cover for an archived book (EPUB embedded first, then ISBN/metadata fallback)."""
-    db = Database()
-    _authorize_books_request(request, db, "Log venligst ind for at se bogforsider.")
-
+async def load_or_fetch_book_cover_jpeg(md5: str, db: Database) -> Optional[bytes]:
+    """Load cached JPEG cover for an archived book, or extract from EPUB / fetch fallback."""
     clean_md5 = md5.strip().lower()
     if not re.match(r"^[0-9a-f]{32}$", clean_md5):
-        raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
+        return None
 
     match = db.get_downloaded_book(clean_md5)
     if not match:
-        raise HTTPException(status_code=404, detail="Bog ikke fundet i arkivet.")
+        return None
 
     cache_dir = _get_cover_cache_dir()
     cache_path = cache_dir / f"book_{clean_md5}.jpg"
@@ -350,26 +346,18 @@ async def api_get_book_cover(md5: str, request: Request):
         if cache_path.is_file():
             st = cache_path.stat()
             if st.st_size > 0 and (time.time() - st.st_mtime) < COVER_CACHE_TTL_SECONDS:
-                return Response(
-                    content=cache_path.read_bytes(),
-                    media_type="image/jpeg",
-                    headers={"Cache-Control": "public, max-age=604800"},
-                )
+                return cache_path.read_bytes()
     except Exception:
         pass
 
-    def _save_and_respond(jpeg_bytes: bytes) -> Response:
+    def _save_cache(jpeg_bytes: bytes) -> bytes:
         tmp_path = cache_dir / f".book_{clean_md5}.{uuid.uuid4().hex[:8]}.tmp"
         try:
             tmp_path.write_bytes(jpeg_bytes)
             os.replace(tmp_path, cache_path)
         except Exception:
             tmp_path.unlink(missing_ok=True)
-        return Response(
-            content=jpeg_bytes,
-            media_type="image/jpeg",
-            headers={"Cache-Control": "public, max-age=604800"},
-        )
+        return jpeg_bytes
 
     books_dir = get_books_dir().resolve()
     safe_name = Path(str(match.get("filename") or "").replace("\\", "/")).name
@@ -382,7 +370,7 @@ async def api_get_book_cover(md5: str, request: Request):
         if embedded:
             jpeg = metadata_enricher._normalize_cover_to_jpeg(embedded)
             if jpeg:
-                return _save_and_respond(jpeg)
+                return _save_cache(jpeg)
         epub_meta = extract_full_epub_librarian_metadata(raw_bytes, fallback_filename=safe_name)
         isbn13 = str(epub_meta.get("isbn13") or "").strip()
 
@@ -394,7 +382,7 @@ async def api_get_book_cover(md5: str, request: Request):
         db=db,
     )
     if jpeg:
-        return _save_and_respond(jpeg)
+        return _save_cache(jpeg)
 
     title = str(match.get("title") or "").strip()
     author = str(match.get("author") or "").strip()
@@ -417,9 +405,32 @@ async def api_get_book_cover(md5: str, request: Request):
                 db=db,
             )
             if jpeg:
-                return _save_and_respond(jpeg)
+                return _save_cache(jpeg)
 
-    raise HTTPException(status_code=404, detail="Ingen forside fundet for bogen.")
+    return None
+
+
+@router.get("/api/books/{md5}/cover")
+async def api_get_book_cover(md5: str, request: Request):
+    """Serve normalized JPEG cover for an archived book (EPUB embedded first, then ISBN/metadata fallback)."""
+    db = Database()
+    _authorize_books_request(request, db, "Log venligst ind for at se bogforsider.")
+
+    clean_md5 = md5.strip().lower()
+    if not re.match(r"^[0-9a-f]{32}$", clean_md5):
+        raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
+
+    if not db.get_downloaded_book(clean_md5):
+        raise HTTPException(status_code=404, detail="Bog ikke fundet i arkivet.")
+
+    jpeg = await load_or_fetch_book_cover_jpeg(clean_md5, db)
+    if not jpeg:
+        raise HTTPException(status_code=404, detail="Ingen forside fundet for bogen.")
+    return Response(
+        content=jpeg,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "public, max-age=604800"},
+    )
 
 
 @router.get("/api/books")

@@ -90,7 +90,25 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
             single_lang = request.query_params.get("lang") or request.query_params.get("language")
             if single_lang:
                 langs = [single_lang]
-        payload = await mirror_prober.search_books(q, category=cat, languages=langs)
+        sources = [
+            s.strip().lower()
+            for s in request.query_params.getlist("source")
+            if s and s.strip().lower() != "all"
+        ]
+        raw_exts = request.query_params.getlist("ext") or request.query_params.getlist("format")
+        exts = [
+            p.strip().lstrip(".").lower()
+            for raw in raw_exts
+            for p in raw.split(",")
+            if p.strip() and p.strip().lower() != "all"
+        ]
+        payload = await mirror_prober.search_books(
+            q,
+            category=cat,
+            languages=langs,
+            sources=sources or None,
+            formats=exts or None,
+        )
         return JSONResponse(content=payload)
     elif action == "annas_enrich":
         md5 = request.query_params.get("md5", "").strip()

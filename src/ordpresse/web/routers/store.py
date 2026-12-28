@@ -44,10 +44,30 @@ async def get_store_mirrors_admin(refresh: bool = False):
 
 
 @router.get("/api/v1/store/search")
-async def search_store_books_admin(q: str = "", category: str = "all_books", lang: Optional[str] = None):
+async def search_store_books_admin(
+    q: str = "",
+    category: str = "all_books",
+    lang: Optional[str] = None,
+    source: Optional[str] = None,
+    ext: Optional[str] = None,
+    format: Optional[str] = None,
+):
     """Test server-assisted book search against active mirrors (LAN-Only, session protected)."""
     languages = [lang] if lang and lang != "all" else None
-    return await mirror_prober.search_books(q, category=category, languages=languages)
+    sources = [source] if source and source != "all" else None
+    raw_ext = ext or format or ""
+    formats = [
+        p.strip().lstrip(".").lower()
+        for p in raw_ext.split(",")
+        if p.strip() and p.strip().lower() != "all"
+    ] or None
+    return await mirror_prober.search_books(
+        q,
+        category=category,
+        languages=languages,
+        sources=sources,
+        formats=formats,
+    )
 
 
 @router.get("/api/v1/store/book-details")
@@ -107,7 +127,7 @@ async def get_store_book_cover_admin(
 def download_annas_fetch_admin():
     """Direct web browser download of curated annas-fetch.koplugin.zip."""
     plugin = get_plugin_by_id("annas-fetch")
-    plugin_version = plugin.version if plugin else "1.2.14-ordpresse"
+    plugin_version = plugin.version if plugin else "1.2.18-ordpresse"
     try:
         zip_bytes = build_annas_fetch_zip()
     except FileNotFoundError as exc:
