@@ -13,7 +13,13 @@ from urllib.parse import quote
 import httpx
 
 from ordpresse.db import Database
-from ordpresse.services.discovery.llm_client import LLMCaller, call_json_llm
+from ordpresse.services.discovery.llm_client import (
+    JSONParseError,
+    LLMCaller,
+    LLMRateLimitError,
+    call_json_llm,
+    extract_partial_json_array_objects,
+)
 from ordpresse.services.discovery.schemas import AuthorProfile, BookProfile
 from ordpresse.services.discovery.store import (
     get_author_profile,
@@ -969,6 +975,125 @@ async def gather_book_raw_context(
             await client.aclose()
 
 
+def _validate_book_profile_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    themes = [str(x).strip() for x in (raw.get("primary_themes") or []) if str(x).strip()][:6]
+    if len(themes) < 2:
+        themes = (themes + ["litteratur", "tema"])[:2]
+    strengths = [str(x).strip() for x in (raw.get("strengths") or []) if str(x).strip()][:4]
+    if not strengths:
+        strengths = ["Solid fortælling og formidling"]
+    criticisms = [str(x).strip() for x in (raw.get("common_criticisms") or []) if str(x).strip()][:4]
+    if not criticisms:
+        criticisms = ["Ikke alle læsere matcher tempo/tone"]
+    validated = BookProfile.model_validate({
+        "primary_driver": str(raw.get("primary_driver") or "plot").strip().lower(),
+        "realism_level": str(raw.get("realism_level") or "contemporary_realistic").strip().lower(),
+        "pacing": str(raw.get("pacing") or "steady").strip().lower(),
+        "prose_style": str(raw.get("prose_style") or "").strip()[:120],
+        "primary_themes": themes,
+        "strengths": strengths,
+        "common_criticisms": criticisms,
+        "summary_of_appeal": str(raw.get("summary_of_appeal") or "").strip()[:350],
+    })
+    return validated.model_dump()
+
+
+async def _profile_batch_in_one_call(
+    db: Database,
+    batch_items: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
+    cfg: dict[str, Any],
+    *,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+    llm_caller: Optional[LLMCaller] = None,
+) -> list[dict[str, Any]]:
+    """Profile up to ~10 books in a single LLM call (huge Free Tier quota saver)."""
+    if not batch_items:
+        return []
+    packages: list[dict[str, Any]] = []
+    for idx, (cand, ctx, meta_updates) in enumerate(batch_items, start=1):
+        packages.append({
+            "index": idx,
+            "title": cand.get("title"),
+            "author": cand.get("author"),
+            "pages": meta_updates.get("pages") or cand.get("pages") or None,
+            "pub_year": meta_updates.get("pub_year") or cand.get("pub_year") or None,
+            "blurb": str(ctx.get("description") or "")[:450],
+            "tags": (ctx.get("tags") or ctx.get("subjects") or [])[:8],
+            "moods": (ctx.get("moods") or [])[:6],
+            "wikipedia_notes": str(ctx.get("wikipedia_extract") or "")[:500],
+            "positive_5star_reviews": (ctx.get("positive_reviews") or [])[:2],
+            "critical_2_3star_reviews": (ctx.get("critical_reviews") or [])[:2],
+        })
+
+    system_prompt = (
+        "Du laver nøgterne, kondenserede bogprofiler for ALLE bøger i listen ud fra metadata, blurb, Wikipedia og anmeldelser.\n"
+        "Returnér KUN et enkelt gyldigt JSON-objekt:\n"
+        "{\n"
+        '  "profiles": [\n'
+        "    {\n"
+        '      "index": 1,\n'
+        '      "primary_driver": "plot|character|ideas_craft|worldbuilding|atmosphere",\n'
+        '      "realism_level": "grounded_historical|contemporary_realistic|hard_speculative|soft_speculative|fantastical",\n'
+        '      "pacing": "slow_burn|steady|fast",\n'
+        '      "prose_style": "kort karakteristik (maks 120 tegn)",\n'
+        '      "primary_themes": ["2-6 temaer"],\n'
+        '      "strengths": ["2-4 konkrete grunde til at læsere elsker bogen"],\n'
+        '      "common_criticisms": ["2-4 typiske grunde til at læsere står af"],\n'
+        '      "summary_of_appeal": "1-2 nøgterne sætninger (maks 350 tegn)"\n'
+        "    }\n"
+        "  ]\n"
+        "}"
+    )
+
+    raw_profiles: list[dict[str, Any]] = []
+    try:
+        raw = await call_json_llm(
+            cfg,
+            system_prompt=system_prompt,
+            user_prompt=json.dumps({"books": packages}, ensure_ascii=False),
+            temperature=0.1,
+            max_tokens=4096,
+            transport=transport,
+            llm_caller=llm_caller,
+        )
+        items = raw.get("profiles")
+        if isinstance(items, list):
+            raw_profiles = [p for p in items if isinstance(p, dict)]
+    except LLMRateLimitError:
+        # Persist gathered raw context before propagating rate-limit fast-fail
+        for cand, ctx, meta_updates in batch_items:
+            update_candidate_context_and_profile(
+                db, int(cand["id"]), raw_context=ctx, profile=None, extra_meta=meta_updates
+            )
+        raise
+    except JSONParseError as exc:
+        raw_profiles = extract_partial_json_array_objects(exc.raw_content, array_key="profiles")
+        logger.warning("Batch BookProfile JSON truncated; salvaged %d/%d items.", len(raw_profiles), len(batch_items))
+    except Exception as exc:
+        logger.warning("Batch BookProfile generation failed (%d books): %r", len(batch_items), exc)
+
+    by_idx: dict[int, dict[str, Any]] = {}
+    for p in raw_profiles:
+        try:
+            idx = int(p.get("index"))
+            by_idx[idx] = _validate_book_profile_dict(p)
+        except Exception:
+            continue
+
+    results: list[dict[str, Any]] = []
+    for idx, (cand, ctx, meta_updates) in enumerate(batch_items, start=1):
+        prof = by_idx.get(idx)
+        updated = update_candidate_context_and_profile(
+            db,
+            int(cand["id"]),
+            raw_context=ctx,
+            profile=prof,
+            extra_meta=meta_updates,
+        )
+        results.append(updated or cand)
+    return results
+
+
 async def ensure_book_profile(
     db: Database,
     candidate: dict[str, Any],
@@ -1029,28 +1154,18 @@ async def ensure_book_profile(
                 transport=transport,
                 llm_caller=llm_caller,
             )
-            themes = [str(x).strip() for x in (raw.get("primary_themes") or []) if str(x).strip()][:6]
-            if len(themes) < 2:
-                themes = (themes + ["litteratur", "tema"])[:2]
-            strengths = [str(x).strip() for x in (raw.get("strengths") or []) if str(x).strip()][:4]
-            if not strengths:
-                strengths = ["Solid fortælling og formidling"]
-            criticisms = [str(x).strip() for x in (raw.get("common_criticisms") or []) if str(x).strip()][:4]
-            if not criticisms:
-                criticisms = ["Ikke alle læsere matcher tempo/tone"]
-            validated = BookProfile.model_validate({
-                "primary_driver": str(raw.get("primary_driver") or "plot").strip().lower(),
-                "realism_level": str(raw.get("realism_level") or "contemporary_realistic").strip().lower(),
-                "pacing": str(raw.get("pacing") or "steady").strip().lower(),
-                "prose_style": str(raw.get("prose_style") or "").strip()[:120],
-                "primary_themes": themes,
-                "strengths": strengths,
-                "common_criticisms": criticisms,
-                "summary_of_appeal": str(raw.get("summary_of_appeal") or "").strip()[:350],
-            })
-            profile_dict = validated.model_dump()
+            profile_dict = _validate_book_profile_dict(raw)
+        except LLMRateLimitError:
+            update_candidate_context_and_profile(
+                db,
+                int(candidate["id"]),
+                raw_context=ctx,
+                profile=None,
+                extra_meta=meta_updates,
+            )
+            raise
         except Exception as exc:
-            logger.warning("BookProfile generation failed for '%s': %s", candidate.get("title"), exc)
+            logger.warning("BookProfile generation failed for '%s': %r", candidate.get("title"), exc)
 
     updated = update_candidate_context_and_profile(
         db,
@@ -1068,11 +1183,12 @@ async def profile_candidates_concurrently(
     cfg: dict[str, Any],
     *,
     concurrency: int = 4,
+    batch_size: int = 10,
     transport: Optional[httpx.AsyncBaseTransport] = None,
     llm_caller: Optional[LLMCaller] = None,
     fetch_external: bool = True,
 ) -> list[dict[str, Any]]:
-    """Profile a list of candidates concurrently with a single shared httpx.AsyncClient."""
+    """Profile candidates concurrently, batching up to batch_size books per LLM call."""
     if not candidates:
         return []
     sem = asyncio.Semaphore(max(1, int(concurrency)))
@@ -1080,19 +1196,63 @@ async def profile_candidates_concurrently(
     if transport is not None:
         kwargs["transport"] = transport
 
-    async with httpx.AsyncClient(**kwargs) as client:
-        async def _one(cand: dict[str, Any]) -> dict[str, Any]:
-            if cand.get("profile"):
-                return cand
-            async with sem:
-                return await ensure_book_profile(
-                    db,
-                    cand,
-                    cfg,
-                    client=client,
-                    transport=transport,
-                    llm_caller=llm_caller,
-                    fetch_external=fetch_external,
-                )
+    llm_ready = llm_caller is not None or bool(str(cfg.get("llm_api_key") or "").strip())
+    use_batch = (llm_caller is None) and llm_ready and batch_size > 1
 
-        return list(await asyncio.gather(*(_one(c) for c in candidates)))
+    async with httpx.AsyncClient(**kwargs) as client:
+        if not use_batch:
+            async def _one(cand: dict[str, Any]) -> dict[str, Any]:
+                if cand.get("profile"):
+                    return cand
+                async with sem:
+                    return await ensure_book_profile(
+                        db,
+                        cand,
+                        cfg,
+                        client=client,
+                        transport=transport,
+                        llm_caller=llm_caller,
+                        fetch_external=fetch_external,
+                    )
+
+            return list(await asyncio.gather(*(_one(c) for c in candidates)))
+
+        # Step 1: gather free external raw context concurrently (0 LLM calls)
+        out_by_id: dict[int, dict[str, Any]] = {}
+        unprofiled_prepared: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+
+        async def _prep(cand: dict[str, Any]) -> Optional[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]:
+            if cand.get("profile"):
+                out_by_id[int(cand["id"])] = cand
+                return None
+            ctx = dict(cand.get("raw_context") or {})
+            meta_updates: dict[str, Any] = {}
+            if fetch_external and not (ctx.get("description") or ctx.get("wikipedia_extract") or ctx.get("positive_reviews")):
+                async with sem:
+                    ctx, meta_updates = await gather_book_raw_context(
+                        cand, cfg, client=client, transport=transport
+                    )
+            return (cand, ctx, meta_updates)
+
+        prepped = await asyncio.gather(*(_prep(c) for c in candidates))
+        for item in prepped:
+            if item is not None:
+                unprofiled_prepared.append(item)
+
+        # Step 2: batch LLM profiling (up to batch_size books per call) with immediate 429 fast-fail
+        if len(unprofiled_prepared) == 1:
+            cand, _ctx, _meta = unprofiled_prepared[0]
+            res = await ensure_book_profile(
+                db, cand, cfg, client=client, transport=transport, llm_caller=None, fetch_external=False
+            )
+            out_by_id[int(cand["id"])] = res
+        else:
+            for start in range(0, len(unprofiled_prepared), batch_size):
+                chunk = unprofiled_prepared[start : start + batch_size]
+                batch_res = await _profile_batch_in_one_call(
+                    db, chunk, cfg, transport=transport, llm_caller=None
+                )
+                for updated in batch_res:
+                    out_by_id[int(updated["id"])] = updated
+
+        return [out_by_id.get(int(c["id"]), c) for c in candidates]

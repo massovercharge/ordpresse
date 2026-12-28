@@ -16,6 +16,7 @@ from starlette.testclient import TestClient
 from ordpresse import config as ordpresse_config
 from ordpresse.db import Database
 from ordpresse.services.discovery.enrichment import (
+    _profile_batch_in_one_call,
     add_hardcover_want_to_read,
     ensure_author_profile,
     ensure_book_profile,
@@ -23,7 +24,12 @@ from ordpresse.services.discovery.enrichment import (
     verify_book_candidate_externally,
 )
 from ordpresse.services.discovery.hunts import run_book_hunt
-from ordpresse.services.discovery.llm_client import extract_partial_json_array_objects, parse_json_object
+from ordpresse.services.discovery.llm_client import (
+    LLMRateLimitError,
+    call_json_llm,
+    extract_partial_json_array_objects,
+    parse_json_object,
+)
 from ordpresse.services.discovery.pipeline import (
     generate_llm_seed_candidates,
     rerank_batches_blind,
@@ -1702,6 +1708,127 @@ def test_cross_source_dedup_goodreads_csv_and_hardcover(tmp_path, monkeypatch):
     )
     import_goodreads_csv(db, csv_v2)
     assert db.list_goodreads_want_to_read() == []
+
+
+def test_llm_429_fast_fail_no_retry(tmp_path, monkeypatch):
+    """HTTP 429 must immediately raise LLMRateLimitError without retrying."""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(429, text='{"error":{"code":429,"message":"Quota exceeded"}}')
+
+    cfg = {
+        "llm_api_base_url": "https://api.example.com/v1",
+        "llm_api_key": "test-key",
+        "llm_model": "gemini-flash-latest",
+    }
+    with pytest.raises(LLMRateLimitError):
+        asyncio.run(
+            call_json_llm(
+                cfg,
+                system_prompt="Return JSON",
+                user_prompt="Hello",
+                retries=3,
+                transport=httpx.MockTransport(handler),
+            )
+        )
+    assert calls["n"] == 1
+
+
+def test_batch_book_profiling_uses_single_llm_call(tmp_path, monkeypatch):
+    """_profile_batch_in_one_call profiles 3 books in 1 LLM call and saves all 3 profiles."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    c1 = upsert_book_candidate(db, {"title": "Book One", "author": "Author 1", "source": "cf"})
+    c2 = upsert_book_candidate(db, {"title": "Book Two", "author": "Author 2", "source": "cf"})
+    c3 = upsert_book_candidate(db, {"title": "Book Three", "author": "Author 3", "source": "cf"})
+    calls = {"n": 0}
+
+    async def fake_batch_llm(system_prompt, user_prompt, **kwargs):
+        calls["n"] += 1
+        return {
+            "profiles": [
+                {
+                    "index": i,
+                    "primary_driver": "ideas_craft",
+                    "realism_level": "grounded_historical",
+                    "pacing": "steady",
+                    "prose_style": f"Stil {i}",
+                    "primary_themes": ["historie", "håndværk"],
+                    "strengths": ["stærk"],
+                    "common_criticisms": ["langsom"],
+                    "summary_of_appeal": f"God bog {i}",
+                }
+                for i in (1, 2, 3)
+            ]
+        }
+
+    batch_items = [(c1, {}, {}), (c2, {}, {}), (c3, {}, {})]
+    out = asyncio.run(
+        _profile_batch_in_one_call(db, batch_items, {"llm_api_key": "k"}, llm_caller=fake_batch_llm)
+    )
+    assert calls["n"] == 1
+    assert len(out) == 3
+    assert all(item["profile"] and item["profile"]["primary_driver"] == "ideas_craft" for item in out)
+
+
+def test_sync_signals_queues_taste_and_patch_uses_single_llm_call(tmp_path, monkeypatch):
+    """sync-signals returns immediately with taste_queued=True; PATCH taste-summary uses 1 LLM call."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    book_job_queue._jobs.clear()
+    save_discovery_config(db, llm_api_key="test-key", llm_model="gemini-3.5-flash-lite")
+
+    for idx in range(3):
+        cand = upsert_book_candidate(db, {"title": f"Fav {idx}", "author": f"Auth {idx}", "source": "signal"})
+        upsert_signal(
+            db,
+            signal_key=f"hc:{900 + idx}",
+            title=f"Fav {idx}",
+            author=f"Auth {idx}",
+            signal_type="favorite",
+            weight=2.0,
+            rating=5,
+            source="hardcover_read",
+            candidate_id=cand["id"],
+        )
+
+    import ordpresse.services.discovery.taste as taste_mod
+
+    llm_calls = {"n": 0}
+
+    async def fake_synth_llm(cfg, **kwargs):
+        llm_calls["n"] += 1
+        return {
+            "core_summary": "Kan lide grundige historiske romaner med håndværksfokus.",
+            "hypotheses": [{"statement": "Foretrækker faglig dybde", "polarity": "like"}],
+        }
+
+    monkeypatch.setattr(taste_mod, "call_json_llm", fake_synth_llm)
+
+    client = TestClient(app)
+    client.cookies.set("ordpresse_session", create_session_token(db))
+
+    # 1. sync-signals returns immediately with taste_queued=True
+    sync_resp = client.post("/api/discovery/sync-signals?fetch_remote=false")
+    assert sync_resp.status_code == 200
+    sync_data = sync_resp.json()
+    assert sync_data["taste_queued"] is True
+    assert sync_data["job"] is not None
+
+    # Wait for queued taste job to finish
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if client.get("/api/discovery/jobs").json()["active_count"] == 0:
+            break
+        time.sleep(0.05)
+
+    # 2. Explicit full recompute via PATCH uses ONLY 1 LLM call (no pre-profiling loop!)
+    llm_calls["n"] = 0
+    patch_resp = client.patch("/api/discovery/taste-summary", json={"recompute": True})
+    assert patch_resp.status_code == 200
+    assert llm_calls["n"] == 1
+    assert patch_resp.json()["recompute_result"]["status"] == "completed"
+
 
 
 

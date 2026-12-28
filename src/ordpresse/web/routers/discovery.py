@@ -12,7 +12,7 @@ import httpx
 from ordpresse.db import Database
 from ordpresse.services.discovery.enrichment import add_hardcover_want_to_read
 from ordpresse.services.discovery.hunts import run_book_hunt
-from ordpresse.services.discovery.llm_client import validate_llm_base_url
+from ordpresse.services.discovery.llm_client import LLMRateLimitError, validate_llm_base_url
 from ordpresse.services.discovery.pipeline import run_discovery_pipeline
 from ordpresse.services.discovery.schemas import (
     CalibrationRespondBatch,
@@ -113,26 +113,45 @@ def api_patch_discovery_config(payload: DiscoveryConfigPatchPayload):
 # ---------------------------------------------------------------------
 
 
+def _enqueue_taste_update_if_stale(db: Database) -> Optional[dict[str, Any]]:
+    cfg = get_discovery_config(db, include_secrets=True)
+    if not cfg["llm_configured"] or not is_taste_summary_stale(db) or _taste_recompute_lock.locked():
+        return None
+
+    async def _taste_runner(job):
+        job.progress_pct = 20
+        job.stage = "Opdaterer smagsprofil (1 AI-kald)..."
+        if _taste_recompute_lock.locked():
+            job.stage = "Smagsprofil opdateres allerede."
+            return {"status": "busy"}
+        async with _taste_recompute_lock:
+            with Database() as run_db:
+                run_cfg = get_discovery_config(run_db, include_secrets=True)
+                try:
+                    res = await synthesize_taste_summary(run_db, run_cfg, force_full=False, pre_profile=False)
+                except LLMRateLimitError as exc:
+                    job.stage = "LLM-kvote overskredet (HTTP 429) — skift model (fx gemini-3.5-flash-lite) eller prøv senere."
+                    return {"status": "rate_limited", "error": str(exc)}
+                except Exception as exc:
+                    logger.warning("Taste auto-update failed: %s", exc)
+                    job.stage = f"Smagsprofil-fejl: {exc}"
+                    return {"status": "error", "error": str(exc)}
+        job.progress_pct = 100
+        job.stage = "Smagsprofil opdateret!" if res.get("status") == "completed" else f"Smagsprofil: {res.get('status', 'klar')}"
+        return res
+
+    job = book_job_queue.enqueue_discovery("discovery:taste", "Opdaterer smagsprofil", _taste_runner)
+    return job.to_dict()
+
+
 @router.post("/sync-signals")
 async def api_sync_signals(fetch_remote: bool = Query(default=True)):
     with Database() as db:
         res = await sync_discovery_signals(db, goodreads_service, fetch_remote=fetch_remote)
-        cfg = get_discovery_config(db, include_secrets=True)
-        taste_update: Optional[dict[str, Any]] = None
-        if cfg["llm_configured"] and is_taste_summary_stale(db) and not _taste_recompute_lock.locked():
-            # Pre-profile signal books OUTSIDE the recompute lock so hypothesis edits never block 60s
-            try:
-                await ensure_signal_profiles(db, cfg)
-            except Exception as exc:
-                logger.warning("Pre-profiling before taste update failed: %s", exc)
-            if not _taste_recompute_lock.locked():
-                async with _taste_recompute_lock:
-                    try:
-                        taste_update = await synthesize_taste_summary(db, cfg, force_full=False, pre_profile=False)
-                    except Exception as exc:
-                        logger.warning("Taste auto-update after signal sync failed: %s", exc)
-                        taste_update = {"status": "error", "error": str(exc)}
-        res["taste_update"] = taste_update
+        queued_job = _enqueue_taste_update_if_stale(db)
+        res["taste_queued"] = queued_job is not None
+        res["job"] = queued_job
+        res["taste_update"] = None
         res["taste_state"] = get_taste_summary_state(db)
         return res
 
@@ -154,21 +173,10 @@ async def api_import_goodreads_csv(file: UploadFile = File(...)):
                 status_code=400,
                 detail="Filen ligner ikke en Goodreads CSV-eksport (mangler kolonnerne Title/Book Id).",
             )
-        cfg = get_discovery_config(db, include_secrets=True)
-        taste_update: Optional[dict[str, Any]] = None
-        if cfg["llm_configured"] and is_taste_summary_stale(db) and not _taste_recompute_lock.locked():
-            try:
-                await ensure_signal_profiles(db, cfg)
-            except Exception as exc:
-                logger.warning("Pre-profiling after CSV import failed: %s", exc)
-            if not _taste_recompute_lock.locked():
-                async with _taste_recompute_lock:
-                    try:
-                        taste_update = await synthesize_taste_summary(db, cfg, force_full=False, pre_profile=False)
-                    except Exception as exc:
-                        logger.warning("Taste auto-update after CSV import failed: %s", exc)
-                        taste_update = {"status": "error", "error": str(exc)}
-        res["taste_update"] = taste_update
+        queued_job = _enqueue_taste_update_if_stale(db)
+        res["taste_queued"] = queued_job is not None
+        res["job"] = queued_job
+        res["taste_update"] = None
         res["taste_state"] = get_taste_summary_state(db)
         return res
 
@@ -226,7 +234,9 @@ async def api_run_discovery(
 
         with Database() as run_db:
             result = await run_discovery_pipeline(run_db, feed_type=feed, progress_cb=_cb)
-        if result.get("status") == "partial_error":
+        if result.get("status") == "rate_limited":
+            job.stage = "LLM-kvote overskredet (HTTP 429) — skift model (fx gemini-3.5-flash-lite) eller prøv senere."
+        elif result.get("status") == "partial_error":
             job.stage = "Midlertidig LLM-fejl — eksisterende feed bevaret."
         elif result.get("mode") == "metadata_only":
             job.stage = f"Færdig (metadata-tilstand, {result.get('ranked', 0)} bøger)"
@@ -429,13 +439,12 @@ async def api_patch_taste_summary(payload: TasteSummaryPatchPayload):
                     cfg = get_discovery_config(db, include_secrets=True)
                     if cfg["llm_configured"]:
                         try:
-                            await ensure_signal_profiles(db, cfg)
-                        except Exception as exc:
-                            logger.warning("Pre-profiling before taste patch failed: %s", exc)
-                        try:
                             recompute_result = await synthesize_taste_summary(
                                 db, cfg, force_full=True, pre_profile=False
                             )
+                        except LLMRateLimitError as exc:
+                            logger.warning("Full taste recompute rate-limited: %s", exc)
+                            recompute_result = {"status": "rate_limited", "updated": False, "error": str(exc)}
                         except Exception as exc:
                             logger.warning("Full taste recompute failed: %s", exc)
                             recompute_result = {"status": "error", "updated": False, "error": str(exc)}

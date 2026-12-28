@@ -33,6 +33,10 @@ class JSONParseError(ValueError):
         self.finish_reason = finish_reason
 
 
+class LLMRateLimitError(RuntimeError):
+    """Raised immediately on HTTP 429 quota/rate-limit errors so callers fail fast."""
+
+
 def _is_forbidden_llm_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         ip_obj = ip_obj.ipv4_mapped
@@ -212,7 +216,13 @@ async def call_json_llm(
             if max_tokens is not None:
                 payload["max_tokens"] = int(max_tokens)
 
-            resp = await client.post(endpoint, headers=headers, json=payload)
+            try:
+                resp = await client.post(endpoint, headers=headers, json=payload)
+            except httpx.TimeoutException as exc:
+                raise RuntimeError(f"LLM timeout ({timeout:.0f}s)") from exc
+            if resp.status_code == 429:
+                snippet = (resp.text or "")[:240]
+                raise LLMRateLimitError(f"LLM-kvote overskredet (HTTP 429): {snippet}")
             if resp.status_code >= 400:
                 snippet = (resp.text or "")[:200]
                 raise RuntimeError(f"LLM HTTP {resp.status_code}: {snippet}")

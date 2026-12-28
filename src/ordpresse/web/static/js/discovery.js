@@ -369,8 +369,11 @@
                     if ((data.active_count || 0) === 0 || (target && (target.status === 'done' || target.status === 'failed'))) {
                         await loadHunts();
                         await loadActiveFeed();
+                        await loadDiscoveryTasteSection();
                         if (target && target.status === 'failed') {
                             _setBanner(`Opdag-kørsel fejlede: ${target.error || target.stage || 'ukendt fejl'}`, 'err');
+                        } else if (target && target.result_meta && target.result_meta.status === 'rate_limited') {
+                            _setBanner(target.stage || 'LLM-kvote overskredet (HTTP 429) — skift model eller prøv senere.', 'warn');
                         } else if (target && target.result_meta && target.result_meta.status === 'partial_error') {
                             _setBanner('Midlertidig LLM-fejl — eksisterende anbefalinger er bevaret.', 'warn');
                         } else {
@@ -744,12 +747,17 @@
                 const r = await fetch('/api/discovery/import-goodreads-csv', { method: 'POST', body: fd });
                 const data = await r.json().catch(() => ({}));
                 if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
+                const tasteQueuedMsg = data.taste_queued ? ' — opdaterer smagsprofil i baggrunden...' : '';
                 _setCsvStatus(
-                    `CSV importeret: ${data.rated_synced || 0} ratings, ${data.tbr_synced || 0} TBR, ${data.read_excluded || 0} læste ekskluderet (fra ${data.rows_parsed || 0} rækker).`,
+                    `CSV importeret: ${data.rated_synced || 0} ratings, ${data.tbr_synced || 0} TBR, ${data.read_excluded || 0} læste ekskluderet (fra ${data.rows_parsed || 0} rækker)${tasteQueuedMsg}`,
                     'ok'
                 );
                 await loadActiveFeed();
                 await loadDiscoveryTasteSection();
+                if (data.taste_queued && data.job) {
+                    if (typeof pollBookJobs === 'function') pollBookJobs();
+                    _pollUntilDiscoveryDone(data.job.id);
+                }
             } catch (err) {
                 _setCsvStatus(`Fejl ved CSV-import: ${err.message}`, 'err');
             }
@@ -779,13 +787,18 @@
                     );
                 } else {
                     const warnSuffix = warnings.length > 0 ? ` (${warnings.join(' · ')})` : '';
+                    const tasteQueuedMsg = data.taste_queued ? ' — opdaterer smagsprofil i baggrunden...' : '';
                     _setBanner(
-                        `Synkroniseret${hcTag}: ${rated} ratings, ${dnf} DNF, ${tbr} TBR${excl > 0 ? `, ${excl} læste ekskl.` : ''}${warnSuffix}`,
+                        `Synkroniseret${hcTag}: ${rated} ratings, ${dnf} DNF, ${tbr} TBR${excl > 0 ? `, ${excl} læste ekskl.` : ''}${warnSuffix}${tasteQueuedMsg}`,
                         data.hardcover_warning ? 'warn' : 'ok'
                     );
                 }
                 await loadActiveFeed();
                 await loadDiscoveryTasteSection();
+                if (data.taste_queued && data.job) {
+                    if (typeof pollBookJobs === 'function') pollBookJobs();
+                    _pollUntilDiscoveryDone(data.job.id);
+                }
             } catch (err) {
                 _setBanner(`Fejl under synkronisering: ${err.message}`, 'err');
             } finally {

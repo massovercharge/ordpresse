@@ -23,6 +23,7 @@ from ordpresse.services.discovery.enrichment import (
 from ordpresse.services.discovery.llm_client import (
     JSONParseError,
     LLMCaller,
+    LLMRateLimitError,
     call_json_llm,
     extract_partial_json_array_objects,
 )
@@ -407,21 +408,34 @@ async def gather_for_you_candidates(
     all_cf = [c for c in list_book_candidates(db, source="cf", limit=80) if _eligible(c)]
     all_seeds = [c for c in list_book_candidates(db, source="llm_seed", limit=40) if _eligible(c)]
 
-    # Trin 0: AuthorProfile filtering/priority ONLY when candidates exceed SAFE_TARGET
+    # Trin 0: AuthorProfile filtering/priority ONLY when candidates exceed SAFE_TARGET (cap new LLM calls to 6)
     if (llm_caller is not None or str(cfg.get("llm_api_key") or "").strip()) and len(all_cf) > SAFE_TARGET:
         if progress_cb:
             progress_cb(40, "Filtrerer forfatterprofiler (Trin 0)...")
         author_scores: dict[str, float] = {}
         seen_authors: set[str] = set()
+        new_author_calls = 0
+        from ordpresse.services.discovery.store import get_author_profile
+
         async with httpx.AsyncClient(**kwargs) as client:
             for c in all_cf[:40]:
                 author = c.get("author") or ""
                 if author and author.lower() not in seen_authors:
                     seen_authors.add(author.lower())
-                    ap = await ensure_author_profile(
-                        db, author, cfg, client=client, transport=transport, llm_caller=llm_caller
-                    )
-                    author_scores[author.lower()] = score_author_fit(ap, taste_summary)
+                    is_cached = get_author_profile(db, author) is not None
+                    if not is_cached and new_author_calls >= 6:
+                        author_scores[author.lower()] = 0.0
+                        continue
+                    try:
+                        ap = await ensure_author_profile(
+                            db, author, cfg, client=client, transport=transport, llm_caller=llm_caller
+                        )
+                        if not is_cached:
+                            new_author_calls += 1
+                        author_scores[author.lower()] = score_author_fit(ap, taste_summary)
+                    except LLMRateLimitError:
+                        logger.warning("Trin-0 AuthorProfile afbrudt pga. HTTP 429; fortsætter med cached profiler.")
+                        break
         filtered_cf = [c for c in all_cf if author_scores.get((c.get("author") or "").lower(), 0.0) >= 0.0]
         if len(filtered_cf) >= SAFE_TARGET:
             all_cf = filtered_cf
@@ -555,15 +569,30 @@ async def run_discovery_pipeline(
             "hypotheses": [],
         }
 
-    # Lag B: ensure BookProfile concurrently with shared HTTP client
+    # Lag B: ensure BookProfile in batches (up to 10 books per LLM call) with 429 fast-fail
     if progress_cb:
         progress_cb(55, f"Profilerer {len(safe_pool) + len(wildcard_pool)} bogkandidater...")
-    profiled_safe = await profile_candidates_concurrently(
-        db, safe_pool, cfg, concurrency=4, transport=transport, llm_caller=llm_caller
-    )
-    profiled_wild = await profile_candidates_concurrently(
-        db, wildcard_pool, cfg, concurrency=4, transport=transport, llm_caller=llm_caller
-    )
+    try:
+        profiled_safe = await profile_candidates_concurrently(
+            db, safe_pool, cfg, concurrency=4, transport=transport, llm_caller=llm_caller
+        )
+        profiled_wild = await profile_candidates_concurrently(
+            db, wildcard_pool, cfg, concurrency=4, transport=transport, llm_caller=llm_caller
+        )
+    except LLMRateLimitError as exc:
+        logger.warning("Discovery profiling stopped on HTTP 429: %s", exc)
+        return {
+            "status": "rate_limited",
+            "feed_type": feed_type,
+            "mode": "llm",
+            "error": str(exc),
+            "batches": 0,
+            "ranked": 0,
+            "wildcards_selected": len(wildcard_pool),
+            "wildcards_rescued": 0,
+            "rejected_hallucinations": rejected_hallucinations,
+            "warnings": [str(exc)],
+        }
     wildcard_ids = {c["id"] for c in profiled_wild}
 
     # Blind 3x10 reranking
@@ -571,14 +600,29 @@ async def run_discovery_pipeline(
         progress_cb(75, "Kører blind 3×10 præcisions-reranker...")
     rng = random.Random(seed)
     batches = _distribute_batches(profiled_safe, profiled_wild, rng=rng)
-    batch_outputs, warnings = await rerank_batches_blind(
-        taste_summary,
-        batches,
-        cfg,
-        feed_type=feed_type,
-        transport=transport,
-        llm_caller=llm_caller,
-    )
+    try:
+        batch_outputs, warnings = await rerank_batches_blind(
+            taste_summary,
+            batches,
+            cfg,
+            feed_type=feed_type,
+            transport=transport,
+            llm_caller=llm_caller,
+        )
+    except LLMRateLimitError as exc:
+        logger.warning("Discovery rerank stopped on HTTP 429: %s", exc)
+        return {
+            "status": "rate_limited",
+            "feed_type": feed_type,
+            "mode": "llm",
+            "error": str(exc),
+            "batches": len(batches),
+            "ranked": 0,
+            "wildcards_selected": len(profiled_wild),
+            "wildcards_rescued": 0,
+            "rejected_hallucinations": rejected_hallucinations,
+            "warnings": [str(exc)],
+        }
 
     rec_rows: list[dict[str, Any]] = []
     wildcards_rescued = 0
