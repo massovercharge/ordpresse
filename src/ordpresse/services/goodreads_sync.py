@@ -551,6 +551,304 @@ def parse_want_to_read_html(html: str) -> list[dict]:
     return items
 
 
+_RATING_TITLE_MAP = {
+    "it was amazing": 5,
+    "really liked it": 4,
+    "liked it": 3,
+    "it was ok": 2,
+    "did not like it": 1,
+}
+
+
+def _parse_gr_date_to_iso(raw_text: str) -> str:
+    txt = re.sub(r"\s+", " ", (raw_text or "")).strip()
+    if not txt or txt.lower() in ("not set", "none", "[edit]"):
+        return ""
+    m_iso = re.search(r"(\d{4}-\d{2}-\d{2})", txt)
+    if m_iso:
+        return m_iso.group(1)
+    cleaned = re.sub(r"\s*\[edit\]\s*$", "", txt, flags=re.I).strip()
+    for fmt in ("%b %d, %Y", "%B %d, %Y", "%b %Y", "%Y"):
+        try:
+            dt = datetime.strptime(cleaned, fmt)
+            return dt.strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    m_yr = re.search(r"\b(1[0-9]{3}|20[0-9]{2})\b", cleaned)
+    return f"{m_yr.group(1)}-01-01" if m_yr else ""
+
+
+def parse_read_shelf_html(html: str) -> list[dict]:
+    """Parse Goodreads 'read' shelf HTML table rows including star ratings, reviews, and dates."""
+    if not html:
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    rows = soup.select("#booksBody tr.bookalike, tr[id^='review_']")
+    items: list[dict] = []
+    seen_ids: set[str] = set()
+
+    for tr in rows:
+        row_id = tr.get("id", "")
+        review_id = row_id.replace("review_", "") if row_id.startswith("review_") else ""
+
+        title_link = (
+            tr.select_one("td.field.title a[href*='/book/show/']")
+            or tr.select_one("a.bookTitle[href*='/book/show/']")
+            or tr.select_one("a[href*='/book/show/']")
+        )
+        if not title_link:
+            continue
+        href = title_link.get("href", "")
+        m_id = re.search(r"/book/show/(\d+)", href)
+        if not m_id:
+            continue
+        book_id = m_id.group(1)
+        if book_id in seen_ids:
+            continue
+        seen_ids.add(book_id)
+
+        title = title_link.get("title") or title_link.get_text(" ", strip=True)
+        title = re.sub(r"\s+", " ", title).strip()
+
+        author_el = tr.select_one("td.field.author a, a.authorName")
+        author = author_el.get_text(" ", strip=True) if author_el else ""
+        if "," in author:
+            parts = [p.strip() for p in author.split(",", 1)]
+            if len(parts) == 2 and parts[0] and parts[1]:
+                author = f"{parts[1]} {parts[0]}"
+
+        isbn13_raw = tr.select_one("td.field.isbn13 .value") or tr.select_one("td.field.isbn13")
+        isbn10_raw = tr.select_one("td.field.isbn .value") or tr.select_one("td.field.isbn")
+        isbn13, _ = normalize_isbn(isbn13_raw.get_text(" ", strip=True) if isbn13_raw else "")
+        raw10_txt = isbn10_raw.get_text(" ", strip=True) if isbn10_raw else ""
+        isbn13_from_10, isbn10 = normalize_isbn(raw10_txt)
+        if not isbn13 and isbn13_from_10:
+            isbn13 = isbn13_from_10
+
+        pages_el = tr.select_one("td.field.num_pages .value") or tr.select_one("td.field.num_pages")
+        num_pages = _parse_int(pages_el.get_text(" ", strip=True) if pages_el else "")
+
+        year_el = tr.select_one("td.field.date_pub_edition .value") or tr.select_one("td.field.date_pub .value")
+        pub_year = ""
+        if year_el:
+            m_yr = re.search(r"\b(1[0-9]{3}|20[0-9]{2})\b", year_el.get_text(" ", strip=True))
+            if m_yr:
+                pub_year = m_yr.group(1)
+
+        cover_el = tr.select_one("td.field.cover img")
+        cover_url = cover_el.get("src", "") if cover_el else ""
+
+        rating = 0
+        rating_td = tr.select_one("td.field.rating")
+        if rating_td:
+            p10_stars = rating_td.select(".staticStar.p10")
+            if p10_stars:
+                rating = min(5, len(p10_stars))
+            else:
+                stars_el = rating_td.select_one(".staticStars[title], span[title]")
+                title_attr = (stars_el.get("title") or "").strip().lower() if stars_el else ""
+                if title_attr in _RATING_TITLE_MAP:
+                    rating = _RATING_TITLE_MAP[title_attr]
+                else:
+                    r_txt = rating_td.get_text(" ", strip=True)
+                    m_r = re.search(r"\b([1-5])\s*(?:/\s*5|stars?|of\s+5)?\b", r_txt, re.I)
+                    if m_r:
+                        rating = int(m_r.group(1))
+
+        review_text = ""
+        rev_el = tr.select_one("td.field.review .value") or tr.select_one("td.field.review")
+        if rev_el:
+            raw_rev = re.sub(r"\s+", " ", rev_el.get_text(" ", strip=True)).strip()
+            raw_rev = re.sub(r"^(?:review\s*)", "", raw_rev, flags=re.I)
+            raw_rev = re.sub(r"\s*\[edit\]\s*$", "", raw_rev, flags=re.I).strip()
+            if raw_rev.lower() not in ("", "none", "add a review", "write a review"):
+                review_text = raw_rev[:2000]
+
+        date_read_el = tr.select_one("td.field.date_read .value") or tr.select_one("td.field.date_read")
+        date_upd_el = tr.select_one("td.field.date_updated .value") or tr.select_one("td.field.date_updated")
+        date_read = _parse_gr_date_to_iso(date_read_el.get_text(" ", strip=True) if date_read_el else "")
+        date_updated = _parse_gr_date_to_iso(date_upd_el.get_text(" ", strip=True) if date_upd_el else "")
+
+        items.append({
+            "goodreads_book_id": book_id,
+            "title": title,
+            "author": author,
+            "isbn13": isbn13,
+            "isbn10": isbn10,
+            "num_pages": num_pages,
+            "pub_year": pub_year,
+            "cover_url": cover_url,
+            "review_id": review_id,
+            "rating": rating,
+            "review_text": review_text,
+            "date_read": date_read,
+            "date_updated": date_updated or date_read,
+        })
+    return items
+
+
+def _extract_gr_next_data_context(soup: BeautifulSoup, current_book_id: str = "") -> dict[str, Any]:
+    """Extract description, genres, and similar books from Goodreads __NEXT_DATA__ JSON when present."""
+    out: dict[str, Any] = {"description": "", "tags": [], "similar_books": []}
+    script = soup.find("script", id="__NEXT_DATA__")
+    if not script or not script.string:
+        return out
+    try:
+        data = json.loads(script.string)
+    except Exception:
+        return out
+
+    seen_tags: set[str] = set()
+    seen_sim: set[str] = set()
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            desc = obj.get("description")
+            if isinstance(desc, str) and len(desc.strip()) > len(out["description"]):
+                t_name = str(obj.get("__typename") or "")
+                if t_name in ("Book", "Work", "") and ("title" in obj or "bookGenres" in obj or "details" in obj):
+                    out["description"] = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", desc)).strip()[:1200]
+            bg = obj.get("bookGenres")
+            if isinstance(bg, list):
+                for entry in bg:
+                    if not isinstance(entry, dict):
+                        continue
+                    g_obj = entry.get("genre") or {}
+                    g_name = str(g_obj.get("name") or "").strip() if isinstance(g_obj, dict) else ""
+                    if g_name and g_name.lower() not in seen_tags and len(out["tags"]) < 10:
+                        seen_tags.add(g_name.lower())
+                        out["tags"].append(g_name)
+            for rel_key in ("similarBooks", "relatedWorks", "edges"):
+                rel = obj.get(rel_key)
+                if rel_key == "edges" and not obj.get("__isConnection"):
+                    continue
+                if isinstance(rel, list):
+                    for item in rel:
+                        node = item.get("node") if isinstance(item, dict) and isinstance(item.get("node"), dict) else item
+                        if not isinstance(node, dict):
+                            continue
+                        if str(node.get("__typename") or "") not in ("Book", "Work", ""):
+                            continue
+                        bid = str(node.get("legacyId") or node.get("id") or "")
+                        m_id = re.search(r"(\d+)", bid)
+                        sid = m_id.group(1) if m_id else ""
+                        stitle = str(node.get("title") or "").strip()
+                        if not sid or not stitle or sid == current_book_id or sid in seen_sim:
+                            continue
+                        sauthor = ""
+                        pc = node.get("primaryContributorEdge") or {}
+                        if isinstance(pc, dict) and isinstance(pc.get("node"), dict):
+                            sauthor = str(pc["node"].get("name") or "").strip()
+                        seen_sim.add(sid)
+                        out["similar_books"].append({"goodreads_id": sid, "title": stitle[:160], "author": sauthor})
+                        if len(out["similar_books"]) >= 12:
+                            break
+            for v in obj.values():
+                if isinstance(v, (dict, list)):
+                    _walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                if isinstance(v, (dict, list)):
+                    _walk(v)
+
+    _walk(data)
+    return out
+
+
+def parse_book_page_discovery_context(html: str, *, current_book_id: str = "") -> dict:
+    """Extract blurb, top-10 tags/genres, similar books, and contrast reviews from a Goodreads book page."""
+    if not html:
+        return {}
+    soup = BeautifulSoup(html, "html.parser")
+    next_ctx = _extract_gr_next_data_context(soup, current_book_id=str(current_book_id or "").strip())
+
+    description = next_ctx["description"]
+    if not description:
+        desc_el = soup.select_one("[data-testid='description'] .Formatted, [data-testid='description'], #description span:last-child, #description")
+        if desc_el:
+            description = re.sub(r"\s+", " ", desc_el.get_text(" ", strip=True)).strip()[:1200]
+
+    tags: list[str] = list(next_ctx["tags"])
+    seen_tags: set[str] = {t.lower() for t in tags}
+    if len(tags) < 10:
+        for a in soup.select("[data-testid='genresList'] a, .bookPageGenreLink, a[href*='/genres/']"):
+            t = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip()
+            tl = t.lower()
+            if not t or tl in seen_tags or tl in ("genres", "more", "...more", "show all"):
+                continue
+            seen_tags.add(tl)
+            tags.append(t)
+            if len(tags) >= 10:
+                break
+
+    similar_books: list[dict[str, str]] = list(next_ctx["similar_books"])
+    seen_sim: set[str] = {b["goodreads_id"] for b in similar_books}
+    curr_id = str(current_book_id or "").strip()
+    # NEVER fall back to entire `soup` document (would scrape nav/self links as CF candidates)
+    sim_scope = soup.select_one("[data-testid='relatedWorks'], .bookCarousel, #relatedWorks")
+    if sim_scope is not None and len(similar_books) < 12:
+        for card in sim_scope.select("a[href*='/book/show/']"):
+            href = str(card.get("href") or "")
+            m_id = re.search(r"/book/show/(\d+)", href)
+            if not m_id:
+                continue
+            sid = m_id.group(1)
+            if sid in seen_sim or (curr_id and sid == curr_id):
+                continue
+            stitle = re.sub(r"\s+", " ", (card.get("title") or card.get_text(" ", strip=True))).strip()
+            if not stitle or len(stitle) > 160:
+                continue
+            parent = card.parent
+            sauthor = ""
+            if parent:
+                a_el = parent.select_one("span[data-testid='author'], .BookCard__authorName, .authorName")
+                if a_el:
+                    sauthor = re.sub(r"\s+", " ", a_el.get_text(" ", strip=True)).strip()
+            seen_sim.add(sid)
+            similar_books.append({"goodreads_id": sid, "title": stitle, "author": sauthor})
+            if len(similar_books) >= 12:
+                break
+
+    positive_reviews: list[str] = []
+    critical_reviews: list[str] = []
+    for rev in soup.select("article.ReviewCard, .friendReviews .review, [data-testid='reviewCard']"):
+        stars = 0
+        rating_el = rev.select_one("[aria-label*='Rating '], .staticStars[title], span[title]")
+        if rating_el:
+            label = (rating_el.get("aria-label") or rating_el.get("title") or "").strip().lower()
+            m_st = re.search(r"([1-5])\s+out\s+of\s+5", label)
+            if m_st:
+                stars = int(m_st.group(1))
+            elif label in _RATING_TITLE_MAP:
+                stars = _RATING_TITLE_MAP[label]
+        if stars == 0:
+            p10 = rev.select(".staticStar.p10")
+            if p10:
+                stars = min(5, len(p10))
+
+        body_el = rev.select_one(".ReviewText__content .Formatted, .ReviewText .Formatted, .reviewText span:last-child, .reviewText")
+        if not body_el:
+            continue
+        body = re.sub(r"\s+", " ", body_el.get_text(" ", strip=True)).strip()
+        if len(body) < 25:
+            continue
+        snippet = body[:350]
+        if stars == 5 and len(positive_reviews) < 2:
+            positive_reviews.append(snippet)
+        elif stars in (2, 3) and len(critical_reviews) < 2:
+            critical_reviews.append(snippet)
+        if len(positive_reviews) >= 2 and len(critical_reviews) >= 2:
+            break
+
+    return {
+        "description": description,
+        "tags": tags,
+        "similar_books": similar_books,
+        "positive_reviews": positive_reviews,
+        "critical_reviews": critical_reviews,
+    }
+
+
 def parse_book_page_html(html: str, fallback_book_id: str = "") -> dict:
     """Parse a Goodreads /book/show/<id> HTML page for edition metadata & current user shelf state."""
     if not html:
@@ -1192,6 +1490,139 @@ class GoodreadsSyncService:
             self.db.replace_goodreads_want_to_read(all_items)
             self._persist_client_cookies(client, cookie)
             return self.db.list_goodreads_want_to_read()
+
+    async def fetch_read_shelf(self, max_pages: int = 3) -> list[dict]:
+        """Fetch user's Goodreads 'read' shelf including ratings and review text."""
+        cfg = self.db.get_goodreads_config()
+        cookie = cfg.get("cookie_header", "").strip()
+        user_id = cfg.get("user_id", "").strip()
+        if not cookie:
+            return []
+        try:
+            async with self._build_client(cookie) as client:
+                if not user_id:
+                    user_id, user_name, _ = await self._fetch_authenticated_identity(client)
+                    if user_id:
+                        self.db.save_goodreads_config(
+                            user_id=user_id,
+                            user_name=user_name,
+                            session_valid=True,
+                            last_error="",
+                        )
+                if not user_id:
+                    return []
+                all_items: list[dict] = []
+                for page in range(1, max(1, max_pages) + 1):
+                    resp = await self._gr_get(
+                        client,
+                        f"/review/list/{user_id}?shelf=read&per_page=100&page={page}&sort=date_read&order=d",
+                    )
+                    page_items = parse_read_shelf_html(resp.text)
+                    if not page_items:
+                        break
+                    all_items.extend(page_items)
+                    if len(page_items) < 100:
+                        break
+                self._persist_client_cookies(client, cookie)
+                return all_items
+        except GoodreadsAuthError as exc:
+            await self._mark_session_expired(str(exc))
+            return []
+        except Exception as exc:
+            logger.warning(f"Kunne ikke hente Goodreads 'read'-hylde: {exc}")
+            return []
+
+    async def add_to_want_to_read(
+        self,
+        *,
+        goodreads_book_id: str = "",
+        title: str = "",
+        author: str = "",
+        isbn13: str = "",
+        num_pages: int = 0,
+        pub_year: str = "",
+        cover_url: str = "",
+    ) -> dict:
+        """Add a book to Goodreads Want-to-Read shelf and update local WTR cache."""
+        cfg = self.db.get_goodreads_config()
+        cookie = cfg.get("cookie_header", "").strip()
+        gr_id = str(goodreads_book_id or "").strip()
+        remote_synced = False
+        status = "local_only"
+        detail = ""
+
+        if cookie:
+            try:
+                async with self._build_client(cookie) as client:
+                    if not gr_id and title:
+                        cands = await self._search_and_score_editions(
+                            client,
+                            query=f"{title} {author}".strip(),
+                            target_title=title,
+                            target_author=author,
+                            isbn13=isbn13,
+                        )
+                        if cands:
+                            gr_id = str(cands[0].get("goodreads_book_id") or "").strip()
+                    if gr_id:
+                        user_id = cfg.get("user_id", "").strip()
+                        csrf, _ = await self._fetch_remote_review_context(client, gr_id, user_id)
+                        await self._gr_post(
+                            client,
+                            "/shelf/add_to_shelf",
+                            {"book_id": gr_id, "name": "to-read"},
+                            csrf_token=csrf,
+                        )
+                        self._persist_client_cookies(client, cookie)
+                        remote_synced = True
+                        status = "synced"
+                    else:
+                        detail = "Kunne ikke finde udgaven på Goodreads; gemt lokalt."
+            except GoodreadsAuthError as exc:
+                await self._mark_session_expired(str(exc))
+                status = "needs_auth"
+                detail = str(exc)
+            except Exception as exc:
+                status = "local_only"
+                detail = f"Goodreads-synk fejlede (gemt lokalt i Opdag): {exc}"
+
+        # Only cache in goodreads_want_to_read when remotely synced with a real numeric Goodreads ID —
+        # Goodreads auto-sync treats every row in that table as actually present on the remote WTR shelf.
+        if remote_synced and gr_id and gr_id.isdigit():
+            norm_key = self.db.normalize_book_key(title, author)
+            now_ts = int(datetime.now().timestamp())
+            with self.db._write_lock:
+                with self.db.cache_conn:
+                    self.db.cache_conn.execute(
+                        """
+                        INSERT INTO goodreads_want_to_read (
+                            goodreads_book_id, work_id, title, author, norm_key, isbn13, isbn10,
+                            num_pages, pub_year, edition_format, cover_url, ratings_count, review_id, fetched_at
+                        ) VALUES (?, '', ?, ?, ?, ?, '', ?, ?, '', ?, 0, '', ?)
+                        ON CONFLICT(goodreads_book_id) DO UPDATE SET
+                            title = excluded.title,
+                            author = excluded.author,
+                            norm_key = excluded.norm_key,
+                            fetched_at = excluded.fetched_at
+                        """,
+                        (
+                            gr_id,
+                            title.strip(),
+                            author.strip(),
+                            norm_key,
+                            isbn13.strip(),
+                            int(num_pages or 0),
+                            str(pub_year or ""),
+                            cover_url.strip(),
+                            now_ts,
+                        ),
+                    )
+        return {
+            "status": status,
+            "remote_synced": remote_synced,
+            "goodreads_book_id": gr_id if gr_id.isdigit() else "",
+            "detail": detail,
+        }
 
     def is_book_in_want_to_read_cache(self, *, isbn: str = "", title: str = "", author: str = "") -> bool:
         """Check locally cached Want-to-Read shelf without performing HTTP requests."""

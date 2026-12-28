@@ -38,6 +38,8 @@ _ALLOWED_COVER_HOSTS = {
     "i.gr-assets.com",
     "images.gr-assets.com",
     "s.gr-assets.com",
+    "assets.hardcover.app",
+    "hardcover.app",
 }
 
 BROWSER_UA = (

@@ -25,6 +25,7 @@ from ordpresse.web.auth import (
 from ordpresse.web.routers import (
     books,
     build,
+    discovery,
     goodreads,
     keys,
     koreader,
@@ -129,7 +130,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -224,6 +225,7 @@ app.include_router(books.router)
 app.include_router(opds.router)
 app.include_router(koreader.router)
 app.include_router(goodreads.router)
+app.include_router(discovery.router)
 
 # Re-exports for backward compatibility and test monkeypatching
 __all__ = [

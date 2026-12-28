@@ -1,0 +1,1345 @@
+"""Comprehensive tests for the AI-driven Book Recommendation Engine ('Opdag')."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import time
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from ordpresse import config as ordpresse_config
+from ordpresse.db import Database
+from ordpresse.services.discovery.enrichment import (
+    ensure_author_profile,
+    ensure_book_profile,
+    verify_book_candidate_externally,
+)
+from ordpresse.services.discovery.hunts import run_book_hunt
+from ordpresse.services.discovery.llm_client import extract_partial_json_array_objects, parse_json_object
+from ordpresse.services.discovery.pipeline import (
+    generate_llm_seed_candidates,
+    rerank_batches_blind,
+    run_discovery_pipeline,
+)
+from ordpresse.services.discovery.signals import sync_discovery_signals
+from ordpresse.services.discovery.store import (
+    create_hunt,
+    get_hunt_feed,
+    get_recommendation_feed,
+    get_taste_summary,
+    list_book_candidates,
+    list_calibration_responses,
+    list_signals,
+    save_discovery_config,
+    set_signal_dnf_override,
+    update_hunt,
+    upsert_book_candidate,
+    upsert_signal,
+)
+from ordpresse.services.discovery.taste import (
+    apply_hypothesis_action,
+    generate_calibration_questions,
+    save_calibration_responses,
+    synthesize_taste_summary,
+)
+from ordpresse.services.goodreads_sync import parse_book_page_discovery_context, parse_read_shelf_html
+from ordpresse.web.app import app
+from ordpresse.web.auth import create_session_token
+from ordpresse.web.state import book_job_queue, goodreads_service
+
+
+def _make_isolated_db(tmp_path: Path, monkeypatch) -> Database:
+    datasets_p = tmp_path / "datasets.sqlite3"
+    cache_p = tmp_path / "cache.sqlite3"
+    monkeypatch.setattr(ordpresse_config, "DATASETS_DB_PATH", datasets_p)
+    monkeypatch.setattr(ordpresse_config, "CACHE_DB_PATH", cache_p)
+    return Database(datasets_path=datasets_p, cache_path=cache_p)
+
+
+# ---------------------------------------------------------------------
+# 1. Goodreads Read-Shelf & Signal Harvesting + Implicit DNF
+# ---------------------------------------------------------------------
+
+
+def test_parse_read_shelf_and_book_page_context():
+    html = """
+    <html><body>
+      <table id="books"><tbody id="booksBody">
+        <tr id="review_101" class="bookalike">
+          <td class="field cover"><img src="https://i.gr-assets.com/1.jpg"/></td>
+          <td class="field title"><a href="/book/show/11111-the-martian">The Martian</a></td>
+          <td class="field author"><a href="/author/show/1">Weir, Andy</a></td>
+          <td class="field num_pages"><div class="value">384 pages</div></td>
+          <td class="field date_pub"><div class="value">2014</div></td>
+          <td class="field rating"><span class="staticStars" title="it was amazing"><span class="staticStar p10"></span><span class="staticStar p10"></span><span class="staticStar p10"></span><span class="staticStar p10"></span><span class="staticStar p10"></span></span></td>
+          <td class="field review"><div class="value">Fantastisk første-principper problemløsning!</div></td>
+          <td class="field date_read"><div class="value">Jan 12, 2026</div></td>
+        </tr>
+        <tr id="review_102" class="bookalike">
+          <td class="field title"><a href="/book/show/22222-melodrama-novel">Melodrama Novel</a></td>
+          <td class="field author"><a href="/author/show/2">Drama, Dan</a></td>
+          <td class="field rating"><span class="staticStars" title="it was ok"></span></td>
+          <td class="field review"><div class="value">None</div></td>
+        </tr>
+      </tbody></table>
+    </body></html>
+    """
+    items = parse_read_shelf_html(html)
+    assert len(items) == 2
+    assert items[0]["goodreads_book_id"] == "11111"
+    assert items[0]["author"] == "Andy Weir"
+    assert items[0]["rating"] == 5
+    assert items[0]["date_read"] == "2026-01-12"
+    assert "problemløsning" in items[0]["review_text"]
+    assert items[1]["rating"] == 2
+    assert items[1]["review_text"] == ""
+
+    book_html = """
+    <html><body>
+      <div data-testid="description"><span class="Formatted">A gripping historical engineering tale.</span></div>
+      <div data-testid="genresList"><a href="/genres/history">Historical Fiction</a><a href="/genres/science">Science</a></div>
+      <div data-testid="relatedWorks">
+        <a href="/book/show/33333-pillars" title="The Pillars of the Earth">The Pillars of the Earth</a>
+      </div>
+      <article class="ReviewCard">
+        <span aria-label="Rating 5 out of 5"></span>
+        <div class="ReviewText__content"><span class="Formatted">Loved the astonishing medieval architecture detail and steady pacing.</span></div>
+      </article>
+      <article class="ReviewCard">
+        <span aria-label="Rating 2 out of 5"></span>
+        <div class="ReviewText__content"><span class="Formatted">Too much soap-opera melodrama and predictable villain arcs.</span></div>
+      </article>
+    </body></html>
+    """
+    ctx = parse_book_page_discovery_context(book_html)
+    assert "engineering" in ctx["description"]
+    assert "Historical Fiction" in ctx["tags"]
+    assert ctx["similar_books"][0]["goodreads_id"] == "33333"
+    assert len(ctx["positive_reviews"]) == 1
+    assert len(ctx["critical_reviews"]) == 1
+
+
+def test_sync_signals_ratings_implicit_dnf_and_override(tmp_path, monkeypatch):
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    now_ts = int(datetime(2026, 12, 28, tzinfo=timezone.utc).timestamp())
+    old_ts = now_ts - 75 * 86400
+    recent_ts = now_ts - 10 * 86400
+
+    # CrossPoint: 1 stagnant DNF (22%, 75d old), 1 active (22%, 10d old), 1 already marked read on GR
+    db.upsert_crosspoint_snapshot({
+        "document": "doc1", "title": "Abandoned Tale", "authors": "Slow Author",
+        "percentage": 22.0, "status": "reading", "remote_timestamp": old_ts,
+    })
+    db.upsert_crosspoint_snapshot({
+        "document": "doc2", "title": "Active Read", "authors": "Good Author",
+        "percentage": 25.0, "status": "reading", "remote_timestamp": recent_ts,
+    })
+    db.upsert_crosspoint_snapshot({
+        "document": "doc3", "title": "Finished Elsewhere", "authors": "Classic Author",
+        "percentage": 20.0, "status": "reading", "remote_timestamp": old_ts,
+    })
+    # TBR
+    db.replace_goodreads_want_to_read([{
+        "goodreads_book_id": "9001", "title": "Project Hail Mary", "author": "Andy Weir",
+        "num_pages": 496, "pub_year": "2021", "cover_url": "",
+    }])
+
+    class FakeGR:
+        async def fetch_read_shelf(self, max_pages=3):
+            return [
+                {"goodreads_book_id": "1", "title": "The Martian", "author": "Andy Weir", "rating": 5, "review_text": "Mesterværk", "date_read": "2026-12-01"},
+                {"goodreads_book_id": "2", "title": "Solid Sci-Fi", "author": "Kim Robinson", "rating": 4, "review_text": "", "date_read": "2026-08-01"},
+                {"goodreads_book_id": "3", "title": "Bad Book", "author": "X Writer", "rating": 2, "review_text": "Meget melodrama", "date_read": "2026-09-01"},
+                {"goodreads_book_id": "4", "title": "Neutral Nuance", "author": "Y Writer", "rating": 3, "review_text": "Fin idé, men langsom slutning", "date_read": "2026-10-01"},
+                {"goodreads_book_id": "5", "title": "Neutral Empty", "author": "Z Writer", "rating": 3, "review_text": "", "date_read": "2026-10-01"},
+                {"goodreads_book_id": "6", "title": "Finished Elsewhere", "author": "Classic Author", "rating": 4, "review_text": "", "date_read": "2026-11-01"},
+            ]
+
+        async def refresh_want_to_read(self, force=False):
+            return []
+
+    res = asyncio.run(sync_discovery_signals(db, FakeGR(), fetch_remote=True, now_ts=now_ts))
+    assert res["tbr_synced"] == 1
+    assert res["dnf_synced"] == 1
+
+    sigs = {s["title"]: s for s in list_signals(db)}
+    assert sigs["The Martian"]["signal_type"] == "favorite"
+    assert sigs["The Martian"]["weight"] == 2.0
+    assert sigs["Solid Sci-Fi"]["signal_type"] == "like"
+    assert sigs["Solid Sci-Fi"]["weight"] == 1.0
+    assert sigs["Bad Book"]["signal_type"] == "dislike"
+    assert sigs["Neutral Nuance"]["signal_type"] == "neutral"
+    assert "Neutral Empty" not in sigs
+    assert sigs["Abandoned Tale"]["signal_type"] == "dnf"
+    assert "Active Read" not in sigs
+    assert sigs["Finished Elsewhere"]["signal_type"] == "like"  # NOT DNF because read on GR
+
+    # User overrides DNF -> excluded from active DNF counts
+    set_signal_dnf_override(db, sigs["Abandoned Tale"]["signal_key"], True)
+    active_dnfs = [s for s in list_signals(db, include_overridden_dnf=False) if s["signal_type"] == "dnf"]
+    assert len(active_dnfs) == 0
+    assert any(c["title"] == "Project Hail Mary" for c in list_book_candidates(db, source="tbr"))
+
+
+# ---------------------------------------------------------------------
+# 2. Lag A & B Profiles + Hallucination Verification Gate
+# ---------------------------------------------------------------------
+
+
+def test_author_and_book_profile_caching_and_verification(tmp_path, monkeypatch):
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="test-key", llm_model="mock")
+
+    def mock_http(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "wikipedia.org/api/rest_v1/page/summary" in url:
+            return httpx.Response(200, json={"extract": "Andy Weir is an American novelist known for hard sci-fi."})
+        if "openlibrary.org/search.json" in url:
+            params = dict(request.url.params)
+            title = (params.get("title") or "").lower()
+            if "hallucinated" in title or "fake" in title:
+                return httpx.Response(200, json={"docs": []})
+            if "real science novel" in title or "hail mary" in title:
+                return httpx.Response(200, json={
+                    "docs": [{
+                        "key": "/works/OL123W",
+                        "title": "Project Hail Mary",
+                        "author_name": ["Andy Weir"],
+                        "number_of_pages_median": 496,
+                        "first_publish_year": 2021,
+                        "language": ["eng"],
+                        "subject": ["Science fiction", "Space"],
+                    }]
+                })
+            return httpx.Response(200, json={"docs": []})
+        if "openlibrary.org/works/OL123W.json" in url:
+            return httpx.Response(200, json={"description": {"value": "A lone astronaut saves Earth using science."}})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(mock_http)
+    calls = {"author": 0, "book": 0}
+
+    async def fake_llm(system_prompt, user_prompt, **kwargs):
+        if "forfatterprofil" in system_prompt:
+            calls["author"] += 1
+            return {
+                "writing_style": "Nøgtern, teknisk og humoristisk",
+                "typical_themes": ["problemløsning", "rumfart", "overlevelse"],
+                "research_depth": "high",
+                "melodrama_risk": "low",
+                "short_summary": "Hard sci-fi med stærkt fokus på første-principper.",
+            }
+        if "bogprofil" in system_prompt:
+            calls["book"] += 1
+            return {
+                "primary_driver": "ideas_craft",
+                "realism_level": "hard_speculative",
+                "pacing": "fast",
+                "prose_style": "Direkte, analytisk og letlæselig",
+                "primary_themes": ["videnskab", "samarbejde", "overlevelse"],
+                "strengths": ["klog problemløsning", "godt tempo"],
+                "common_criticisms": ["lidt flade bipersoner", "teknisk jargon"],
+                "summary_of_appeal": "En opfindsom rumrejse bygget på realistisk fysik.",
+            }
+        if "Foreslå" in system_prompt:
+            return {
+                "proposals": [
+                    {"title": "Project Hail Mary", "author": "Andy Weir", "language": "en"},
+                    {"title": "Completely Hallucinated Fake Book", "author": "Ghost Author", "language": "en"},
+                ]
+            }
+        return {}
+
+    # AuthorProfile cached on second call
+    ap1 = asyncio.run(ensure_author_profile(db, "Andy Weir", cfg, transport=transport, llm_caller=fake_llm))
+    ap2 = asyncio.run(ensure_author_profile(db, "Andy Weir", cfg, transport=transport, llm_caller=fake_llm))
+    assert ap1["profile"]["research_depth"] == "high"
+    assert ap2["author_key"] == ap1["author_key"]
+    assert calls["author"] == 1
+
+    # BookProfile validated & cached
+    cand = upsert_book_candidate(db, {"title": "Project Hail Mary", "author": "Andy Weir", "source": "tbr"})
+    bp1 = asyncio.run(ensure_book_profile(db, cand, cfg, transport=transport, llm_caller=fake_llm))
+    bp2 = asyncio.run(ensure_book_profile(db, bp1, cfg, transport=transport, llm_caller=fake_llm))
+    assert bp1["profile"]["primary_driver"] == "ideas_craft"
+    assert bp2["id"] == bp1["id"]
+    assert calls["book"] == 1
+
+    # Hallucination verification gate: real passes, hallucinated is 100% rejected
+    verified_ok = asyncio.run(verify_book_candidate_externally("Project Hail Mary", "Andy Weir", cfg, transport=transport))
+    verified_bad = asyncio.run(verify_book_candidate_externally("Completely Hallucinated Fake Book", "Ghost Author", cfg, transport=transport))
+    assert verified_ok is not None and verified_ok["openlibrary_key"] == "/works/OL123W"
+    assert verified_bad is None
+
+    seeds, rejected = asyncio.run(
+        generate_llm_seed_candidates({"core_summary": "test", "hypotheses": []}, [], cfg, transport=transport, llm_caller=fake_llm)
+    )
+    assert len(seeds) == 1
+    assert seeds[0]["title"] == "Project Hail Mary"
+    assert rejected == 1
+
+
+# ---------------------------------------------------------------------
+# 3. Taste Synthesis, Beta 90d Time Decay, Hypotheses & A/B Calibration
+# ---------------------------------------------------------------------
+
+
+def test_taste_synthesis_incremental_full_and_calibration(tmp_path, monkeypatch):
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="test-key", enable_time_decay_beta=False)
+
+    t0 = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    upsert_signal(db, signal_key="gr:1", title="Fav 1", author="A", signal_type="favorite", weight=2.0, rating=5, signal_date="2025-01-01", updated_at=t0.isoformat())
+    upsert_signal(db, signal_key="gr:2", title="Like 1", author="B", signal_type="like", weight=1.0, rating=4, signal_date="2026-11-25", updated_at=t0.isoformat())
+    upsert_signal(db, signal_key="gr:3", title="Dislike 1", author="C", signal_type="dislike", weight=-1.0, rating=2, signal_date="2026-11-20", updated_at=t0.isoformat())
+
+    # Save an A/B calibration response (initially uncompressed)
+    save_calibration_responses(db, [{
+        "tested_axis": "Håndværk vs. melodrama",
+        "premise_a": "Ingeniører bygger en bro i 1400-tallet.",
+        "premise_b": "Et hedt trekantsdrama på et gods.",
+        "choice": "A",
+        "optional_note": "Elsker konkret faglighed",
+    }])
+
+    captured_prompts: list[dict] = []
+
+    async def fake_llm(system_prompt, user_prompt, **kwargs):
+        if "A/B-kalibreringskort" in system_prompt:
+            return {
+                "questions": [
+                    {"tested_axis": "Episk vs. intim", "premise_a": "Et århundrede.", "premise_b": "Én uge."},
+                    {"tested_axis": "Hard vs. soft", "premise_a": "Fysik-drevet.", "premise_b": "Psykologisk."},
+                    {"tested_axis": "Tempo", "premise_a": "Slow burn.", "premise_b": "Hurtigt plot."},
+                ]
+            }
+        data = json.loads(user_prompt)
+        captured_prompts.append({"sys": system_prompt, "user": data})
+        return {
+            "core_summary": "Brugeren foretrækker nøgtern, forskningsbaseret fiktion med stærkt håndværk.",
+            "hypotheses": [
+                {"id": "h1", "statement": "Elsker første-principper problemløsning", "polarity": "like"},
+                {"id": "h2", "statement": "Fravælger tungt familiedrama", "polarity": "dislike"},
+                {"id": "h3", "statement": "Sætter pris på rolig opbygning", "polarity": "nuance"},
+            ],
+        }
+
+    # First run: full synthesis
+    r1 = asyncio.run(synthesize_taste_summary(db, cfg, llm_caller=fake_llm, now=t0))
+    assert r1["mode"] == "full"
+    assert r1["calibrations_used"] == 1
+    assert len(list_calibration_responses(db, uncompressed_only=True)) == 0
+
+    # Confirm h1 and reject h2
+    apply_hypothesis_action(db, hypothesis_id="h1", action="confirm")
+    apply_hypothesis_action(db, hypothesis_id="h2", action="reject")
+
+    # Add 3 new signals -> triggers incremental mode
+    t1 = t0 + timedelta(days=5)
+    for idx in (4, 5, 6):
+        upsert_signal(db, signal_key=f"gr:{idx}", title=f"Book {idx}", author="D", signal_type="like", weight=1.0, rating=4, updated_at=t1.isoformat())
+
+    r2 = asyncio.run(synthesize_taste_summary(db, cfg, llm_caller=fake_llm, now=t1))
+    assert r2["mode"] == "incremental"
+    # Confirmed & rejected preserved, no duplicate of h1
+    hyps = get_taste_summary(db)["hypotheses"]
+    assert any(h["id"] == "h1" and h["status"] == "confirmed" for h in hyps)
+    assert any(h["id"] == "h2" and h["status"] == "rejected" for h in hyps)
+    assert len([h for h in hyps if "første-principper" in h["statement"].lower()]) == 1
+
+    # Enable Beta 90-day time decay -> full recompute loads ALL calibrations regardless of compressed_at
+    cfg_decay = save_discovery_config(db, enable_time_decay_beta=True)
+    r3 = asyncio.run(synthesize_taste_summary(db, cfg_decay, force_full=True, llm_caller=fake_llm, now=t1))
+    assert r3["mode"] == "full"
+    assert r3["time_decay_enabled"] is True
+    assert r3["calibrations_used"] == 1  # Previously compressed A/B was reloaded!
+    last_call = captured_prompts[-1]
+    assert "90 dage" in last_call["sys"]
+    assert any(s.get("recency") in ("recent_90d", "historical") for s in last_call["user"]["book_signals"])
+
+    # Calibration question generation
+    q_res = asyncio.run(generate_calibration_questions(db, cfg_decay, llm_caller=fake_llm))
+    assert q_res["status"] == "ok"
+    assert len(q_res["questions"]) == 3
+
+
+# ---------------------------------------------------------------------
+# 4. Blind 3x10 Reranker, Relative Wildcard Rescue & Truncated JSON Salvage
+# ---------------------------------------------------------------------
+
+
+def test_blind_reranker_wildcard_rescue_and_salvage(tmp_path, monkeypatch):
+    # Partial JSON salvage helper
+    truncated = '{"results": [{"candidate_index": 1, "reasoning": "God", "rerank_score": 82, "match_reason": "Fin"}, {"candidate_ind'
+    salvaged = extract_partial_json_array_objects(truncated, "results")
+    assert len(salvaged) == 1
+    assert salvaged[0]["rerank_score"] == 82
+
+    # Parse JSON stripping think block & fences
+    parsed = parse_json_object('<think>hmm</think>\n```json\n{"ok": true}\n```')
+    assert parsed == {"ok": True}
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="test-key")
+
+    # Seed 4 safe candidates + 2 wildcards
+    safe_cands = [
+        upsert_book_candidate(db, {"title": f"Safe Book {i}", "author": f"Author {i}", "source": "cf", "language": "en"})
+        for i in range(1, 5)
+    ]
+    wild_pass = upsert_book_candidate(db, {"title": "Wild Pass", "author": "W1", "source": "llm_seed", "language": "en"})
+    wild_fail = upsert_book_candidate(db, {"title": "Wild Fail", "author": "W2", "source": "llm_seed", "language": "en"})
+    upsert_book_candidate(db, {"title": "TBR One", "author": "T1", "source": "tbr", "language": "da", "pages": 320})
+
+    # Verify blindness: prompt must NOT contain 'llm_seed' or 'is_wildcard'
+    seen_prompts: list[str] = []
+
+    async def fake_rerank_llm(system_prompt, user_prompt, **kwargs):
+        if "bogprofil" in system_prompt:
+            return {
+                "primary_driver": "plot", "realism_level": "grounded_historical", "pacing": "steady",
+                "prose_style": "Klar", "primary_themes": ["historie", "håndværk"],
+                "strengths": ["god"], "common_criticisms": ["lidt lang"], "summary_of_appeal": "Fin bog.",
+            }
+        if "forfatterprofil" in system_prompt:
+            return {
+                "writing_style": "Klar", "typical_themes": ["historie"],
+                "research_depth": "high", "melodrama_risk": "low", "short_summary": "God forfatter.",
+            }
+        if "Foreslå" in system_prompt:
+            return {"proposals": []}
+        seen_prompts.append(user_prompt)
+        data = json.loads(user_prompt)
+        results = []
+        for c in data["candidates"]:
+            t = c["title"]
+            # safe median = median([60, 70, 80, 90]) = 75
+            score_map = {
+                "Safe Book 1": 60,
+                "Safe Book 2": 70,
+                "Safe Book 3": 80,
+                "Safe Book 4": 90,
+                "Wild Pass": 85,   # >= 75 AND >= 70 -> RESCUED!
+                "Wild Fail": 72,   # >= 70 BUT < safe_median (75) -> NOT rescued!
+                "TBR One": 88,
+            }
+            results.append({
+                "candidate_index": c["candidate_index"],
+                "reasoning": "Analyseret før score.",
+                "rerank_score": score_map.get(t, 50),
+                "match_reason": f"Matcher fordi {t}.",
+            })
+        return {"results": results}
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(404))
+    res = asyncio.run(run_discovery_pipeline(db, feed_type="for_you", cfg=cfg, transport=transport, llm_caller=fake_rerank_llm, seed=42))
+    assert res["status"] == "completed"
+    assert res["wildcards_rescued"] == 1
+    assert seen_prompts and "llm_seed" not in seen_prompts[0] and "is_wildcard" not in seen_prompts[0]
+
+    feed = get_recommendation_feed(db, "for_you")
+    titles = {x["title"]: x for x in feed}
+    assert "Wild Pass" in titles and titles["Wild Pass"]["is_wildcard_rescue"] is True
+    assert "Wild Fail" not in titles
+    assert len(titles) == 5
+
+    # Also test TBR ranking
+    tbr_res = asyncio.run(run_discovery_pipeline(db, feed_type="tbr", cfg=cfg, transport=transport, llm_caller=fake_rerank_llm, seed=42))
+    assert tbr_res["ranked"] == 1
+    tbr_feed = get_recommendation_feed(db, "tbr")
+    assert tbr_feed[0]["title"] == "TBR One"
+    assert tbr_feed[0]["rerank_score"] == 88.0
+
+
+# ---------------------------------------------------------------------
+# 5. Concept Hunters ("Bog-Jagter")
+# ---------------------------------------------------------------------
+
+
+def test_concept_hunt_scoring_gate_and_edit_reset(tmp_path, monkeypatch):
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="test-key")
+
+    upsert_book_candidate(db, {"title": "The Cathedral Builder", "author": "Craft Master", "language": "en", "source": "hunt"})
+    upsert_book_candidate(db, {"title": "Pure Romance", "author": "Drama Queen", "language": "en", "source": "hunt"})
+
+    hunt = create_hunt(
+        db,
+        name="Historisk håndværk",
+        description="Bøger om middelalderligt byggeri og første-principper.",
+        seed_authors=["Craft Master"],
+        languages=["en", "da"],
+    )
+
+    async def fake_hunt_llm(system_prompt, user_prompt, **kwargs):
+        if "Foreslå" in system_prompt:
+            return {"proposals": []}
+        if "bogprofil" in system_prompt:
+            return {
+                "primary_driver": "ideas_craft", "realism_level": "grounded_historical", "pacing": "steady",
+                "prose_style": "Nøgtern", "primary_themes": ["byggeri", "historie"],
+                "strengths": ["faglig dybde"], "common_criticisms": ["langsom start"], "summary_of_appeal": "Fin.",
+            }
+        data = json.loads(user_prompt)
+        out = []
+        for c in data["candidates"]:
+            if c["title"] == "The Cathedral Builder":
+                out.append({
+                    "candidate_index": c["candidate_index"],
+                    "reasoning": "Rammer håndværk og smag.",
+                    "concept_score": 90,
+                    "taste_score": 80,
+                    "evidence_summary": "Fokus på stenhuggeri og arkitektur.",
+                    "taste_match_reason": "Passer til præferencen for research.",
+                })
+            else:
+                out.append({
+                    "candidate_index": c["candidate_index"],
+                    "reasoning": "Ingen håndværk.",
+                    "concept_score": 30,  # Below 60 gate!
+                    "taste_score": 90,
+                    "evidence_summary": "Kun romantik.",
+                    "taste_match_reason": "Matcher ikke.",
+                })
+        return {"results": out}
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(404))
+    res = asyncio.run(run_book_hunt(db, hunt["id"], cfg=cfg, transport=transport, llm_caller=fake_hunt_llm))
+    assert res["matches_above_gate"] == 1
+
+    feed = get_hunt_feed(db, hunt["id"])
+    assert len(feed) == 1
+    assert feed[0]["title"] == "The Cathedral Builder"
+    # combined = 0.45 * 90 + 0.55 * 80 = 40.5 + 44.0 = 84.5
+    assert feed[0]["combined_score"] == 84.5
+
+    # Updating description clears stale matches
+    updated = update_hunt(db, hunt["id"], description="Tidlig medicin og kirurgi i 1800-tallet.")
+    assert updated["match_count"] == 0
+    assert get_hunt_feed(db, hunt["id"]) == []
+
+
+# ---------------------------------------------------------------------
+# 6. API Endpoints, Actions, Background Queue, Graceful Degradation & Two-Zone Security
+# ---------------------------------------------------------------------
+
+
+def test_discovery_api_graceful_no_llm_actions_queue_and_security(tmp_path, monkeypatch):
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    book_job_queue._jobs.clear()
+    # Explicitly no LLM API key (graceful degradation mode)
+    monkeypatch.delenv("ORDPRESSE_LLM_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    cand_da = upsert_book_candidate(db, {"goodreads_id": "55501", "title": "Dansk Kort Bog", "author": "Hans Jensen", "language": "da", "pages": 240, "source": "cf"})
+    cand_en = upsert_book_candidate(db, {"goodreads_id": "55502", "title": "Long English Book", "author": "Jane Smith", "language": "en", "pages": 820, "source": "cf"})
+
+    monkeypatch.setattr(
+        goodreads_service,
+        "add_to_want_to_read",
+        AsyncMock(return_value={"status": "synced", "remote_synced": True, "goodreads_book_id": "55501", "detail": ""}),
+    )
+
+    with TestClient(app) as client:
+        # Security Layer 1: External Cloudflare request must get 404
+        ext_resp = client.get("/api/discovery/feed", headers={"CF-Connecting-IP": "1.2.3.4"})
+        assert ext_resp.status_code == 404
+
+        # Security Layer 2: Unauthenticated LAN request must get 401
+        client.cookies.clear()
+        unauth_resp = client.get("/api/discovery/feed")
+        assert unauth_resp.status_code == 401
+
+        # Authenticate LAN session
+        client.cookies.set("ordpresse_session", create_session_token(db))
+
+        # Queue background discovery run without LLM key (metadata-only fallback)
+        run_resp = client.post("/api/discovery/run?feed=for_you")
+        assert run_resp.status_code == 202
+        assert run_resp.json()["status"] == "queued"
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            jobs = client.get("/api/discovery/jobs").json()
+            if jobs["active_count"] == 0:
+                break
+            time.sleep(0.05)
+
+        feed_all = client.get("/api/discovery/feed?feed=for_you").json()
+        assert feed_all["mode"] == "metadata_only"
+        assert feed_all["count"] == 2
+
+        # Filter by language and max_pages
+        feed_da = client.get("/api/discovery/feed?feed=for_you&language=da&max_pages=300").json()
+        assert [x["id"] for x in feed_da["items"]] == [cand_da["id"]]
+
+        # + Want-to-Read action
+        wtr_resp = client.post(f"/api/discovery/candidates/{cand_da['id']}/want-to-read")
+        assert wtr_resp.status_code == 200
+        assert wtr_resp.json()["remote_synced"] is True
+
+        # Dismiss action removes book immediately and logs negative signal
+        dis_resp = client.post(f"/api/discovery/candidates/{cand_en['id']}/dismiss")
+        assert dis_resp.status_code == 200
+        assert dis_resp.json()["signal"]["signal_type"] == "dismissed"
+
+        feed_after = client.get("/api/discovery/feed?feed=for_you").json()
+        assert all(x["id"] != cand_en["id"] for x in feed_after["items"])
+
+        # Calibration gracefully reports not_configured without LLM key (no 500)
+        cal_resp = client.post("/api/discovery/calibration/generate")
+        assert cal_resp.status_code == 200
+        assert cal_resp.json()["status"] == "not_configured"
+
+
+# ---------------------------------------------------------------------
+# 7. Adversarial Review Regression Tests (#1-#9)
+# ---------------------------------------------------------------------
+
+
+def test_resync_idempotency_and_no_duplicate_dnf(tmp_path, monkeypatch):
+    """Unchanged Goodreads re-sync must NOT bump updated_at or create duplicate norm: DNF signals."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    now_ts = int(datetime(2026, 12, 28, tzinfo=timezone.utc).timestamp())
+    old_ts = now_ts - 80 * 86400
+
+    # CrossPoint has stagnant 22% progress for a book that IS rated on Goodreads
+    db.upsert_crosspoint_snapshot({
+        "document": "doc_dup", "title": "Shared Book", "authors": "Known Author",
+        "percentage": 22.0, "status": "reading", "remote_timestamp": old_ts,
+    })
+
+    class FakeGR:
+        async def fetch_read_shelf(self, max_pages=3):
+            return [{
+                "goodreads_book_id": "777",
+                "title": "Shared Book",
+                "author": "Known Author",
+                "rating": 5,
+                "review_text": "Top!",
+                "date_read": "2026-05-01",
+            }]
+
+        async def refresh_want_to_read(self, force=False):
+            return []
+
+    asyncio.run(sync_discovery_signals(db, FakeGR(), fetch_remote=True, now_ts=now_ts))
+    sig_before = list_signals(db)[0]
+    old_upd = "2026-01-01T00:00:00+00:00"
+    with db._write_lock:
+        with db.cache_conn:
+            db.cache_conn.execute(
+                "UPDATE discovery_signals SET updated_at = ? WHERE signal_key = ?",
+                (old_upd, sig_before["signal_key"]),
+            )
+
+    # Re-sync with identical data must keep updated_at unchanged
+    asyncio.run(sync_discovery_signals(db, FakeGR(), fetch_remote=True, now_ts=now_ts))
+    sig_after = list_signals(db)[0]
+    assert sig_after["updated_at"] == old_upd
+
+    # Re-sync with fetch_remote=False must NOT emit a duplicate norm: DNF row
+    asyncio.run(sync_discovery_signals(db, FakeGR(), fetch_remote=False, now_ts=now_ts))
+    all_sigs = list_signals(db)
+    assert len(all_sigs) == 1
+    assert all_sigs[0]["signal_key"] == "gr:777"
+    assert all_sigs[0]["signal_type"] == "favorite"
+
+
+def test_taste_profiles_signal_books_and_allows_few_new_hypotheses(tmp_path, monkeypatch):
+    """synthesize_taste_summary must profile unprofiled signal books and NOT fail when <3 new hypotheses returned."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="test-key")
+    c1 = upsert_book_candidate(db, {"goodreads_id": "11", "title": "Book A", "author": "Auth A", "source": "signal"})
+    upsert_signal(db, signal_key="gr:11", goodreads_id="11", title="Book A", author="Auth A", signal_type="favorite", weight=2.0, rating=5, candidate_id=c1["id"])
+    upsert_signal(db, signal_key="gr:12", goodreads_id="12", title="Book B", author="Auth B", signal_type="like", weight=1.0, rating=4)
+
+    # Seed existing summary with 8 confirmed hypotheses
+    from ordpresse.services.discovery.store import save_taste_summary
+    save_taste_summary(
+        db,
+        core_summary="Eksisterende profil",
+        hypotheses=[{"id": f"h{i}", "statement": f"Bekræftet udsagn {i}", "polarity": "like", "status": "confirmed"} for i in range(1, 9)],
+        time_decay_enabled=False,
+        signals_count_at_gen=2,
+        generated_at="2026-01-01T00:00:00+00:00",
+    )
+
+    profile_calls = {"count": 0}
+    saw_book_profile = {"ok": False}
+
+    async def fake_llm(system_prompt, user_prompt, **kwargs):
+        if "kondenseret bogprofil" in system_prompt:
+            profile_calls["count"] += 1
+            return {
+                "primary_driver": "ideas_craft", "realism_level": "grounded_historical", "pacing": "steady",
+                "prose_style": "Præcis", "primary_themes": ["håndværk", "historie"],
+                "strengths": ["dybde"], "common_criticisms": ["langsom"], "summary_of_appeal": "Fin bog.",
+            }
+        data = json.loads(user_prompt)
+        if any("book_profile" in s for s in data.get("book_signals", [])):
+            saw_book_profile["ok"] = True
+        # Return only 1 new hypothesis (previously crashed with ValidationError min_length=3!)
+        return {
+            "core_summary": "Opdateret profil med mange bekræftede hypoteser.",
+            "hypotheses": [{"id": "new1", "statement": "Foretrækker nøgterne dialoger", "polarity": "like"}],
+        }
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(404))
+    res = asyncio.run(synthesize_taste_summary(db, cfg, force_full=True, transport=transport, llm_caller=fake_llm))
+    assert res["status"] == "completed"
+    assert profile_calls["count"] >= 1
+    assert saw_book_profile["ok"] is True
+    assert len(res["summary"]["hypotheses"]) == 9
+
+
+def test_transient_llm_error_preserves_existing_feed_and_hunt_cascade(tmp_path, monkeypatch):
+    """Empty rerank output with warnings must preserve book_recommendations; delete_hunt leaves 0 orphans."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="test-key")
+    cand = upsert_book_candidate(db, {"goodreads_id": "901", "title": "Kept Book", "author": "Good Auth", "source": "cf"})
+    from ordpresse.services.discovery.store import delete_hunt, replace_or_upsert_recommendations, upsert_hunt_match
+    replace_or_upsert_recommendations(db, "for_you", [{"candidate_id": cand["id"], "rerank_score": 88.0, "match_reason": "God"}])
+
+    async def failing_llm(system_prompt, user_prompt, **kwargs):
+        if "bogprofil" in system_prompt:
+            return {
+                "primary_driver": "plot", "realism_level": "contemporary_realistic", "pacing": "fast",
+                "prose_style": "Klar", "primary_themes": ["spænding", "drama"],
+                "strengths": ["godt tempo"], "common_criticisms": ["kort"], "summary_of_appeal": "Fin.",
+            }
+        raise RuntimeError("Simulated 429 rate limit")
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(404))
+    res = asyncio.run(run_discovery_pipeline(db, feed_type="for_you", cfg=cfg, transport=transport, llm_caller=failing_llm))
+    assert res["status"] == "partial_error"
+    assert len(get_recommendation_feed(db, "for_you")) == 1  # NOT wiped!
+
+    # Delete hunt must remove all matches (no orphans)
+    hunt = create_hunt(db, name="Test Hunt", description="Test beskrivelse for cascade sletning.")
+    upsert_hunt_match(db, hunt_id=hunt["id"], candidate_id=cand["id"], concept_score=80, taste_score=75)
+    assert delete_hunt(db, hunt["id"]) is True
+    rem = db.cache_conn.execute("SELECT COUNT(*) FROM book_hunt_matches WHERE hunt_id = ?", (hunt["id"],)).fetchone()[0]
+    assert rem == 0
+
+
+def test_candidate_goodreads_id_collision_no_integrity_error(tmp_path, monkeypatch):
+    """Merging candidate metadata when goodreads_id belongs to another row must not raise IntegrityError."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    r1 = upsert_book_candidate(db, {"goodreads_id": "444", "title": "Original Title", "author": "Auth X", "source": "cf"})
+    r2 = upsert_book_candidate(db, {"openlibrary_key": "/works/OL999W", "title": "Alt Title", "author": "Auth Y", "source": "hunt"})
+    assert r1["id"] != r2["id"]
+    # Merging with conflicting goodreads_id resolves cleanly without IntegrityError
+    merged = upsert_book_candidate(db, {"openlibrary_key": "/works/OL999W", "goodreads_id": "444", "title": "Alt Title", "author": "Auth Y", "source": "hunt"})
+    assert merged["id"] in (r1["id"], r2["id"])
+
+
+def test_llm_client_http_retry_and_ssrf_blocking():
+    """Test call_json_llm HTTP path + retry + HTTP error + SSRF blocking on obfuscated metadata IPs."""
+    from ordpresse.services.discovery.llm_client import call_json_llm, validate_llm_base_url
+
+    for bad_url in (
+        "http://metadata.google.internal/v1",
+        "http://169.254.169.254/v1",
+        "http://2852039166/v1",  # decimal 169.254.169.254
+        "http://[::ffff:169.254.169.254]/v1",
+    ):
+        with pytest.raises(ValueError):
+            validate_llm_base_url(bad_url)
+
+    # LAN / local Ollama remains allowed
+    assert validate_llm_base_url("http://127.0.0.1:11434/v1") == "http://127.0.0.1:11434/v1"
+
+    attempts = {"n": 0}
+
+    def mock_llm_http(request: httpx.Request) -> httpx.Response:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "NOT JSON AT ALL"}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}]})
+
+    cfg = {"llm_api_key": "sk-test", "llm_api_base_url": "https://api.example.com/v1", "llm_model": "test-model"}
+    out = asyncio.run(
+        call_json_llm(cfg, system_prompt="sys", user_prompt="usr", retries=1, transport=httpx.MockTransport(mock_llm_http))
+    )
+    assert out == {"ok": True}
+    assert attempts["n"] == 2
+
+    def mock_500(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="Internal failure")
+
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        asyncio.run(call_json_llm(cfg, system_prompt="sys", user_prompt="usr", transport=httpx.MockTransport(mock_500)))
+
+
+def test_hardcover_cached_tags_dict_parsing():
+    """Hardcover cached_tags dict format must extract actual tag names and moods, not dict keys."""
+    from ordpresse.services.discovery.enrichment import _parse_hardcover_result_fields
+
+    parsed = _parse_hardcover_result_fields(
+        {
+            "id": 42,
+            "title": "Test Book",
+            "author_names": ["Author A"],
+            "cached_tags": {
+                "Genre": [{"tag": "Historical Fiction"}, {"name": "Science"}],
+                "Mood": [{"tag": "Reflective"}, "Analytical"],
+            },
+        },
+        "Test Book",
+        "Author A",
+    )
+    assert "Historical Fiction" in parsed["tags"]
+    assert "Science" in parsed["tags"]
+    assert "Genre" not in parsed["tags"]
+    assert "Reflective" in parsed["moods"]
+    assert "Analytical" in parsed["moods"]
+
+
+def test_discovery_queue_does_not_block_download_queue():
+    """Slow discovery job must run on separate queue so book downloads are never blocked."""
+    import asyncio as _asyncio
+    from ordpresse.services.book_jobs import BookJobQueueService
+
+    svc = BookJobQueueService(mirror_prober=None, laundry_service=None, fxl_converter=None)
+
+    async def _run():
+        started_dl = _asyncio.Event()
+        disc_gate = _asyncio.Event()
+
+        async def slow_discovery(job):
+            await disc_gate.wait()
+            return {"status": "done"}
+
+        async def fake_dl(job):
+            started_dl.set()
+            job.status = "done"
+            job.progress_pct = 100
+
+        svc._run_download_job = fake_dl  # type: ignore[method-assign]
+        svc.enqueue_discovery("disc:test", "Slow Discovery", slow_discovery)
+        svc.enqueue_download("0" * 32, title="Fast Book", author="Author", target_format="epub")
+        await _asyncio.wait_for(started_dl.wait(), timeout=2.0)
+        disc_gate.set()
+        await svc.wait_until_idle(timeout=2.0)
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------
+# 8. Round 2 Regression Tests
+# ---------------------------------------------------------------------
+
+
+def test_book_job_queue_separate_event_loops():
+    """Starting discovery worker on a new loop must not leave download worker bound to an old closed loop."""
+    from ordpresse.services.book_jobs import BookJobQueueService
+
+    svc = BookJobQueueService(mirror_prober=None, laundry_service=None, fxl_converter=None)
+
+    async def _run_dl():
+        done = asyncio.Event()
+
+        async def fake_dl(job):
+            done.set()
+            job.status = "done"
+
+        svc._run_download_job = fake_dl  # type: ignore[method-assign]
+        svc.enqueue_download("1" * 32, title="Loop 1 Book", author="A", target_format="epub")
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+
+    async def _run_both_new_loop():
+        disc_done = asyncio.Event()
+        dl_done = asyncio.Event()
+
+        async def fake_disc(job):
+            disc_done.set()
+            return {"ok": True}
+
+        async def fake_dl(job):
+            dl_done.set()
+            job.status = "done"
+
+        svc._run_download_job = fake_dl  # type: ignore[method-assign]
+        # Start discovery FIRST on loop 2, then download on loop 2
+        svc.enqueue_discovery("disc:loop2", "Loop 2 Disc", fake_disc)
+        svc.enqueue_download("2" * 32, title="Loop 2 Book", author="B", target_format="epub")
+        await asyncio.wait_for(disc_done.wait(), timeout=2.0)
+        await asyncio.wait_for(dl_done.wait(), timeout=2.0)
+
+    asyncio.run(_run_dl())
+    asyncio.run(_run_both_new_loop())
+
+
+def test_goodreads_add_wtr_no_local_id_pollution_and_auth_expiry(tmp_path, monkeypatch):
+    """add_to_want_to_read must never insert 'local:...' into goodreads_want_to_read and must expire session on auth error."""
+    from ordpresse.services.goodreads_sync import GoodreadsSyncService
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    db.save_goodreads_config(enabled=True, cookie_header="session-id=expired", user_id="123", session_valid=True)
+
+    def expired_gr(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text="<title>Sign in</title><form name='ap_signin_form'>Sign in</form>",
+            request=httpx.Request("GET", "https://www.goodreads.com/user/sign_in"),
+        )
+
+    gr = GoodreadsSyncService(db=db, transport=httpx.MockTransport(expired_gr))
+    # Auth error on fetch_read_shelf marks session invalid
+    assert asyncio.run(gr.fetch_read_shelf()) == []
+    assert db.get_goodreads_config()["session_valid"] is False
+
+    # Reset valid flag and verify add_to_want_to_read marks expired + does NOT pollute goodreads_want_to_read
+    db.save_goodreads_config(session_valid=True)
+    res = asyncio.run(gr.add_to_want_to_read(goodreads_book_id="", title="Unmapped Book", author="No ID"))
+    assert res["status"] == "needs_auth"
+    assert db.get_goodreads_config()["session_valid"] is False
+    assert db.list_goodreads_want_to_read() == []
+
+    # API endpoint still promotes candidate to local TBR pool without polluting goodreads_want_to_read
+    cand = upsert_book_candidate(db, {"title": "Promote Me", "author": "Auth Z", "source": "cf"})
+    monkeypatch.setattr(goodreads_service, "add_to_want_to_read", AsyncMock(return_value={"status": "local_only", "remote_synced": False, "goodreads_book_id": "", "detail": ""}))
+    with TestClient(app) as client:
+        r = client.post(f"/api/discovery/candidates/{cand['id']}/want-to-read")
+        assert r.status_code == 200
+    assert any(c["id"] == cand["id"] for c in list_book_candidates(db, source="tbr"))
+
+
+def test_parse_gr_book_page_no_soup_fallback_and_next_data():
+    """Without relatedWorks container, must NOT scrape unrelated links or self; __NEXT_DATA__ must work."""
+    html_no_container = """
+    <html><body>
+      <nav><a href="/book/show/99999-nav-link">Nav Book</a></nav>
+      <a href="/book/show/11111-self">Self Book</a>
+    </body></html>
+    """
+    ctx1 = parse_book_page_discovery_context(html_no_container, current_book_id="11111")
+    assert ctx1["similar_books"] == []
+
+    next_json = {
+        "props": {
+            "pageProps": {
+                "book": {
+                    "__typename": "Book",
+                    "title": "Main Book",
+                    "description": "<p>A detailed historical craft novel.</p>",
+                    "bookGenres": [{"genre": {"name": "Historical Fiction"}}],
+                    "similarBooks": [
+                        {"__typename": "Book", "legacyId": "11111", "title": "Main Book"},
+                        {"__typename": "Book", "legacyId": "22222", "title": "Real Neighbor", "primaryContributorEdge": {"node": {"name": "Neighbor Auth"}}},
+                    ],
+                }
+            }
+        }
+    }
+    html_next = f'<html><body><script id="__NEXT_DATA__" type="application/json">{json.dumps(next_json)}</script></body></html>'
+    ctx2 = parse_book_page_discovery_context(html_next, current_book_id="11111")
+    assert "historical craft" in ctx2["description"]
+    assert "Historical Fiction" in ctx2["tags"]
+    assert len(ctx2["similar_books"]) == 1
+    assert ctx2["similar_books"][0]["goodreads_id"] == "22222"
+
+
+def test_clear_llm_key_disables_env_fallback(tmp_path, monkeypatch):
+    """Clearing LLM API key must disable LLM even when ORDPRESSE_LLM_API_KEY env var is set."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    monkeypatch.setenv("ORDPRESSE_LLM_API_KEY", "sk-env-secret-123456")
+
+    with TestClient(app) as client:
+        c0 = client.get("/api/discovery/config").json()
+        assert c0["llm_configured"] is True
+        assert c0["llm_key_source"] == "env"
+
+        c1 = client.patch("/api/discovery/config", json={"clear_llm_api_key": True}).json()
+        assert c1["llm_configured"] is False
+        assert c1["llm_key_source"] == "disabled"
+
+        c2 = client.patch("/api/discovery/config", json={"llm_api_key": "sk-db-new-999999"}).json()
+        assert c2["llm_configured"] is True
+        assert c2["llm_key_source"] == "db"
+
+
+def test_strict_language_filter_and_proxy_safe_signal_patch(tmp_path, monkeypatch):
+    """Selecting language=da must exclude unknown-language books; PATCH /api/discovery/signals handles '/' in title."""
+    from ordpresse.services.discovery.store import replace_or_upsert_recommendations
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    c_da = upsert_book_candidate(db, {"title": "Rødder i jorden", "author": "Dansk Forf", "language": "da", "source": "cf"})
+    c_unk = upsert_book_candidate(db, {"title": "Dune", "author": "Frank Herbert", "language": "", "source": "cf"})
+    replace_or_upsert_recommendations(db, "for_you", [
+        {"candidate_id": c_da["id"], "rerank_score": 80.0, "match_reason": "da"},
+        {"candidate_id": c_unk["id"], "rerank_score": 90.0, "match_reason": "unknown"},
+    ])
+    da_only = get_recommendation_feed(db, "for_you", language="da")
+    assert [x["id"] for x in da_only] == [c_da["id"]]
+
+    sig_key = "norm:krig/fred::tolstoj"
+    upsert_signal(db, signal_key=sig_key, title="Krig/Fred", author="Tolstoj", signal_type="dnf", weight=-1.0, progress_pct=20.0)
+    with TestClient(app) as client:
+        r = client.patch("/api/discovery/signals", json={"signal_key": sig_key, "dnf_overridden": True})
+        assert r.status_code == 200
+        assert r.json()["signal"]["dnf_overridden"] is True
+
+
+def test_rejected_hypothesis_cap_and_idempotent_reject(tmp_path, monkeypatch):
+    """Rejected hypotheses must be capped at 20, and rejecting an already-rejected hypothesis returns changed=False."""
+    from ordpresse.services.discovery.store import save_taste_summary
+    from ordpresse.services.discovery.taste import _merge_hypotheses
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    many_rejected = [
+        {"id": f"r{i}", "statement": f"Afvist udsagn nummer {i} om emne {i}", "polarity": "dislike", "status": "rejected"}
+        for i in range(30)
+    ]
+    merged = _merge_hypotheses([], many_rejected)
+    assert len([h for h in merged if h["status"] == "rejected"]) == 20
+
+    save_taste_summary(
+        db,
+        core_summary="Test",
+        hypotheses=[{"id": "h1", "statement": "Afvist ting", "polarity": "dislike", "status": "rejected"}],
+        time_decay_enabled=False,
+        signals_count_at_gen=1,
+    )
+    _, changed = apply_hypothesis_action(db, hypothesis_id="h1", action="reject")
+    assert changed is False
+
+
+def test_hardcover_cover_host_allowed():
+    """assets.hardcover.app must be permitted by metadata_enrichment cover proxy allowlist."""
+    from ordpresse.services.metadata_enrichment import _is_allowed_cover_url
+
+    assert _is_allowed_cover_url("https://assets.hardcover.app/edition/12345/cover.jpg") != ""
+
+
+# ---------------------------------------------------------------------
+# 9. Round 5 Regression Tests
+# ---------------------------------------------------------------------
+
+
+def test_multidevice_dnf_aggregation_and_stale_dnf_cleanup(tmp_path, monkeypatch):
+    """Recent/progressed KOReader entry must override stagnant CrossPoint DNF and delete stale implicit DNF."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    now_ts = int(datetime(2026, 12, 28, tzinfo=timezone.utc).timestamp())
+    old_ts = now_ts - 80 * 86400
+    recent_ts = now_ts - 5 * 86400
+
+    # CrossPoint stuck at 22% (80d old), KOReader progressed to 80% (5d old) -> NOT DNF
+    db.upsert_crosspoint_snapshot({
+        "document": "doc_multi", "title": "Multi Device Book", "authors": "Sync Author",
+        "percentage": 22.0, "status": "reading", "remote_timestamp": old_ts,
+    })
+    db.upsert_reading_progress(
+        partial_md5="koreader_multi",
+        title="Multi Device Book",
+        author="Sync Author",
+        percentage=80.0,
+    )
+    with db._write_lock:
+        with db.cache_conn:
+            db.cache_conn.execute(
+                "UPDATE reading_progress SET updated_at = ? WHERE partial_md5 = ?",
+                (recent_ts, "koreader_multi"),
+            )
+
+    # Book 2: previously recorded implicit DNF, now resumed recently on CrossPoint
+    db.upsert_crosspoint_snapshot({
+        "document": "doc_resumed", "title": "Resumed Book", "authors": "Comeback Author",
+        "percentage": 24.0, "status": "reading", "remote_timestamp": old_ts,
+    })
+    res1 = asyncio.run(sync_discovery_signals(db, None, fetch_remote=False, now_ts=now_ts))
+    assert res1["dnf_synced"] == 1
+    sigs1 = {s["title"]: s for s in list_signals(db)}
+    assert "Multi Device Book" not in sigs1
+    assert sigs1["Resumed Book"]["signal_type"] == "dnf"
+
+    # Now user resumes "Resumed Book" (recent timestamp at 28%)
+    db.upsert_crosspoint_snapshot({
+        "document": "doc_resumed", "title": "Resumed Book", "authors": "Comeback Author",
+        "percentage": 28.0, "status": "reading", "remote_timestamp": recent_ts,
+    })
+    res2 = asyncio.run(sync_discovery_signals(db, None, fetch_remote=False, now_ts=now_ts))
+    assert res2["dnf_synced"] == 0
+    sigs2 = {s["title"]: s for s in list_signals(db)}
+    assert "Resumed Book" not in sigs2
+
+
+def test_patch_taste_summary_409_does_not_mutate_when_locked(tmp_path, monkeypatch):
+    """Holding _taste_recompute_lock must return 409 WITHOUT persisting enable_time_decay_beta or hypothesis edits."""
+    from ordpresse.services.discovery.store import save_taste_summary
+    from ordpresse.web.routers import discovery as disc_router
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    save_discovery_config(db, llm_api_key="sk-test", enable_time_decay_beta=False)
+    save_taste_summary(
+        db,
+        core_summary="Original",
+        hypotheses=[{"id": "h1", "statement": "Original stmt", "polarity": "like", "status": "inferred"}],
+        time_decay_enabled=False,
+        signals_count_at_gen=1,
+    )
+
+    async def _run():
+        async with disc_router._taste_recompute_lock:
+            with TestClient(app) as client:
+                r1 = client.patch("/api/discovery/taste-summary", json={"enable_time_decay_beta": True})
+                assert r1.status_code == 409
+                r2 = client.patch(
+                    "/api/discovery/taste-summary",
+                    json={"hypothesis": {"id": "h1", "action": "reject"}},
+                )
+                assert r2.status_code == 409
+                # Non-recomputing confirm still works instantly
+                r3 = client.patch(
+                    "/api/discovery/taste-summary",
+                    json={"hypothesis": {"id": "h1", "action": "confirm"}},
+                )
+                assert r3.status_code == 200
+
+    asyncio.run(_run())
+    assert db.cache_conn.execute("SELECT enable_time_decay_beta FROM discovery_config WHERE id = 1").fetchone()[0] == 0
+    hyps = get_taste_summary(db)["hypotheses"]
+    assert hyps[0]["status"] == "confirmed"
+
+
+def test_clear_hardcover_token_disables_env_fallback(tmp_path, monkeypatch):
+    """Clearing Hardcover token must disable env fallback until a new token is explicitly saved."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    monkeypatch.setenv("HARDCOVER_API_TOKEN", "hc-env-secret-123456")
+
+    with TestClient(app) as client:
+        c0 = client.get("/api/discovery/config").json()
+        assert c0["hardcover_configured"] is True
+        assert c0["hardcover_token_source"] == "env"
+
+        c1 = client.patch("/api/discovery/config", json={"clear_hardcover_token": True}).json()
+        assert c1["hardcover_configured"] is False
+        assert c1["hardcover_disabled"] is True
+        assert c1["hardcover_token_source"] == "disabled"
+
+        c2 = client.patch("/api/discovery/config", json={"hardcover_api_token": "hc-db-new-999999"}).json()
+        assert c2["hardcover_configured"] is True
+        assert c2["hardcover_disabled"] is False
+        assert c2["hardcover_token_source"] == "db"
+
+
+def test_hunt_and_tbr_metadata_to_llm_upgrade_and_hunt_partial_error(tmp_path, monkeypatch):
+    """Upgrading from metadata-only to LLM re-evaluates metadata-scored hunt & TBR rows with force=False; hunt returns partial_error on total LLM failure."""
+    from ordpresse.services.discovery.store import get_hunt
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    # 1. Hunt: run once without LLM (metadata-only), then with LLM (force=False)
+    upsert_book_candidate(db, {"title": "Bridge Builders", "author": "Craft Auth", "language": "en", "source": "hunt"})
+    hunt = create_hunt(db, name="Bridges", description="Historical bridge engineering", seed_authors=["Craft Auth"], languages=["en"])
+    cfg_no_llm = save_discovery_config(db, llm_api_key="", llm_disabled=True)
+    transport = httpx.MockTransport(lambda req: httpx.Response(404))
+    res_meta = asyncio.run(run_book_hunt(db, hunt["id"], cfg=cfg_no_llm, transport=transport))
+    assert res_meta["mode"] == "metadata_only"
+    assert res_meta["evaluated"] == 1
+
+    # Now with LLM: must re-evaluate the metadata-only row even when force=False
+    cfg_llm = save_discovery_config(db, llm_api_key="sk-test", llm_disabled=False)
+
+    async def fail_eval_llm(system_prompt, user_prompt, **kwargs):
+        if "Foreslå" in system_prompt:
+            return {"proposals": []}
+        if "bogprofil" in system_prompt:
+            return {
+                "primary_driver": "ideas_craft", "realism_level": "grounded_historical", "pacing": "steady",
+                "prose_style": "Nøgtern", "primary_themes": ["byggeri", "historie"],
+                "strengths": ["dybde"], "common_criticisms": ["langsom"], "summary_of_appeal": "Fin.",
+            }
+        raise RuntimeError("Simulated LLM outage")
+
+    res_fail = asyncio.run(run_book_hunt(db, hunt["id"], cfg=cfg_llm, force=False, transport=transport, llm_caller=fail_eval_llm))
+    assert res_fail["status"] == "partial_error"
+
+    async def ok_eval_llm(system_prompt, user_prompt, **kwargs):
+        if "Foreslå" in system_prompt:
+            return {"proposals": []}
+        if "bogprofil" in system_prompt:
+            return {
+                "primary_driver": "ideas_craft", "realism_level": "grounded_historical", "pacing": "steady",
+                "prose_style": "Nøgtern", "primary_themes": ["byggeri", "historie"],
+                "strengths": ["dybde"], "common_criticisms": ["langsom"], "summary_of_appeal": "Fin.",
+            }
+        data = json.loads(user_prompt)
+        return {
+            "results": [
+                {
+                    "candidate_index": c["candidate_index"],
+                    "reasoning": "AI vurderet.",
+                    "concept_score": 88,
+                    "taste_score": 82,
+                    "evidence_summary": "Fokus på brobygning.",
+                    "taste_match_reason": "Passer til smag.",
+                }
+                for c in data["candidates"]
+            ]
+        }
+
+    res_llm = asyncio.run(run_book_hunt(db, hunt["id"], cfg=cfg_llm, force=False, transport=transport, llm_caller=ok_eval_llm))
+    assert res_llm["status"] == "completed"
+    assert res_llm["evaluated"] == 1
+    assert get_hunt_feed(db, hunt["id"])[0]["concept_score"] == 88.0
+
+    # Blocked author must be excluded from hunt["match_count"] too
+    save_discovery_config(db, blocked_authors=["Craft Auth"])
+    assert get_hunt(db, hunt["id"])["match_count"] == 0
+
+    # 2. TBR (>30): metadata-only rows get re-ranked when upgrading to LLM
+    for i in range(32):
+        upsert_book_candidate(db, {"goodreads_id": f"800{i}", "title": f"TBR Book {i}", "author": f"Auth {i}", "source": "tbr"})
+    res_tbr_meta = asyncio.run(run_discovery_pipeline(db, feed_type="tbr", cfg=cfg_no_llm, transport=transport))
+    assert res_tbr_meta["mode"] == "metadata_only"
+    assert res_tbr_meta["ranked"] == 30
+
+    async def ok_tbr_llm(system_prompt, user_prompt, **kwargs):
+        if "bogprofil" in system_prompt:
+            return {
+                "primary_driver": "plot", "realism_level": "contemporary_realistic", "pacing": "steady",
+                "prose_style": "Klar", "primary_themes": ["drama", "liv"],
+                "strengths": ["god"], "common_criticisms": ["kort"], "summary_of_appeal": "Fin.",
+            }
+        data = json.loads(user_prompt)
+        return {
+            "results": [
+                {
+                    "candidate_index": c["candidate_index"],
+                    "reasoning": "AI TBR",
+                    "rerank_score": 77,
+                    "match_reason": "AI-match for TBR.",
+                }
+                for c in data["candidates"]
+            ]
+        }
+
+    res_tbr_llm = asyncio.run(run_discovery_pipeline(db, feed_type="tbr", cfg=cfg_llm, transport=transport, llm_caller=ok_tbr_llm))
+    assert res_tbr_llm["mode"] == "llm"
+    assert res_tbr_llm["ranked"] == 30
+    ai_rows = db.cache_conn.execute(
+        "SELECT COUNT(*) FROM book_recommendations WHERE feed_type = 'tbr' AND match_reason = 'AI-match for TBR.'"
+    ).fetchone()[0]
+    assert ai_rows == 30
+
+
+def test_wtr_demotion_respects_remote_refresh_and_empty_shelf(tmp_path, monkeypatch):
+    """Unconfigured/offline WTR must NOT demote local TBR rows with numeric goodreads_id; real remote refresh (including empty shelf) must demote."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    c1 = upsert_book_candidate(db, {"goodreads_id": "99001", "title": "Local Promoted", "author": "Auth 1", "source": "tbr"})
+    c2 = upsert_book_candidate(db, {"goodreads_id": "99002", "title": "Still On WTR", "author": "Auth 2", "source": "tbr"})
+
+    class FakeGR:
+        def __init__(self, rows):
+            self.rows = rows
+
+        async def fetch_read_shelf(self, max_pages=3):
+            return []
+
+        async def refresh_want_to_read(self, force=False):
+            db.replace_goodreads_want_to_read(self.rows)
+            return self.rows
+
+    # Without cookie/user_id configured -> no demotion
+    asyncio.run(sync_discovery_signals(db, FakeGR([]), fetch_remote=True))
+    tbr_ids = {c["id"] for c in list_book_candidates(db, source="tbr")}
+    assert {c1["id"], c2["id"]} <= tbr_ids
+
+    # With cookie/user_id configured and remote WTR contains only 99002 -> 99001 demoted to cf
+    db.save_goodreads_config(cookie_header="sid=valid", user_id="42", session_valid=True)
+    asyncio.run(sync_discovery_signals(db, FakeGR([
+        {"goodreads_book_id": "99002", "title": "Still On WTR", "author": "Auth 2"},
+    ]), fetch_remote=True))
+    tbr_ids_after = {c["id"] for c in list_book_candidates(db, source="tbr")}
+    assert c2["id"] in tbr_ids_after
+    assert c1["id"] not in tbr_ids_after
+
+    # User empties entire remote Goodreads WTR shelf -> 99002 also demoted to cf
+    asyncio.run(sync_discovery_signals(db, FakeGR([]), fetch_remote=True))
+    assert list_book_candidates(db, source="tbr") == []
+
+
+# ---------------------------------------------------------------------
+# 10. Round 6 Regression Tests
+# ---------------------------------------------------------------------
+
+
+def test_taste_synthesis_preserves_mid_flight_confirm_and_shares_lock(tmp_path, monkeypatch):
+    """Mid-flight confirm/delete during LLM call must not be overwritten, router shares taste_recompute_lock, and cancelling discovery job clears _custom_runners."""
+    from ordpresse.services.book_jobs import BookJobQueueService
+    from ordpresse.services.discovery.store import save_taste_summary
+    from ordpresse.services.discovery.taste import taste_recompute_lock
+    from ordpresse.web.routers import discovery as disc_router
+
+    assert disc_router._taste_recompute_lock is taste_recompute_lock
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="sk-test")
+    upsert_signal(db, signal_key="gr:1", title="Fav 1", author="A", signal_type="favorite", weight=2.0, rating=5)
+    upsert_signal(db, signal_key="gr:2", title="Like 1", author="B", signal_type="like", weight=1.0, rating=4)
+    save_taste_summary(
+        db,
+        core_summary="Initial",
+        hypotheses=[{"id": "h1", "statement": "Elsker første-principper", "polarity": "like", "status": "inferred"}],
+        time_decay_enabled=False,
+        signals_count_at_gen=2,
+    )
+
+    async def mid_flight_llm(system_prompt, user_prompt, **kwargs):
+        if "kondenseret bogprofil" in system_prompt:
+            return {
+                "primary_driver": "ideas_craft", "realism_level": "grounded_historical", "pacing": "steady",
+                "prose_style": "Nøgtern", "primary_themes": ["håndværk", "historie"],
+                "strengths": ["dybde"], "common_criticisms": ["langsom"], "summary_of_appeal": "Fin.",
+            }
+        # Simulate user confirming h1 while the LLM call is in flight
+        apply_hypothesis_action(db, hypothesis_id="h1", action="confirm")
+        return {
+            "core_summary": "Opdateret profil",
+            "hypotheses": [
+                {"id": "h1", "statement": "Elsker første-principper", "polarity": "like", "status": "inferred"},
+                {"id": "h2", "statement": "Foretrækker klar prosa", "polarity": "like", "status": "inferred"},
+            ],
+        }
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(404))
+    res = asyncio.run(
+        synthesize_taste_summary(db, cfg, force_full=True, pre_profile=False, transport=transport, llm_caller=mid_flight_llm)
+    )
+    assert res["status"] == "completed"
+    hyps = {h["id"]: h for h in get_taste_summary(db)["hypotheses"]}
+    assert hyps["h1"]["status"] == "confirmed"
+
+    # Cancelling a queued discovery job must pop its runner closure from _custom_runners
+    svc = BookJobQueueService(mirror_prober=None, laundry_service=None, fxl_converter=None)
+
+    async def _check_cancel():
+        gate = asyncio.Event()
+
+        async def blocker(job):
+            await gate.wait()
+            return {"ok": True}
+
+        async def queued_runner(job):
+            return {"ok": True}
+
+        svc.enqueue_discovery("disc:1", "Running", blocker)
+        await asyncio.sleep(0)
+        j2 = svc.enqueue_discovery("disc:2", "Queued", queued_runner)
+        assert j2.id in svc._custom_runners
+        assert svc.remove_or_cancel_job(j2.id) is True
+        assert j2.id not in svc._custom_runners
+        gate.set()
+        await svc.wait_until_idle(timeout=2.0)
+
+    asyncio.run(_check_cancel())
+
+
+

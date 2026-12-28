@@ -246,6 +246,153 @@
         </div>
     </div>
 
+    <!-- AI Discovery & Smagsprofil Card -->
+    <div id="discovery-taste-admin-section"
+        class="bg-slate-900/80 rounded-2xl border border-slate-800 p-6 sm:p-8 shadow-xl space-y-6">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-slate-800 pb-4 gap-4">
+            <div class="flex items-center gap-3">
+                <div
+                    class="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 text-xl font-bold">
+                    ✨
+                </div>
+                <div>
+                    <h3 class="text-lg font-bold text-white tracking-tight">Smagsprofil &amp; AI-anbefalinger (Opdag)</h3>
+                    <p class="text-xs text-slate-400">
+                        Konfigurér OpenAI-kompatibel LLM, styr atomare smags-hypoteser, Beta-tidsvægtning (90 dage) og A/B-kalibrering.
+                    </p>
+                </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+                <button type="button" id="disc-calibrate-btn"
+                    class="px-3.5 py-2 bg-purple-500/15 hover:bg-purple-500/25 text-purple-300 border border-purple-500/30 rounded-xl text-xs font-semibold cursor-pointer">
+                    🎯 Kalibrér min smag (A/B)
+                </button>
+                <button type="button" id="disc-recompute-taste-btn"
+                    class="px-3.5 py-2 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-xl text-xs font-semibold cursor-pointer">
+                    ↻ Genberegn smagsprofil
+                </button>
+            </div>
+        </div>
+
+        <!-- Collapsible Smagsprofil -->
+        <details open class="bg-slate-950/60 border border-slate-800 rounded-xl p-5 space-y-4">
+            <summary class="cursor-pointer flex flex-wrap items-center justify-between gap-2 text-xs font-bold uppercase tracking-wider text-amber-300 select-none">
+                <span>Min komprimerede smagsprofil</span>
+                <label class="inline-flex items-center gap-2 normal-case font-semibold text-slate-200 cursor-pointer" onclick="event.stopPropagation();">
+                    <input type="checkbox" id="disc-time-decay-toggle" class="rounded border-slate-600 bg-slate-900 text-amber-500">
+                    <span>Tidsvægtning (Beta · 90 dage)</span>
+                </label>
+            </summary>
+            <div class="pt-3 space-y-4 text-xs">
+                <div id="disc-signal-counts" class="flex flex-wrap gap-2"></div>
+                <div id="disc-taste-core-summary"
+                    class="bg-slate-900/70 border border-slate-800 rounded-xl p-4 text-slate-300 leading-relaxed whitespace-pre-line">
+                    Endnu ingen syntetiseret smagsprofil. Synk signaler fra Goodreads og tryk "Genberegn smagsprofil".
+                </div>
+                <div class="space-y-2">
+                    <div class="flex items-center justify-between">
+                        <h4 class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Atomare hypoteser</h4>
+                        <span id="disc-taste-status" class="text-[11px] text-slate-400"></span>
+                    </div>
+                    <div id="disc-hypotheses-list" class="space-y-2"></div>
+                </div>
+            </div>
+        </details>
+
+        <!-- LLM & External Metadata Config -->
+        <form id="disc-config-form" autocomplete="off" class="bg-slate-950/60 p-5 rounded-xl border border-slate-800 space-y-4 text-xs">
+            <h4 class="text-xs font-semibold text-emerald-300 uppercase tracking-wider">LLM &amp; Metadata-konfiguration</h4>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                    <label class="block text-[11px] text-slate-400 mb-1">OpenAI-kompatibel Base URL</label>
+                    <input type="url" id="disc-llm-base-url" placeholder="https://api.openai.com/v1"
+                        class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg font-mono text-slate-200">
+                </div>
+                <div>
+                    <label class="block text-[11px] text-slate-400 mb-1">Model</label>
+                    <input type="text" id="disc-llm-model" placeholder="gpt-4o-mini"
+                        class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg font-mono text-slate-200">
+                </div>
+                <div>
+                    <div class="flex items-center justify-between mb-1">
+                        <label class="block text-[11px] text-slate-400">LLM API-nøgle (valgfri — ellers metadata-tilstand)</label>
+                        <button type="button" id="disc-clear-llm-key-btn" class="text-[10px] text-slate-400 hover:text-red-300 underline cursor-pointer">Ryd nøgle</button>
+                    </div>
+                    <input type="password" id="disc-llm-api-key" placeholder="sk-..." autocomplete="new-password"
+                        class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg font-mono text-slate-200">
+                    <div id="disc-llm-key-hint" class="text-[10px] text-slate-500 mt-1 font-mono"></div>
+                </div>
+                <div>
+                    <div class="flex items-center justify-between mb-1">
+                        <label class="block text-[11px] text-slate-400">Hardcover API-token (valgfri)</label>
+                        <button type="button" id="disc-clear-hc-key-btn" class="text-[10px] text-slate-400 hover:text-red-300 underline cursor-pointer">Ryd token</button>
+                    </div>
+                    <input type="password" id="disc-hardcover-token" placeholder="valgfri token" autocomplete="new-password"
+                        class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg font-mono text-slate-200">
+                    <div id="disc-hc-key-hint" class="text-[10px] text-slate-500 mt-1 font-mono"></div>
+                </div>
+                <div>
+                    <label class="block text-[11px] text-slate-400 mb-1">Blokerede forfattere (komma-separeret)</label>
+                    <input type="text" id="disc-blocked-authors" placeholder="fx Forfatter A, Forfatter B"
+                        class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-slate-200">
+                </div>
+                <div>
+                    <label class="block text-[11px] text-slate-400 mb-1">Blokerede genrer/tags (komma-separeret)</label>
+                    <input type="text" id="disc-blocked-genres" placeholder="fx romance, ya"
+                        class="w-full px-3 py-1.5 bg-slate-900 border border-slate-700/80 rounded-lg text-slate-200">
+                </div>
+            </div>
+            <div class="flex items-center justify-between gap-2 pt-1">
+                <span id="disc-config-status" class="text-[11px] text-slate-400"></span>
+                <button type="submit"
+                    class="px-4 py-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 rounded-lg font-semibold cursor-pointer">
+                    Gem AI-konfiguration
+                </button>
+            </div>
+        </form>
+
+        <!-- Implicit DNF Signals Override Section -->
+        <details class="bg-slate-950/60 border border-slate-800 rounded-xl p-5 text-xs">
+            <summary class="cursor-pointer font-bold uppercase tracking-wider text-orange-300 select-none">
+                Registrerede DNF-signaler (CrossPoint / KOReader)
+            </summary>
+            <div class="pt-3 space-y-2">
+                <p class="text-[11px] text-slate-400">
+                    Bøger stoppet ved 15–35 % uden fremgang i &ge; 60 dage registreres automatisk som DNF. Tilsidesæt hvis du blot holder en pause.
+                </p>
+                <div id="disc-dnf-list" class="space-y-2">
+                    <div class="text-slate-500 italic">Ingen implicit DNF-signaler registreret endnu.</div>
+                </div>
+            </div>
+        </details>
+    </div>
+
+    <!-- Modal: A/B Smagskalibrering -->
+    <div id="discovery-calibration-modal"
+        class="hidden fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-2xl max-h-[85vh] overflow-y-auto p-6 shadow-2xl space-y-4">
+            <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+                <div>
+                    <h4 class="text-base font-bold text-white">🎯 Kalibrér min smag (A/B)</h4>
+                    <p class="text-[11px] text-slate-400">Vælg hvilken kort bog-pitch der tiltaler dig mest på hver litterær akse.</p>
+                </div>
+                <button type="button" id="disc-cal-close-btn" class="text-slate-400 hover:text-white text-lg px-2 cursor-pointer">✕</button>
+            </div>
+            <div id="disc-cal-cards" class="space-y-4 text-xs"></div>
+            <div id="disc-cal-status" class="text-[11px] text-slate-400"></div>
+            <div class="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+                <button type="button" id="disc-cal-cancel-btn"
+                    class="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold cursor-pointer">
+                    Luk
+                </button>
+                <button type="button" id="disc-cal-submit-btn"
+                    class="px-4 py-2 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold rounded-xl text-xs cursor-pointer">
+                    Gem svar &amp; opdatér smag
+                </button>
+            </div>
+        </div>
+    </div>
+
     <!-- Mandatory Legal Attribution Block -->
     <div class="bg-slate-900/60 rounded-2xl border border-slate-800 p-6 sm:p-8 text-xs text-slate-400 space-y-4">
         <h4 class="font-bold text-slate-200 text-sm flex items-center gap-2">

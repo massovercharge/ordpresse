@@ -33,6 +33,7 @@ def test_index_page_contains_all_five_tabs(auth_client):
     assert 'data-target="tab-build"' in html
     assert 'data-target="tab-devices"' in html
     assert 'data-target="tab-store"' in html
+    assert 'data-target="tab-discovery"' in html
     assert 'data-target="tab-search"' in html
     assert 'data-target="tab-archive"' in html
     assert 'data-target="tab-admin"' in html
@@ -42,24 +43,28 @@ def test_index_page_contains_all_five_tabs(auth_client):
     assert 'id="tab-build"' in html
     assert 'id="tab-devices"' in html
     assert 'id="tab-store"' in html
+    assert 'id="tab-discovery"' in html
     assert 'id="tab-search"' in html
     assert 'id="tab-archive"' in html
     assert 'id="tab-admin"' in html
 
     # Ensure sections live in their dedicated tabs (and no duplicate search inputs)
     store_pos = html.index('id="tab-store"')
+    discovery_pos = html.index('id="tab-discovery"')
     search_pos = html.index('id="tab-search"')
     archive_pos = html.index('id="tab-archive"')
     admin_pos = html.index('id="tab-admin"')
-    assert store_pos < html.index('id="plugin-store-section"') < search_pos
+    assert store_pos < html.index('id="plugin-store-section"') < discovery_pos
+    assert discovery_pos < html.index('id="discovery-section"') < search_pos
     assert search_pos < html.index('id="annas-search-section"') < archive_pos
     assert html.count('id="book-search-input"') == 1
     assert archive_pos < html.index('id="books-archive-section"') < admin_pos
     assert archive_pos < html.index('id="goodreads-sync-section"') < admin_pos
     assert admin_pos < html.index('id="goodreads-crosspoint-settings-section"')
+    assert admin_pos < html.index('id="discovery-taste-admin-section"')
 
     # Script tags for modular JS must include cache-busting version hash
-    for js_file in ("utils.js", "tabs.js", "preview.js", "build.js", "devices.js", "store.js", "admin.js"):
+    for js_file in ("utils.js", "tabs.js", "preview.js", "build.js", "devices.js", "store.js", "discovery.js", "admin.js"):
         assert f"/static/js/{js_file}?v={STATIC_ASSET_VERSION}" in html
     assert f"/static/css/custom.css?v={STATIC_ASSET_VERSION}" in html
 
@@ -75,6 +80,7 @@ def test_index_page_contains_all_five_tabs(auth_client):
         "tab-build",
         "tab-devices",
         "tab-store",
+        "tab-discovery",
         "tab-search",
         "tab-archive",
         "tab-admin",

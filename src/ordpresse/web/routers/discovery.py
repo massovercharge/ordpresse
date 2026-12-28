@@ -1,0 +1,506 @@
+"""LAN-protected FastAPI router for Opdag AI book recommendation engine."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Literal, Optional
+
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import JSONResponse
+
+from ordpresse.db import Database
+from ordpresse.services.discovery.hunts import run_book_hunt
+from ordpresse.services.discovery.llm_client import validate_llm_base_url
+from ordpresse.services.discovery.pipeline import run_discovery_pipeline
+from ordpresse.services.discovery.schemas import (
+    CalibrationRespondBatch,
+    CalibrationRespondItem,
+    DiscoveryConfigPatchPayload,
+    HuntCreatePayload,
+    HuntPatchPayload,
+    SignalKeyPatchPayload,
+    SignalPatchPayload,
+    TasteSummaryPatchPayload,
+)
+from ordpresse.services.discovery.signals import sync_discovery_signals
+from ordpresse.services.discovery.store import (
+    create_hunt,
+    delete_hunt,
+    get_book_candidate,
+    get_discovery_config,
+    get_hunt,
+    get_hunt_feed,
+    get_recommendation_feed,
+    get_signal_counts,
+    list_hunts,
+    list_signals,
+    promote_candidate_to_tbr,
+    save_discovery_config,
+    set_signal_dnf_override,
+    update_hunt,
+    upsert_signal,
+)
+from ordpresse.services.discovery.taste import (
+    apply_hypothesis_action,
+    ensure_signal_profiles,
+    generate_calibration_questions,
+    get_taste_summary_state,
+    is_taste_summary_stale,
+    save_calibration_responses,
+    synthesize_taste_summary,
+    taste_recompute_lock as _taste_recompute_lock,
+)
+from ordpresse.web.state import book_job_queue, goodreads_service
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/discovery", tags=["discovery"])
+
+
+# ---------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------
+
+
+@router.get("/config")
+def api_get_discovery_config():
+    with Database() as db:
+        return get_discovery_config(db, include_secrets=False)
+
+
+@router.patch("/config")
+def api_patch_discovery_config(payload: DiscoveryConfigPatchPayload):
+    with Database() as db:
+        updates: dict[str, Any] = {}
+        if payload.llm_api_base_url is not None:
+            try:
+                updates["llm_api_base_url"] = validate_llm_base_url(
+                    payload.llm_api_base_url,
+                    resolve_dns=True,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if payload.clear_llm_api_key:
+            updates["llm_api_key"] = ""
+            updates["llm_disabled"] = True
+        elif payload.llm_api_key is not None:
+            updates["llm_api_key"] = payload.llm_api_key
+            if payload.llm_api_key.strip():
+                updates["llm_disabled"] = False
+        if payload.llm_model is not None:
+            updates["llm_model"] = payload.llm_model
+        if payload.clear_hardcover_token:
+            updates["hardcover_api_token"] = ""
+            updates["hardcover_disabled"] = True
+        elif payload.hardcover_api_token is not None:
+            updates["hardcover_api_token"] = payload.hardcover_api_token
+            if payload.hardcover_api_token.strip():
+                updates["hardcover_disabled"] = False
+        if payload.enable_time_decay_beta is not None:
+            updates["enable_time_decay_beta"] = payload.enable_time_decay_beta
+        if payload.blocked_authors is not None:
+            updates["blocked_authors"] = payload.blocked_authors
+        if payload.blocked_genres is not None:
+            updates["blocked_genres"] = payload.blocked_genres
+        save_discovery_config(db, **updates)
+        return get_discovery_config(db, include_secrets=False)
+
+
+# ---------------------------------------------------------------------
+# Signals
+# ---------------------------------------------------------------------
+
+
+@router.post("/sync-signals")
+async def api_sync_signals(fetch_remote: bool = Query(default=True)):
+    with Database() as db:
+        res = await sync_discovery_signals(db, goodreads_service, fetch_remote=fetch_remote)
+        cfg = get_discovery_config(db, include_secrets=True)
+        taste_update: Optional[dict[str, Any]] = None
+        if cfg["llm_configured"] and is_taste_summary_stale(db) and not _taste_recompute_lock.locked():
+            # Pre-profile signal books OUTSIDE the recompute lock so hypothesis edits never block 60s
+            try:
+                await ensure_signal_profiles(db, cfg)
+            except Exception as exc:
+                logger.warning("Pre-profiling before taste update failed: %s", exc)
+            if not _taste_recompute_lock.locked():
+                async with _taste_recompute_lock:
+                    try:
+                        taste_update = await synthesize_taste_summary(db, cfg, force_full=False, pre_profile=False)
+                    except Exception as exc:
+                        logger.warning("Taste auto-update after signal sync failed: %s", exc)
+                        taste_update = {"status": "error", "error": str(exc)}
+        res["taste_update"] = taste_update
+        res["taste_state"] = get_taste_summary_state(db)
+        return res
+
+
+@router.get("/signals")
+def api_list_signals(signal_type: Optional[str] = Query(default=None)):
+    with Database() as db:
+        types = [signal_type] if signal_type else None
+        return {
+            "signals": list_signals(db, signal_types=types, limit=300),
+            "counts": get_signal_counts(db),
+        }
+
+
+@router.patch("/signals")
+def api_patch_signal_body(payload: SignalKeyPatchPayload):
+    """Proxy-safe signal override endpoint (avoids %2F issues when book titles contain '/')."""
+    with Database() as db:
+        updated = set_signal_dnf_override(db, payload.signal_key, payload.dnf_overridden)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Signal ikke fundet.")
+        return {"signal": updated}
+
+
+@router.patch("/signals/{signal_key:path}")
+def api_patch_signal(signal_key: str, payload: SignalPatchPayload):
+    with Database() as db:
+        updated = set_signal_dnf_override(db, signal_key, payload.dnf_overridden)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Signal ikke fundet.")
+        return {"signal": updated}
+
+
+# ---------------------------------------------------------------------
+# Discovery Run & Feeds
+# ---------------------------------------------------------------------
+
+
+@router.post("/run")
+async def api_run_discovery(
+    feed: Literal["for_you", "tbr"] = Query(default="for_you"),
+    sync: bool = Query(default=False),
+):
+    if sync:
+        with Database() as db:
+            res = await run_discovery_pipeline(db, feed_type=feed)
+            return {"status": "done", "result": res}
+
+    title = "Opdag: Til dig" if feed == "for_you" else "Opdag: Rank Min TBR"
+
+    async def _runner(job):
+        def _cb(pct: int, msg: str) -> None:
+            job.progress_pct = pct
+            job.stage = msg
+
+        with Database() as run_db:
+            result = await run_discovery_pipeline(run_db, feed_type=feed, progress_cb=_cb)
+        if result.get("status") == "partial_error":
+            job.stage = "Midlertidig LLM-fejl — eksisterende feed bevaret."
+        elif result.get("mode") == "metadata_only":
+            job.stage = f"Færdig (metadata-tilstand, {result.get('ranked', 0)} bøger)"
+        elif result.get("status") == "no_candidates":
+            job.stage = "Ingen nye kandidater fundet endnu."
+        else:
+            job.stage = f"Færdig — {result.get('ranked', 0)} anbefalinger rangeret!"
+        return result
+
+    job = book_job_queue.enqueue_discovery(f"discovery:{feed}", title, _runner)
+    return JSONResponse(status_code=202, content={"status": "queued", "job": job.to_dict()})
+
+
+@router.get("/jobs")
+def api_discovery_jobs():
+    all_jobs = book_job_queue.list_jobs(limit=30)
+    disc_jobs = [j for j in all_jobs if j.get("job_type") == "discovery"]
+    active = sum(1 for j in disc_jobs if j.get("status") in ("queued", "running"))
+    return {"jobs": disc_jobs, "active_count": active}
+
+
+@router.get("/feed")
+def api_get_discovery_feed(
+    feed: Literal["for_you", "tbr"] = Query(default="for_you"),
+    language: Optional[str] = Query(default=None),
+    max_pages: Optional[int] = Query(default=None, ge=1, le=5000),
+    limit: int = Query(default=60, ge=1, le=200),
+):
+    with Database() as db:
+        cfg = get_discovery_config(db, include_secrets=False)
+        items = get_recommendation_feed(
+            db,
+            feed,
+            language=language,
+            max_pages=max_pages,
+            limit=limit,
+        )
+        return {
+            "feed": feed,
+            "mode": "llm" if cfg["llm_configured"] else "metadata_only",
+            "llm_configured": cfg["llm_configured"],
+            "count": len(items),
+            "items": items,
+        }
+
+
+@router.post("/candidates/{candidate_id}/want-to-read")
+async def api_candidate_want_to_read(candidate_id: int):
+    with Database() as db:
+        cand = get_book_candidate(db, candidate_id)
+        if cand is None:
+            raise HTTPException(status_code=404, detail="Bogkandidat ikke fundet.")
+    res = await goodreads_service.add_to_want_to_read(
+        goodreads_book_id=cand.get("goodreads_id") or "",
+        title=cand.get("title") or "",
+        author=cand.get("author") or "",
+        isbn13=cand.get("isbn13") or "",
+        num_pages=int(cand.get("pages") or 0),
+        pub_year=str(cand.get("pub_year") or ""),
+        cover_url=cand.get("cover_url") or "",
+    )
+    # Immediately promote candidate to local TBR pool (no synthetic IDs in goodreads_want_to_read)
+    with Database() as db:
+        promote_candidate_to_tbr(db, candidate_id, str(res.get("goodreads_book_id") or ""))
+    return res
+
+
+@router.post("/candidates/{candidate_id}/dismiss")
+def api_candidate_dismiss(candidate_id: int):
+    with Database() as db:
+        cand = get_book_candidate(db, candidate_id)
+        if cand is None:
+            raise HTTPException(status_code=404, detail="Bogkandidat ikke fundet.")
+        gr_id = cand.get("goodreads_id") or ""
+        norm_key = cand.get("normalized_key") or db.normalize_book_key(cand["title"], cand["author"])
+        sig_key = f"gr:{gr_id}" if gr_id else f"norm:{norm_key}"
+        sig = upsert_signal(
+            db,
+            signal_key=sig_key,
+            goodreads_id=gr_id,
+            title=cand["title"],
+            author=cand.get("author") or "",
+            signal_type="dismissed",
+            weight=-1.0,
+            source="user_dismiss",
+            candidate_id=cand["id"],
+        )
+        return {"status": "dismissed", "signal": sig}
+
+
+# ---------------------------------------------------------------------
+# Taste Summary & A/B Calibration
+# ---------------------------------------------------------------------
+
+
+@router.get("/taste-summary")
+def api_get_taste_summary():
+    with Database() as db:
+        return get_taste_summary_state(db)
+
+
+@router.patch("/taste-summary")
+async def api_patch_taste_summary(payload: TasteSummaryPatchPayload):
+    may_recompute = (
+        bool(payload.recompute)
+        or payload.enable_time_decay_beta is not None
+        or (payload.hypothesis is not None and payload.hypothesis.action in ("reject", "edit"))
+    )
+
+    def _apply_mutations() -> bool:
+        with Database() as db:
+            should_recompute = bool(payload.recompute)
+            if payload.enable_time_decay_beta is not None:
+                prev = get_discovery_config(db, include_secrets=False)["enable_time_decay_beta"]
+                save_discovery_config(db, enable_time_decay_beta=payload.enable_time_decay_beta)
+                if prev != payload.enable_time_decay_beta:
+                    should_recompute = True
+            if payload.hypothesis is not None:
+                try:
+                    _, changed = apply_hypothesis_action(
+                        db,
+                        hypothesis_id=payload.hypothesis.id,
+                        action=payload.hypothesis.action,
+                        statement=payload.hypothesis.statement,
+                    )
+                except LookupError as exc:
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                if changed and payload.hypothesis.action in ("reject", "edit"):
+                    should_recompute = True
+            return should_recompute
+
+    recompute_result: Optional[dict[str, Any]] = None
+    if may_recompute:
+        if _taste_recompute_lock.locked():
+            raise HTTPException(
+                status_code=409,
+                detail="Smagsprofilen genberegnes allerede — vent et øjeblik.",
+            )
+        async with _taste_recompute_lock:
+            should_recompute = _apply_mutations()
+            if should_recompute:
+                with Database() as db:
+                    cfg = get_discovery_config(db, include_secrets=True)
+                    if cfg["llm_configured"]:
+                        try:
+                            await ensure_signal_profiles(db, cfg)
+                        except Exception as exc:
+                            logger.warning("Pre-profiling before taste patch failed: %s", exc)
+                        try:
+                            recompute_result = await synthesize_taste_summary(
+                                db, cfg, force_full=True, pre_profile=False
+                            )
+                        except Exception as exc:
+                            logger.warning("Full taste recompute failed: %s", exc)
+                            recompute_result = {"status": "error", "updated": False, "error": str(exc)}
+                    else:
+                        recompute_result = {"status": "not_configured", "updated": False}
+    else:
+        _apply_mutations()
+
+    with Database() as db:
+        state = get_taste_summary_state(db)
+    if recompute_result is not None:
+        state["recompute_result"] = recompute_result
+    return state
+
+
+@router.post("/calibration/generate")
+async def api_calibration_generate():
+    with Database() as db:
+        cfg = get_discovery_config(db, include_secrets=True)
+        if not cfg["llm_configured"]:
+            return {"status": "not_configured", "questions": []}
+        try:
+            return await generate_calibration_questions(db, cfg)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Kunne ikke generere A/B-kort: {exc}") from exc
+
+
+@router.post("/calibration/respond")
+async def api_calibration_respond(payload: CalibrationRespondBatch | CalibrationRespondItem):
+    with Database() as db:
+        items = (
+            [it.model_dump() for it in payload.responses]
+            if isinstance(payload, CalibrationRespondBatch)
+            else [payload.model_dump()]
+        )
+        res = save_calibration_responses(db, items)
+        cfg = get_discovery_config(db, include_secrets=True)
+        taste_update: Optional[dict[str, Any]] = None
+        if cfg["llm_configured"] and is_taste_summary_stale(db) and not _taste_recompute_lock.locked():
+            try:
+                await ensure_signal_profiles(db, cfg)
+            except Exception as exc:
+                logger.warning("Pre-profiling before calibration taste update failed: %s", exc)
+            if not _taste_recompute_lock.locked():
+                async with _taste_recompute_lock:
+                    try:
+                        taste_update = await synthesize_taste_summary(
+                            db, cfg, force_full=False, pre_profile=False
+                        )
+                    except Exception as exc:
+                        logger.warning("Taste auto-update after calibration failed: %s", exc)
+                        taste_update = {"status": "error", "error": str(exc)}
+        res["taste_update"] = taste_update
+        return res
+
+
+# ---------------------------------------------------------------------
+# Concept Hunters ("Bog-Jagter")
+# ---------------------------------------------------------------------
+
+
+@router.get("/hunts")
+def api_list_hunts():
+    with Database() as db:
+        return {"hunts": list_hunts(db)}
+
+
+@router.post("/hunts", status_code=201)
+def api_create_hunt(payload: HuntCreatePayload):
+    with Database() as db:
+        return create_hunt(
+            db,
+            name=payload.name,
+            description=payload.description,
+            seed_authors=payload.seed_authors,
+            seed_shelves=payload.seed_shelves,
+            languages=payload.languages,
+        )
+
+
+@router.patch("/hunts/{hunt_id}")
+def api_update_hunt(hunt_id: int, payload: HuntPatchPayload):
+    with Database() as db:
+        hunt = update_hunt(
+            db,
+            hunt_id,
+            name=payload.name,
+            description=payload.description,
+            seed_authors=payload.seed_authors,
+            seed_shelves=payload.seed_shelves,
+            languages=payload.languages,
+        )
+        if hunt is None:
+            raise HTTPException(status_code=404, detail="Bog-jagt blev ikke fundet.")
+        return hunt
+
+
+@router.delete("/hunts/{hunt_id}")
+def api_delete_hunt(hunt_id: int):
+    with Database() as db:
+        if not delete_hunt(db, hunt_id):
+            raise HTTPException(status_code=404, detail="Bog-jagt blev ikke fundet.")
+        return {"deleted": True}
+
+
+@router.post("/hunts/{hunt_id}/run")
+async def api_run_hunt(
+    hunt_id: int,
+    sync: bool = Query(default=False),
+    force: bool = Query(default=False),
+):
+    with Database() as db:
+        hunt = get_hunt(db, hunt_id)
+        if hunt is None:
+            raise HTTPException(status_code=404, detail="Bog-jagt blev ikke fundet.")
+        if sync:
+            res = await run_book_hunt(db, hunt_id, force=force)
+            return {"status": "done", "result": res}
+
+    async def _runner(job):
+        def _cb(pct: int, msg: str) -> None:
+            job.progress_pct = pct
+            job.stage = msg
+
+        with Database() as run_db:
+            res = await run_book_hunt(run_db, hunt_id, force=force, progress_cb=_cb)
+        if res.get("status") == "partial_error":
+            job.stage = "Midlertidig LLM-fejl — prøv igen senere."
+        else:
+            job.stage = f"Færdig — {res.get('matches_above_gate', 0)} matches i '{hunt['name']}'"
+        return res
+
+    job = book_job_queue.enqueue_discovery(f"hunt:{hunt_id}", f"Jagt: {hunt['name']}", _runner)
+    return JSONResponse(status_code=202, content={"status": "queued", "job": job.to_dict()})
+
+
+@router.get("/hunts/{hunt_id}/feed")
+def api_get_hunt_feed(
+    hunt_id: int,
+    language: Optional[str] = Query(default=None),
+    max_pages: Optional[int] = Query(default=None, ge=1, le=5000),
+    min_concept_score: float = Query(default=60.0, ge=0.0, le=100.0),
+    limit: int = Query(default=60, ge=1, le=200),
+):
+    with Database() as db:
+        hunt = get_hunt(db, hunt_id)
+        if hunt is None:
+            raise HTTPException(status_code=404, detail="Bog-jagt blev ikke fundet.")
+        items = get_hunt_feed(
+            db,
+            hunt_id,
+            language=language,
+            max_pages=max_pages,
+            min_concept_score=min_concept_score,
+            limit=limit,
+        )
+        return {
+            "hunt": hunt,
+            "count": len(items),
+            "items": items,
+        }

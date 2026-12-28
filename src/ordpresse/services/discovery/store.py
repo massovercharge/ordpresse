@@ -1,0 +1,1432 @@
+"""SQLite repository helpers for the Opdag book discovery engine."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+import re
+import sqlite3
+from typing import Any, Optional
+
+from ordpresse.db import Database
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def normalize_author_key(author: str) -> str:
+    raw = re.sub(r"\s+", " ", (author or "").strip().lower())
+    raw = re.sub(r"[^a-z0-9æøåäöü ]+", " ", raw)
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def normalize_lang_code(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    mapping = {
+        "da": "da",
+        "dan": "da",
+        "danish": "da",
+        "dansk": "da",
+        "en": "en",
+        "eng": "en",
+        "english": "en",
+        "engelsk": "en",
+        "no": "no",
+        "nb": "no",
+        "nn": "no",
+        "nor": "no",
+        "norwegian": "no",
+        "norsk": "no",
+        "sv": "sv",
+        "swe": "sv",
+        "swedish": "sv",
+        "svensk": "sv",
+        "de": "de",
+        "deu": "de",
+        "ger": "de",
+        "german": "de",
+        "tysk": "de",
+        "fr": "fr",
+        "fra": "fr",
+        "fre": "fr",
+        "french": "fr",
+        "es": "es",
+        "spa": "es",
+        "spanish": "es",
+    }
+    return mapping.get(s, s[:8] if s else "")
+
+
+def _parse_json_list(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    try:
+        parsed = json.loads(str(raw))
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()]
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return []
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        parsed = json.loads(str(raw))
+        if isinstance(parsed, dict):
+            return parsed
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return {}
+
+
+def _clean_string_list(items: list[str] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items or []:
+        val = str(it).strip()
+        if not val:
+            continue
+        low = val.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(val)
+    return out
+
+
+# ---------------------------------------------------------------------
+# Discovery Config
+# ---------------------------------------------------------------------
+
+
+def get_discovery_config(db: Database, *, include_secrets: bool = True) -> dict[str, Any]:
+    row = db.cache_conn.execute("SELECT * FROM discovery_config WHERE id = 1").fetchone()
+    db_base = str(row["llm_api_base_url"]).strip() if row else ""
+    db_key = str(row["llm_api_key"]).strip() if row else ""
+    db_model = str(row["llm_model"]).strip() if row else ""
+    db_hc = str(row["hardcover_api_token"]).strip() if row else ""
+    llm_disabled = bool(row["llm_disabled"]) if (row and "llm_disabled" in row.keys()) else False
+    hardcover_disabled = bool(row["hardcover_disabled"]) if (row and "hardcover_disabled" in row.keys()) else False
+    time_decay = bool(row["enable_time_decay_beta"]) if row else False
+    blocked_authors = _parse_json_list(row["blocked_authors_json"]) if row else []
+    blocked_genres = _parse_json_list(row["blocked_genres_json"]) if row else []
+    updated_at = str(row["updated_at"]) if row else ""
+
+    env_base = os.getenv("ORDPRESSE_LLM_BASE_URL", "").strip()
+    env_key = (os.getenv("ORDPRESSE_LLM_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")).strip()
+    env_model = os.getenv("ORDPRESSE_LLM_MODEL", "").strip()
+    env_hc = os.getenv("HARDCOVER_API_TOKEN", "").strip()
+
+    eff_base = db_base or env_base or "https://api.openai.com/v1"
+    if llm_disabled:
+        eff_key = ""
+        llm_key_source = "disabled"
+    elif db_key:
+        eff_key = db_key
+        llm_key_source = "db"
+    elif env_key:
+        eff_key = env_key
+        llm_key_source = "env"
+    else:
+        eff_key = ""
+        llm_key_source = "none"
+
+    eff_model = db_model or env_model or "gpt-4o-mini"
+    if hardcover_disabled:
+        eff_hc = ""
+        hc_source = "disabled"
+    elif db_hc:
+        eff_hc = db_hc
+        hc_source = "db"
+    elif env_hc:
+        eff_hc = env_hc
+        hc_source = "env"
+    else:
+        eff_hc = ""
+        hc_source = "none"
+
+    cfg: dict[str, Any] = {
+        "llm_api_base_url": eff_base,
+        "llm_model": eff_model,
+        "llm_configured": bool(eff_key),
+        "llm_disabled": llm_disabled,
+        "llm_key_source": llm_key_source,
+        "hardcover_configured": bool(eff_hc),
+        "hardcover_disabled": hardcover_disabled,
+        "hardcover_token_source": hc_source,
+        "enable_time_decay_beta": time_decay,
+        "blocked_authors": blocked_authors,
+        "blocked_genres": blocked_genres,
+        "updated_at": updated_at,
+    }
+    if include_secrets:
+        cfg["llm_api_key"] = eff_key
+        cfg["hardcover_api_token"] = eff_hc
+    else:
+        cfg["llm_api_key_masked"] = (
+            f"{eff_key[:4]}...{eff_key[-4:]}" if len(eff_key) > 10 else ("***" if eff_key else "")
+        )
+        cfg["hardcover_token_masked"] = (
+            f"{eff_hc[:4]}...{eff_hc[-4:]}" if len(eff_hc) > 10 else ("***" if eff_hc else "")
+        )
+    return cfg
+
+
+def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
+    now = utc_now_iso()
+    with db._write_lock:
+        existing = db.cache_conn.execute("SELECT * FROM discovery_config WHERE id = 1").fetchone()
+        base_url = str(existing["llm_api_base_url"]) if existing else "https://api.openai.com/v1"
+        api_key = str(existing["llm_api_key"]) if existing else ""
+        model = str(existing["llm_model"]) if existing else "gpt-4o-mini"
+        hc_token = str(existing["hardcover_api_token"]) if existing else ""
+        llm_disabled = int(existing["llm_disabled"]) if (existing and "llm_disabled" in existing.keys()) else 0
+        hardcover_disabled = int(existing["hardcover_disabled"]) if (existing and "hardcover_disabled" in existing.keys()) else 0
+        time_decay = int(existing["enable_time_decay_beta"]) if existing else 0
+        blocked_authors = _parse_json_list(existing["blocked_authors_json"]) if existing else []
+        blocked_genres = _parse_json_list(existing["blocked_genres_json"]) if existing else []
+
+        if "llm_api_base_url" in fields and fields["llm_api_base_url"] is not None:
+            base_url = str(fields["llm_api_base_url"]).strip() or "https://api.openai.com/v1"
+        if "llm_api_key" in fields and fields["llm_api_key"] is not None:
+            api_key = str(fields["llm_api_key"]).strip()
+            if api_key:
+                llm_disabled = 0
+        if "llm_disabled" in fields and fields["llm_disabled"] is not None:
+            llm_disabled = 1 if fields["llm_disabled"] else 0
+        if "llm_model" in fields and fields["llm_model"] is not None:
+            model = str(fields["llm_model"]).strip() or "gpt-4o-mini"
+        if "hardcover_api_token" in fields and fields["hardcover_api_token"] is not None:
+            hc_token = str(fields["hardcover_api_token"]).strip()
+            if hc_token:
+                hardcover_disabled = 0
+        if "hardcover_disabled" in fields and fields["hardcover_disabled"] is not None:
+            hardcover_disabled = 1 if fields["hardcover_disabled"] else 0
+        if "enable_time_decay_beta" in fields and fields["enable_time_decay_beta"] is not None:
+            time_decay = 1 if fields["enable_time_decay_beta"] else 0
+        if "blocked_authors" in fields and fields["blocked_authors"] is not None:
+            blocked_authors = _clean_string_list(fields["blocked_authors"])
+        if "blocked_genres" in fields and fields["blocked_genres"] is not None:
+            blocked_genres = _clean_string_list(fields["blocked_genres"])
+
+        with db.cache_conn:
+            db.cache_conn.execute(
+                """
+                INSERT INTO discovery_config (
+                    id, llm_api_base_url, llm_api_key, llm_model, hardcover_api_token,
+                    llm_disabled, hardcover_disabled, enable_time_decay_beta,
+                    blocked_authors_json, blocked_genres_json, updated_at
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    llm_api_base_url = excluded.llm_api_base_url,
+                    llm_api_key = excluded.llm_api_key,
+                    llm_model = excluded.llm_model,
+                    hardcover_api_token = excluded.hardcover_api_token,
+                    llm_disabled = excluded.llm_disabled,
+                    hardcover_disabled = excluded.hardcover_disabled,
+                    enable_time_decay_beta = excluded.enable_time_decay_beta,
+                    blocked_authors_json = excluded.blocked_authors_json,
+                    blocked_genres_json = excluded.blocked_genres_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    base_url,
+                    api_key,
+                    model,
+                    hc_token,
+                    llm_disabled,
+                    hardcover_disabled,
+                    time_decay,
+                    json.dumps(blocked_authors, ensure_ascii=False),
+                    json.dumps(blocked_genres, ensure_ascii=False),
+                    now,
+                ),
+            )
+    return get_discovery_config(db, include_secrets=True)
+
+
+# ---------------------------------------------------------------------
+# Signals
+# ---------------------------------------------------------------------
+
+
+def _signal_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "signal_key": str(row["signal_key"]),
+        "goodreads_id": str(row["goodreads_id"] or ""),
+        "title": str(row["title"] or ""),
+        "author": str(row["author"] or ""),
+        "normalized_key": str(row["normalized_key"] or ""),
+        "signal_type": str(row["signal_type"]),
+        "weight": float(row["weight"] or 0.0),
+        "rating": int(row["rating"] or 0),
+        "review_text": str(row["review_text"] or ""),
+        "source": str(row["source"] or ""),
+        "dnf_overridden": bool(row["dnf_overridden"]),
+        "progress_pct": float(row["progress_pct"] or 0.0),
+        "signal_date": str(row["signal_date"] or ""),
+        "candidate_id": row["candidate_id"],
+        "updated_at": str(row["updated_at"] or ""),
+    }
+
+
+def upsert_signal(
+    db: Database,
+    *,
+    signal_key: str,
+    title: str,
+    author: str = "",
+    goodreads_id: str = "",
+    signal_type: str,
+    weight: float = 1.0,
+    rating: int = 0,
+    review_text: str = "",
+    source: str = "",
+    progress_pct: float = 0.0,
+    signal_date: str = "",
+    candidate_id: Optional[int] = None,
+    dnf_overridden: Optional[bool] = None,
+    updated_at: Optional[str] = None,
+) -> dict[str, Any]:
+    norm_key = db.normalize_book_key(title, author)
+    now = updated_at or utc_now_iso()
+    with db._write_lock:
+        existing = db.cache_conn.execute(
+            "SELECT * FROM discovery_signals WHERE signal_key = ?",
+            (signal_key,),
+        ).fetchone()
+        eff_overridden = (
+            (1 if dnf_overridden else 0)
+            if dnf_overridden is not None
+            else (int(existing["dnf_overridden"]) if existing else 0)
+        )
+        eff_cand_id = candidate_id if candidate_id is not None else (existing["candidate_id"] if existing else None)
+        eff_review = (review_text if review_text else (str(existing["review_text"] or "") if existing else "")).strip()[:2000]
+        eff_date = signal_date or (str(existing["signal_date"] or "") if existing else "")
+        eff_rating = int(rating or 0) if int(rating or 0) > 0 else (int(existing["rating"] or 0) if existing else 0)
+        eff_pct = float(progress_pct or 0.0) if float(progress_pct or 0.0) > 0 else (float(existing["progress_pct"] or 0.0) if existing else 0.0)
+        if existing is not None:
+            changed = (
+                str(existing["signal_type"]) != signal_type
+                or abs(float(existing["weight"] or 0.0) - float(weight)) > 1e-6
+                or int(existing["rating"] or 0) != eff_rating
+                or str(existing["review_text"] or "") != eff_review
+                or int(existing["dnf_overridden"] or 0) != eff_overridden
+                or str(existing["signal_date"] or "") != eff_date
+            )
+            eff_updated_at = now if changed else str(existing["updated_at"] or now)
+        else:
+            eff_updated_at = now
+        with db.cache_conn:
+            db.cache_conn.execute(
+                """
+                INSERT INTO discovery_signals (
+                    signal_key, goodreads_id, title, author, normalized_key,
+                    signal_type, weight, rating, review_text, source,
+                    dnf_overridden, progress_pct, signal_date, candidate_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(signal_key) DO UPDATE SET
+                    goodreads_id = COALESCE(NULLIF(excluded.goodreads_id, ''), discovery_signals.goodreads_id),
+                    title = excluded.title,
+                    author = COALESCE(NULLIF(excluded.author, ''), discovery_signals.author),
+                    normalized_key = COALESCE(NULLIF(excluded.normalized_key, ''), discovery_signals.normalized_key),
+                    signal_type = excluded.signal_type,
+                    weight = excluded.weight,
+                    rating = CASE WHEN excluded.rating > 0 THEN excluded.rating ELSE discovery_signals.rating END,
+                    review_text = excluded.review_text,
+                    source = excluded.source,
+                    dnf_overridden = excluded.dnf_overridden,
+                    progress_pct = CASE WHEN excluded.progress_pct > 0 THEN excluded.progress_pct ELSE discovery_signals.progress_pct END,
+                    signal_date = excluded.signal_date,
+                    candidate_id = COALESCE(excluded.candidate_id, discovery_signals.candidate_id),
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    signal_key,
+                    str(goodreads_id or ""),
+                    title.strip(),
+                    author.strip(),
+                    norm_key,
+                    signal_type,
+                    float(weight),
+                    eff_rating,
+                    eff_review,
+                    source,
+                    eff_overridden,
+                    eff_pct,
+                    eff_date,
+                    eff_cand_id,
+                    eff_updated_at,
+                ),
+            )
+        row = db.cache_conn.execute(
+            "SELECT * FROM discovery_signals WHERE signal_key = ?",
+            (signal_key,),
+        ).fetchone()
+    assert row is not None
+    return _signal_row_to_dict(row)
+
+
+def list_signals(
+    db: Database,
+    *,
+    signal_types: Optional[list[str]] = None,
+    include_overridden_dnf: bool = True,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if signal_types:
+        placeholders = ",".join("?" for _ in signal_types)
+        clauses.append(f"signal_type IN ({placeholders})")
+        params.extend(signal_types)
+    if not include_overridden_dnf:
+        clauses.append("NOT (signal_type = 'dnf' AND dnf_overridden = 1)")
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(int(limit))
+    rows = db.cache_conn.execute(
+        f"SELECT * FROM discovery_signals {where_sql} ORDER BY updated_at DESC, signal_key ASC LIMIT ?",
+        params,
+    ).fetchall()
+    return [_signal_row_to_dict(r) for r in rows]
+
+
+def set_signal_dnf_override(db: Database, signal_key: str, overridden: bool) -> Optional[dict[str, Any]]:
+    now = utc_now_iso()
+    with db._write_lock:
+        existing = db.cache_conn.execute(
+            "SELECT * FROM discovery_signals WHERE signal_key = ?",
+            (signal_key,),
+        ).fetchone()
+        if existing is None:
+            return None
+        with db.cache_conn:
+            db.cache_conn.execute(
+                "UPDATE discovery_signals SET dnf_overridden = ?, updated_at = ? WHERE signal_key = ?",
+                (1 if overridden else 0, now, signal_key),
+            )
+        row = db.cache_conn.execute(
+            "SELECT * FROM discovery_signals WHERE signal_key = ?",
+            (signal_key,),
+        ).fetchone()
+    return _signal_row_to_dict(row) if row else None
+
+
+def get_excluded_book_keys(db: Database) -> tuple[set[str], set[str]]:
+    """Return (goodreads_ids, normalized_keys) for read, active, DNF, or dismissed books."""
+    gr_ids: set[str] = set()
+    norm_keys: set[str] = set()
+
+    for r in db.cache_conn.execute(
+        "SELECT goodreads_id, normalized_key, signal_type, dnf_overridden FROM discovery_signals"
+    ).fetchall():
+        if r["signal_type"] == "dnf" and int(r["dnf_overridden"] or 0) == 1:
+            continue
+        if r["goodreads_id"]:
+            gr_ids.add(str(r["goodreads_id"]).strip())
+        if r["normalized_key"]:
+            norm_keys.add(str(r["normalized_key"]).strip())
+
+    for r in db.cache_conn.execute(
+        """
+        SELECT goodreads_book_id, normalized_key, title, author, last_synced_shelf
+        FROM goodreads_book_mappings
+        WHERE last_synced_shelf IN ('read', 'currently-reading') OR status = 'ignored'
+        """
+    ).fetchall():
+        if r["goodreads_book_id"]:
+            gr_ids.add(str(r["goodreads_book_id"]).strip())
+        nk = str(r["normalized_key"] or "").strip() or db.normalize_book_key(r["title"], r["author"])
+        if nk:
+            norm_keys.add(nk)
+
+    for r in db.cache_conn.execute(
+        "SELECT title, authors, percentage, status FROM crosspoint_snapshots WHERE percentage >= 5.0 OR status IN ('finished', 'completed', 'read')"
+    ).fetchall():
+        nk = db.normalize_book_key(r["title"], r["authors"])
+        if nk:
+            norm_keys.add(nk)
+
+    for r in db.cache_conn.execute(
+        "SELECT title, author, normalized_key, percentage FROM reading_progress WHERE percentage >= 5.0"
+    ).fetchall():
+        nk = str(r["normalized_key"] or "").strip() or db.normalize_book_key(r["title"], r["author"])
+        if nk:
+            norm_keys.add(nk)
+
+    return gr_ids, norm_keys
+
+
+def get_signal_counts(db: Database) -> dict[str, int]:
+    rows = db.cache_conn.execute(
+        """
+        SELECT signal_type, dnf_overridden, COUNT(*) AS c
+        FROM discovery_signals
+        GROUP BY signal_type, dnf_overridden
+        """
+    ).fetchall()
+    counts = {
+        "favorite": 0,
+        "like": 0,
+        "neutral": 0,
+        "dislike": 0,
+        "dnf": 0,
+        "dismissed": 0,
+    }
+    for r in rows:
+        stype = str(r["signal_type"])
+        if stype == "dnf" and int(r["dnf_overridden"] or 0) == 1:
+            continue
+        if stype in counts:
+            counts[stype] += int(r["c"] or 0)
+    cal_count = int(db.cache_conn.execute("SELECT COUNT(*) AS c FROM calibration_responses").fetchone()["c"] or 0)
+    counts["calibration"] = cal_count
+    return counts
+
+
+# ---------------------------------------------------------------------
+# Author & Book Profiles / Candidates
+# ---------------------------------------------------------------------
+
+
+def get_author_profile(db: Database, author_name_or_key: str) -> Optional[dict[str, Any]]:
+    akey = normalize_author_key(author_name_or_key)
+    if not akey:
+        return None
+    row = db.cache_conn.execute(
+        "SELECT * FROM author_profiles WHERE author_key = ?",
+        (akey,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "author_key": str(row["author_key"]),
+        "author_name": str(row["author_name"]),
+        "profile": _parse_json_dict(row["profile_json"]),
+        "updated_at": str(row["updated_at"]),
+    }
+
+
+def upsert_author_profile(
+    db: Database,
+    author_name: str,
+    profile_dict: dict[str, Any],
+) -> dict[str, Any]:
+    akey = normalize_author_key(author_name)
+    now = utc_now_iso()
+    with db._write_lock:
+        with db.cache_conn:
+            db.cache_conn.execute(
+                """
+                INSERT INTO author_profiles (author_key, author_name, profile_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(author_key) DO UPDATE SET
+                    author_name = excluded.author_name,
+                    profile_json = excluded.profile_json,
+                    updated_at = excluded.updated_at
+                """,
+                (akey, author_name.strip(), json.dumps(profile_dict, ensure_ascii=False), now),
+            )
+    return {
+        "author_key": akey,
+        "author_name": author_name.strip(),
+        "profile": profile_dict,
+        "updated_at": now,
+    }
+
+
+def _candidate_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "goodreads_id": str(row["goodreads_id"] or "") if row["goodreads_id"] else "",
+        "hardcover_id": str(row["hardcover_id"] or ""),
+        "openlibrary_key": str(row["openlibrary_key"] or ""),
+        "isbn13": str(row["isbn13"] or ""),
+        "normalized_key": str(row["normalized_key"] or ""),
+        "title": str(row["title"] or ""),
+        "author": str(row["author"] or ""),
+        "language": str(row["language"] or ""),
+        "pages": int(row["pages"] or 0),
+        "pub_year": int(row["pub_year"]) if row["pub_year"] is not None else None,
+        "cover_url": str(row["cover_url"] or ""),
+        "source": str(row["source"] or "cf"),
+        "raw_context": _parse_json_dict(row["raw_context_json"]),
+        "profile": _parse_json_dict(row["profile_json"]) if row["profile_json"] else None,
+        "created_at": str(row["created_at"] or ""),
+        "updated_at": str(row["updated_at"] or ""),
+    }
+
+
+def upsert_book_candidate(db: Database, data: dict[str, Any]) -> dict[str, Any]:
+    title = str(data.get("title") or "").strip()
+    if not title:
+        raise ValueError("Book candidate title cannot be empty")
+    author = str(data.get("author") or "").strip()
+    norm_key = db.normalize_book_key(title, author)
+    gr_id = str(data.get("goodreads_id") or "").strip() or None
+    hc_id = str(data.get("hardcover_id") or "").strip()
+    ol_key = str(data.get("openlibrary_key") or "").strip()
+    isbn13 = str(data.get("isbn13") or "").strip()
+    lang = normalize_lang_code(str(data.get("language") or ""))
+    try:
+        pages = max(0, int(data.get("pages") or 0))
+    except (TypeError, ValueError):
+        pages = 0
+    pub_year_raw = data.get("pub_year")
+    pub_year: Optional[int] = None
+    if pub_year_raw not in (None, "", 0, "0"):
+        m_yr = re.search(r"(1[0-9]{3}|20[0-9]{2})", str(pub_year_raw))
+        if m_yr:
+            pub_year = int(m_yr.group(1))
+    cover_url = str(data.get("cover_url") or "").strip()
+    source = str(data.get("source") or "cf").strip()
+    raw_ctx = data.get("raw_context") if isinstance(data.get("raw_context"), dict) else None
+    profile = data.get("profile") if isinstance(data.get("profile"), dict) else None
+    now = utc_now_iso()
+
+    with db._write_lock:
+        existing = None
+        if gr_id:
+            existing = db.cache_conn.execute(
+                "SELECT * FROM book_candidates WHERE goodreads_id = ?", (gr_id,)
+            ).fetchone()
+        if existing is None and ol_key:
+            existing = db.cache_conn.execute(
+                "SELECT * FROM book_candidates WHERE openlibrary_key = ? LIMIT 1", (ol_key,)
+            ).fetchone()
+        if existing is None and hc_id:
+            existing = db.cache_conn.execute(
+                "SELECT * FROM book_candidates WHERE hardcover_id = ? LIMIT 1", (hc_id,)
+            ).fetchone()
+        if existing is None and norm_key:
+            existing = db.cache_conn.execute(
+                "SELECT * FROM book_candidates WHERE normalized_key = ? LIMIT 1", (norm_key,)
+            ).fetchone()
+
+        if existing is not None:
+            existing_id = int(existing["id"])
+            # Prevent UNIQUE constraint violation on goodreads_id when merging across sources
+            safe_gr_id: Optional[str] = gr_id
+            if gr_id and not existing["goodreads_id"]:
+                other = db.cache_conn.execute(
+                    "SELECT id FROM book_candidates WHERE goodreads_id = ? AND id != ?",
+                    (gr_id, existing_id),
+                ).fetchone()
+                if other is not None:
+                    safe_gr_id = None
+            merged_ctx = _parse_json_dict(existing["raw_context_json"])
+            if raw_ctx:
+                merged_ctx.update({k: v for k, v in raw_ctx.items() if v not in (None, "", [], {})})
+            eff_profile_json = (
+                json.dumps(profile, ensure_ascii=False)
+                if profile
+                else str(existing["profile_json"] or "")
+            )
+            eff_source = str(existing["source"] or source)
+            if source == "tbr":
+                eff_source = "tbr"
+            with db.cache_conn:
+                db.cache_conn.execute(
+                    """
+                    UPDATE book_candidates SET
+                        goodreads_id = COALESCE(goodreads_id, ?),
+                        hardcover_id = CASE WHEN ? != '' THEN ? ELSE hardcover_id END,
+                        openlibrary_key = CASE WHEN ? != '' THEN ? ELSE openlibrary_key END,
+                        isbn13 = CASE WHEN ? != '' THEN ? ELSE isbn13 END,
+                        normalized_key = CASE WHEN normalized_key = '' THEN ? ELSE normalized_key END,
+                        author = CASE WHEN author = '' THEN ? ELSE author END,
+                        language = CASE WHEN language = '' THEN ? ELSE language END,
+                        pages = CASE WHEN pages = 0 THEN ? ELSE pages END,
+                        pub_year = COALESCE(pub_year, ?),
+                        cover_url = CASE WHEN cover_url = '' THEN ? ELSE cover_url END,
+                        source = ?,
+                        raw_context_json = ?,
+                        profile_json = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        safe_gr_id,
+                        hc_id,
+                        hc_id,
+                        ol_key,
+                        ol_key,
+                        isbn13,
+                        isbn13,
+                        norm_key,
+                        author,
+                        lang,
+                        pages,
+                        pub_year,
+                        cover_url,
+                        eff_source,
+                        json.dumps(merged_ctx, ensure_ascii=False),
+                        eff_profile_json,
+                        now,
+                        existing_id,
+                    ),
+                )
+            row = db.cache_conn.execute(
+                "SELECT * FROM book_candidates WHERE id = ?", (existing_id,)
+            ).fetchone()
+        else:
+            with db.cache_conn:
+                cur = db.cache_conn.execute(
+                    """
+                    INSERT INTO book_candidates (
+                        goodreads_id, hardcover_id, openlibrary_key, isbn13, normalized_key,
+                        title, author, language, pages, pub_year, cover_url, source,
+                        raw_context_json, profile_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        gr_id,
+                        hc_id,
+                        ol_key,
+                        isbn13,
+                        norm_key,
+                        title,
+                        author,
+                        lang,
+                        pages,
+                        pub_year,
+                        cover_url,
+                        source,
+                        json.dumps(raw_ctx or {}, ensure_ascii=False),
+                        json.dumps(profile, ensure_ascii=False) if profile else "",
+                        now,
+                        now,
+                    ),
+                )
+                cid = int(cur.lastrowid)
+            row = db.cache_conn.execute(
+                "SELECT * FROM book_candidates WHERE id = ?", (cid,)
+            ).fetchone()
+    assert row is not None
+    return _candidate_row_to_dict(row)
+
+
+def get_book_candidate(db: Database, candidate_id: int) -> Optional[dict[str, Any]]:
+    row = db.cache_conn.execute(
+        "SELECT * FROM book_candidates WHERE id = ?", (int(candidate_id),)
+    ).fetchone()
+    return _candidate_row_to_dict(row) if row else None
+
+
+def update_candidate_context_and_profile(
+    db: Database,
+    candidate_id: int,
+    *,
+    raw_context: Optional[dict[str, Any]] = None,
+    profile: Optional[dict[str, Any]] = None,
+    extra_meta: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    now = utc_now_iso()
+    with db._write_lock:
+        existing = db.cache_conn.execute(
+            "SELECT * FROM book_candidates WHERE id = ?", (int(candidate_id),)
+        ).fetchone()
+        if existing is None:
+            return None
+        merged_ctx = _parse_json_dict(existing["raw_context_json"])
+        if raw_context:
+            merged_ctx.update({k: v for k, v in raw_context.items() if v not in (None, "", [], {})})
+        eff_profile_json = (
+            json.dumps(profile, ensure_ascii=False)
+            if profile is not None
+            else str(existing["profile_json"] or "")
+        )
+        lang = str(existing["language"] or "")
+        pages = int(existing["pages"] or 0)
+        pub_year = existing["pub_year"]
+        cover_url = str(existing["cover_url"] or "")
+        ol_key = str(existing["openlibrary_key"] or "")
+        hc_id = str(existing["hardcover_id"] or "")
+        isbn13 = str(existing["isbn13"] or "")
+        if extra_meta:
+            if not lang and extra_meta.get("language"):
+                lang = normalize_lang_code(str(extra_meta["language"]))
+            if pages == 0 and extra_meta.get("pages"):
+                try:
+                    pages = max(0, int(extra_meta["pages"]))
+                except (TypeError, ValueError):
+                    pass
+            if pub_year is None and extra_meta.get("pub_year"):
+                m_yr = re.search(r"(1[0-9]{3}|20[0-9]{2})", str(extra_meta["pub_year"]))
+                if m_yr:
+                    pub_year = int(m_yr.group(1))
+            if not cover_url and extra_meta.get("cover_url"):
+                cover_url = str(extra_meta["cover_url"]).strip()
+            if not ol_key and extra_meta.get("openlibrary_key"):
+                ol_key = str(extra_meta["openlibrary_key"]).strip()
+            if not hc_id and extra_meta.get("hardcover_id"):
+                hc_id = str(extra_meta["hardcover_id"]).strip()
+            if not isbn13 and extra_meta.get("isbn13"):
+                isbn13 = str(extra_meta["isbn13"]).strip()
+
+        with db.cache_conn:
+            db.cache_conn.execute(
+                """
+                UPDATE book_candidates SET
+                    raw_context_json = ?,
+                    profile_json = ?,
+                    language = ?,
+                    pages = ?,
+                    pub_year = ?,
+                    cover_url = ?,
+                    openlibrary_key = ?,
+                    hardcover_id = ?,
+                    isbn13 = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(merged_ctx, ensure_ascii=False),
+                    eff_profile_json,
+                    lang,
+                    pages,
+                    pub_year,
+                    cover_url,
+                    ol_key,
+                    hc_id,
+                    isbn13,
+                    now,
+                    int(candidate_id),
+                ),
+            )
+        row = db.cache_conn.execute(
+            "SELECT * FROM book_candidates WHERE id = ?", (int(candidate_id),)
+        ).fetchone()
+    return _candidate_row_to_dict(row) if row else None
+
+
+def list_book_candidates(
+    db: Database,
+    *,
+    source: Optional[str] = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    if source:
+        rows = db.cache_conn.execute(
+            "SELECT * FROM book_candidates WHERE source = ? ORDER BY updated_at DESC, id DESC LIMIT ?",
+            (source, int(limit)),
+        ).fetchall()
+    else:
+        rows = db.cache_conn.execute(
+            "SELECT * FROM book_candidates ORDER BY updated_at DESC, id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    return [_candidate_row_to_dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------
+# Taste Summary & Calibration
+# ---------------------------------------------------------------------
+
+
+def get_taste_summary(db: Database) -> Optional[dict[str, Any]]:
+    row = db.cache_conn.execute("SELECT * FROM user_taste_summary WHERE id = 1").fetchone()
+    if row is None:
+        return None
+    try:
+        hyps = json.loads(row["hypotheses_json"] or "[]")
+        if not isinstance(hyps, list):
+            hyps = []
+    except (json.JSONDecodeError, TypeError):
+        hyps = []
+    return {
+        "core_summary": str(row["core_summary"] or ""),
+        "hypotheses": [h for h in hyps if isinstance(h, dict) and h.get("id") and h.get("statement")],
+        "time_decay_enabled": bool(row["time_decay_enabled"]),
+        "signals_count_at_gen": int(row["signals_count_at_gen"] or 0),
+        "generated_at": str(row["generated_at"] or ""),
+    }
+
+
+def save_taste_summary(
+    db: Database,
+    *,
+    core_summary: str,
+    hypotheses: list[dict[str, Any]],
+    time_decay_enabled: bool,
+    signals_count_at_gen: int,
+    generated_at: Optional[str] = None,
+) -> dict[str, Any]:
+    now = generated_at or utc_now_iso()
+    with db._write_lock:
+        with db.cache_conn:
+            db.cache_conn.execute(
+                """
+                INSERT INTO user_taste_summary (
+                    id, core_summary, hypotheses_json, time_decay_enabled, signals_count_at_gen, generated_at
+                ) VALUES (1, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    core_summary = excluded.core_summary,
+                    hypotheses_json = excluded.hypotheses_json,
+                    time_decay_enabled = excluded.time_decay_enabled,
+                    signals_count_at_gen = excluded.signals_count_at_gen,
+                    generated_at = excluded.generated_at
+                """,
+                (
+                    core_summary,
+                    json.dumps(hypotheses, ensure_ascii=False),
+                    1 if time_decay_enabled else 0,
+                    int(signals_count_at_gen),
+                    now,
+                ),
+            )
+    return get_taste_summary(db) or {}
+
+
+def insert_calibration_responses(db: Database, items: list[dict[str, Any]]) -> list[int]:
+    now = utc_now_iso()
+    ids: list[int] = []
+    with db._write_lock:
+        with db.cache_conn:
+            for item in items:
+                cur = db.cache_conn.execute(
+                    """
+                    INSERT INTO calibration_responses (
+                        tested_axis, premise_a, premise_b, choice, optional_note, created_at, compressed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        str(item["tested_axis"]).strip()[:120],
+                        str(item["premise_a"]).strip()[:320],
+                        str(item["premise_b"]).strip()[:320],
+                        str(item["choice"]).strip(),
+                        (str(item["optional_note"]).strip()[:240] if item.get("optional_note") else None),
+                        str(item.get("created_at") or now),
+                    ),
+                )
+                ids.append(int(cur.lastrowid))
+    return ids
+
+
+def list_calibration_responses(
+    db: Database,
+    *,
+    uncompressed_only: bool = False,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    where_sql = "WHERE compressed_at IS NULL" if uncompressed_only else ""
+    rows = db.cache_conn.execute(
+        f"SELECT * FROM calibration_responses {where_sql} ORDER BY created_at DESC, id DESC LIMIT ?",
+        (int(limit),),
+    ).fetchall()
+    return [
+        {
+            "id": int(r["id"]),
+            "tested_axis": str(r["tested_axis"]),
+            "premise_a": str(r["premise_a"]),
+            "premise_b": str(r["premise_b"]),
+            "choice": str(r["choice"]),
+            "optional_note": r["optional_note"],
+            "created_at": str(r["created_at"]),
+            "compressed_at": r["compressed_at"],
+        }
+        for r in rows
+    ]
+
+
+def mark_calibrations_compressed(db: Database, now_iso: Optional[str] = None) -> None:
+    ts = now_iso or utc_now_iso()
+    with db._write_lock:
+        with db.cache_conn:
+            db.cache_conn.execute(
+                "UPDATE calibration_responses SET compressed_at = ? WHERE compressed_at IS NULL",
+                (ts,),
+            )
+
+
+# ---------------------------------------------------------------------
+# Recommendations & Blocking Filters
+# ---------------------------------------------------------------------
+
+
+def _is_candidate_blocked(
+    cand: dict[str, Any],
+    blocked_authors: set[str],
+    blocked_genres: set[str],
+) -> bool:
+    if blocked_authors:
+        author_low = (cand.get("author") or "").strip().lower()
+        if author_low and any(ba in author_low for ba in blocked_authors):
+            return True
+    if blocked_genres:
+        raw_ctx = cand.get("raw_context") or {}
+        profile = cand.get("profile") or {}
+        tags: list[str] = []
+        for field in ("tags", "subjects", "moods", "shelves"):
+            val = raw_ctx.get(field)
+            if isinstance(val, list):
+                tags.extend(str(x).lower() for x in val)
+        for field in ("primary_themes",):
+            val = profile.get(field)
+            if isinstance(val, list):
+                tags.extend(str(x).lower() for x in val)
+        if any(bg in t for bg in blocked_genres for t in tags):
+            return True
+    return False
+
+
+def replace_or_upsert_recommendations(
+    db: Database,
+    feed_type: str,
+    rows: list[dict[str, Any]],
+    *,
+    replace: bool = True,
+) -> None:
+    now = utc_now_iso()
+    with db._write_lock:
+        with db.cache_conn:
+            if replace:
+                db.cache_conn.execute(
+                    "DELETE FROM book_recommendations WHERE feed_type = ?",
+                    (feed_type,),
+                )
+            for r in rows:
+                db.cache_conn.execute(
+                    """
+                    INSERT INTO book_recommendations (
+                        candidate_id, feed_type, rerank_score, reasoning,
+                        match_reason, is_wildcard_rescue, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(candidate_id, feed_type) DO UPDATE SET
+                        rerank_score = excluded.rerank_score,
+                        reasoning = excluded.reasoning,
+                        match_reason = excluded.match_reason,
+                        is_wildcard_rescue = excluded.is_wildcard_rescue,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        int(r["candidate_id"]),
+                        feed_type,
+                        float(r.get("rerank_score") or 0.0),
+                        str(r.get("reasoning") or "")[:300],
+                        str(r.get("match_reason") or "")[:240],
+                        1 if r.get("is_wildcard_rescue") else 0,
+                        now,
+                    ),
+                )
+
+
+def delete_stale_tbr_recommendations(db: Database, valid_candidate_ids: set[int]) -> None:
+    """Remove TBR recommendations whose candidate IDs are no longer in the eligible TBR pool."""
+    with db._write_lock:
+        with db.cache_conn:
+            if not valid_candidate_ids:
+                db.cache_conn.execute("DELETE FROM book_recommendations WHERE feed_type = 'tbr'")
+                return
+            placeholders = ",".join("?" for _ in valid_candidate_ids)
+            db.cache_conn.execute(
+                f"DELETE FROM book_recommendations WHERE feed_type = 'tbr' AND candidate_id NOT IN ({placeholders})",
+                list(valid_candidate_ids),
+            )
+
+
+def list_non_signal_candidates(db: Database, *, limit: int = 1000) -> list[dict[str, Any]]:
+    """Return hunt/CF/TBR/LLM-seed candidates without signal rows crowding them out."""
+    rows = db.cache_conn.execute(
+        "SELECT * FROM book_candidates WHERE source != 'signal' ORDER BY updated_at DESC, id DESC LIMIT ?",
+        (int(limit),),
+    ).fetchall()
+    return [_candidate_row_to_dict(r) for r in rows]
+
+
+def promote_candidate_to_tbr(db: Database, candidate_id: int, goodreads_id: str = "") -> Optional[dict[str, Any]]:
+    """Mark an existing candidate as source='tbr' (and attach numeric goodreads_id if safe)."""
+    now = utc_now_iso()
+    clean_gr = str(goodreads_id or "").strip() if str(goodreads_id or "").isdigit() else ""
+    with db._write_lock:
+        existing = db.cache_conn.execute(
+            "SELECT * FROM book_candidates WHERE id = ?", (int(candidate_id),)
+        ).fetchone()
+        if existing is None:
+            return None
+        safe_gr: Optional[str] = None
+        if clean_gr and not existing["goodreads_id"]:
+            other = db.cache_conn.execute(
+                "SELECT id FROM book_candidates WHERE goodreads_id = ? AND id != ?",
+                (clean_gr, int(candidate_id)),
+            ).fetchone()
+            if other is None:
+                safe_gr = clean_gr
+        with db.cache_conn:
+            db.cache_conn.execute(
+                """
+                UPDATE book_candidates SET
+                    source = 'tbr',
+                    goodreads_id = COALESCE(goodreads_id, ?),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (safe_gr, now, int(candidate_id)),
+            )
+        row = db.cache_conn.execute(
+            "SELECT * FROM book_candidates WHERE id = ?", (int(candidate_id),)
+        ).fetchone()
+    return _candidate_row_to_dict(row) if row else None
+
+
+def _get_wtr_and_archive_sets(db: Database) -> tuple[set[str], set[str], set[str]]:
+    wtr_gr: set[str] = set()
+    wtr_norm: set[str] = set()
+    for r in db.cache_conn.execute(
+        "SELECT goodreads_book_id, norm_key FROM goodreads_want_to_read"
+    ).fetchall():
+        if r["goodreads_book_id"]:
+            wtr_gr.add(str(r["goodreads_book_id"]).strip())
+        if r["norm_key"]:
+            wtr_norm.add(str(r["norm_key"]).strip())
+    for r in db.cache_conn.execute(
+        "SELECT goodreads_id, normalized_key FROM book_candidates WHERE source = 'tbr'"
+    ).fetchall():
+        if r["goodreads_id"]:
+            wtr_gr.add(str(r["goodreads_id"]).strip())
+        if r["normalized_key"]:
+            wtr_norm.add(str(r["normalized_key"]).strip())
+
+    arch_norm: set[str] = set()
+    for r in db.cache_conn.execute("SELECT title, author FROM downloaded_books").fetchall():
+        nk = db.normalize_book_key(r["title"], r["author"])
+        if nk:
+            arch_norm.add(nk)
+    return wtr_gr, wtr_norm, arch_norm
+
+
+def get_recommendation_feed(
+    db: Database,
+    feed_type: str,
+    *,
+    language: Optional[str] = None,
+    max_pages: Optional[int] = None,
+    limit: int = 60,
+) -> list[dict[str, Any]]:
+    cfg = get_discovery_config(db, include_secrets=False)
+    blocked_authors = {a.lower() for a in cfg["blocked_authors"]}
+    blocked_genres = {g.lower() for g in cfg["blocked_genres"]}
+    excl_gr, excl_norm = get_excluded_book_keys(db)
+    wtr_gr, wtr_norm, arch_norm = _get_wtr_and_archive_sets(db)
+    lang_filter = normalize_lang_code(language) if language and language.lower() != "all" else ""
+
+    rows = db.cache_conn.execute(
+        """
+        SELECT r.rerank_score, r.reasoning, r.match_reason, r.is_wildcard_rescue, r.updated_at AS rec_updated_at,
+               c.*
+        FROM book_recommendations r
+        JOIN book_candidates c ON c.id = r.candidate_id
+        WHERE r.feed_type = ?
+        ORDER BY r.rerank_score DESC, r.is_wildcard_rescue DESC, c.id ASC
+        """,
+        (feed_type,),
+    ).fetchall()
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        cand = _candidate_row_to_dict(row)
+        gr_id = cand["goodreads_id"]
+        nk = cand["normalized_key"]
+        if (gr_id and gr_id in excl_gr) or (nk and nk in excl_norm):
+            continue
+        if _is_candidate_blocked(cand, blocked_authors, blocked_genres):
+            continue
+        if lang_filter and (not cand["language"] or normalize_lang_code(cand["language"]) != lang_filter):
+            continue
+        if max_pages is not None and max_pages > 0 and cand["pages"] > 0 and cand["pages"] > max_pages:
+            continue
+        cand["rerank_score"] = round(float(row["rerank_score"] or 0.0), 1)
+        cand["reasoning"] = str(row["reasoning"] or "")
+        cand["match_reason"] = str(row["match_reason"] or "")
+        cand["is_wildcard_rescue"] = bool(row["is_wildcard_rescue"])
+        cand["updated_at"] = str(row["rec_updated_at"] or cand["updated_at"])
+        cand["in_want_to_read"] = bool((gr_id and gr_id in wtr_gr) or (nk and nk in wtr_norm))
+        cand["in_archive"] = bool(nk and nk in arch_norm)
+        cand.pop("raw_context", None)
+        items.append(cand)
+        if len(items) >= limit:
+            break
+    return items
+
+
+# ---------------------------------------------------------------------
+# Concept Hunters ("Bog-Jagter")
+# ---------------------------------------------------------------------
+
+
+def _hunt_row_to_dict(db: Database, row: sqlite3.Row) -> dict[str, Any]:
+    hunt_id = int(row["id"])
+    cfg = get_discovery_config(db, include_secrets=False)
+    blocked_authors = {a.lower() for a in cfg["blocked_authors"]}
+    blocked_genres = {g.lower() for g in cfg["blocked_genres"]}
+    excl_gr, excl_norm = get_excluded_book_keys(db)
+    match_rows = db.cache_conn.execute(
+        """
+        SELECT m.concept_score, c.*
+        FROM book_hunt_matches m
+        JOIN book_candidates c ON c.id = m.candidate_id
+        WHERE m.hunt_id = ?
+        """,
+        (hunt_id,),
+    ).fetchall()
+    evaluated_count = len(match_rows)
+    match_count = 0
+    for mr in match_rows:
+        if float(mr["concept_score"] or 0.0) < 60.0:
+            continue
+        cand = _candidate_row_to_dict(mr)
+        gid = cand["goodreads_id"]
+        nk = cand["normalized_key"]
+        if (gid and gid in excl_gr) or (nk and nk in excl_norm):
+            continue
+        if _is_candidate_blocked(cand, blocked_authors, blocked_genres):
+            continue
+        match_count += 1
+    return {
+        "id": hunt_id,
+        "name": str(row["name"]),
+        "description": str(row["description"]),
+        "seed_authors": _parse_json_list(row["seed_authors_json"]),
+        "seed_shelves": _parse_json_list(row["seed_shelves_json"]),
+        "languages": _parse_json_list(row["languages_json"]) or ["da", "en"],
+        "last_run_at": row["last_run_at"],
+        "created_at": str(row["created_at"]),
+        "updated_at": str(row["updated_at"]),
+        "match_count": match_count,
+        "evaluated_count": evaluated_count,
+    }
+
+
+def list_hunts(db: Database) -> list[dict[str, Any]]:
+    rows = db.cache_conn.execute("SELECT * FROM book_hunts ORDER BY id ASC").fetchall()
+    return [_hunt_row_to_dict(db, r) for r in rows]
+
+
+def get_hunt(db: Database, hunt_id: int) -> Optional[dict[str, Any]]:
+    row = db.cache_conn.execute("SELECT * FROM book_hunts WHERE id = ?", (int(hunt_id),)).fetchone()
+    return _hunt_row_to_dict(db, row) if row else None
+
+
+def create_hunt(
+    db: Database,
+    *,
+    name: str,
+    description: str,
+    seed_authors: Optional[list[str]] = None,
+    seed_shelves: Optional[list[str]] = None,
+    languages: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    now = utc_now_iso()
+    langs = [normalize_lang_code(x) for x in (languages or ["da", "en"]) if normalize_lang_code(x)] or ["da", "en"]
+    with db._write_lock:
+        with db.cache_conn:
+            cur = db.cache_conn.execute(
+                """
+                INSERT INTO book_hunts (
+                    name, description, seed_authors_json, seed_shelves_json,
+                    languages_json, last_run_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+                """,
+                (
+                    name.strip(),
+                    description.strip(),
+                    json.dumps(_clean_string_list(seed_authors), ensure_ascii=False),
+                    json.dumps(_clean_string_list(seed_shelves), ensure_ascii=False),
+                    json.dumps(langs, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            hid = int(cur.lastrowid)
+    return get_hunt(db, hid) or {}
+
+
+def update_hunt(
+    db: Database,
+    hunt_id: int,
+    *,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    seed_authors: Optional[list[str]] = None,
+    seed_shelves: Optional[list[str]] = None,
+    languages: Optional[list[str]] = None,
+) -> Optional[dict[str, Any]]:
+    now = utc_now_iso()
+    with db._write_lock:
+        existing = db.cache_conn.execute("SELECT * FROM book_hunts WHERE id = ?", (int(hunt_id),)).fetchone()
+        if existing is None:
+            return None
+        new_name = name.strip() if name is not None else str(existing["name"])
+        new_desc = description.strip() if description is not None else str(existing["description"])
+        new_authors = (
+            _clean_string_list(seed_authors)
+            if seed_authors is not None
+            else _parse_json_list(existing["seed_authors_json"])
+        )
+        new_shelves = (
+            _clean_string_list(seed_shelves)
+            if seed_shelves is not None
+            else _parse_json_list(existing["seed_shelves_json"])
+        )
+        new_langs = (
+            [normalize_lang_code(x) for x in languages if normalize_lang_code(x)] or ["da", "en"]
+            if languages is not None
+            else (_parse_json_list(existing["languages_json"]) or ["da", "en"])
+        )
+        desc_changed = new_desc != str(existing["description"])
+        with db.cache_conn:
+            if desc_changed:
+                db.cache_conn.execute("DELETE FROM book_hunt_matches WHERE hunt_id = ?", (int(hunt_id),))
+            db.cache_conn.execute(
+                """
+                UPDATE book_hunts SET
+                    name = ?,
+                    description = ?,
+                    seed_authors_json = ?,
+                    seed_shelves_json = ?,
+                    languages_json = ?,
+                    last_run_at = CASE WHEN ? THEN NULL ELSE last_run_at END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_name,
+                    new_desc,
+                    json.dumps(new_authors, ensure_ascii=False),
+                    json.dumps(new_shelves, ensure_ascii=False),
+                    json.dumps(new_langs, ensure_ascii=False),
+                    1 if desc_changed else 0,
+                    now,
+                    int(hunt_id),
+                ),
+            )
+    return get_hunt(db, hunt_id)
+
+
+def delete_hunt(db: Database, hunt_id: int) -> bool:
+    with db._write_lock:
+        with db.cache_conn:
+            db.cache_conn.execute("DELETE FROM book_hunt_matches WHERE hunt_id = ?", (int(hunt_id),))
+            cur = db.cache_conn.execute("DELETE FROM book_hunts WHERE id = ?", (int(hunt_id),))
+    return cur.rowcount > 0
+
+
+def upsert_hunt_match(
+    db: Database,
+    *,
+    hunt_id: int,
+    candidate_id: int,
+    concept_score: float,
+    taste_score: float,
+    reasoning: str = "",
+    evidence_summary: str = "",
+    taste_match_reason: str = "",
+) -> None:
+    combined = round(0.45 * float(concept_score) + 0.55 * float(taste_score), 2)
+    now = utc_now_iso()
+    with db._write_lock:
+        with db.cache_conn:
+            db.cache_conn.execute(
+                """
+                INSERT INTO book_hunt_matches (
+                    hunt_id, candidate_id, concept_score, taste_score, combined_score,
+                    reasoning, evidence_summary, taste_match_reason, evaluated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(hunt_id, candidate_id) DO UPDATE SET
+                    concept_score = excluded.concept_score,
+                    taste_score = excluded.taste_score,
+                    combined_score = excluded.combined_score,
+                    reasoning = excluded.reasoning,
+                    evidence_summary = excluded.evidence_summary,
+                    taste_match_reason = excluded.taste_match_reason,
+                    evaluated_at = excluded.evaluated_at
+                """,
+                (
+                    int(hunt_id),
+                    int(candidate_id),
+                    float(concept_score),
+                    float(taste_score),
+                    combined,
+                    str(reasoning or "")[:300],
+                    str(evidence_summary or "")[:240],
+                    str(taste_match_reason or "")[:240],
+                    now,
+                ),
+            )
+
+
+def touch_hunt_last_run(db: Database, hunt_id: int) -> None:
+    now = utc_now_iso()
+    with db._write_lock:
+        with db.cache_conn:
+            db.cache_conn.execute(
+                "UPDATE book_hunts SET last_run_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, int(hunt_id)),
+            )
+
+
+def get_hunt_feed(
+    db: Database,
+    hunt_id: int,
+    *,
+    language: Optional[str] = None,
+    max_pages: Optional[int] = None,
+    min_concept_score: float = 60.0,
+    limit: int = 60,
+) -> list[dict[str, Any]]:
+    cfg = get_discovery_config(db, include_secrets=False)
+    blocked_authors = {a.lower() for a in cfg["blocked_authors"]}
+    blocked_genres = {g.lower() for g in cfg["blocked_genres"]}
+    excl_gr, excl_norm = get_excluded_book_keys(db)
+    wtr_gr, wtr_norm, arch_norm = _get_wtr_and_archive_sets(db)
+    lang_filter = normalize_lang_code(language) if language and language.lower() != "all" else ""
+
+    rows = db.cache_conn.execute(
+        """
+        SELECT m.concept_score, m.taste_score, m.combined_score, m.reasoning,
+               m.evidence_summary, m.taste_match_reason, m.evaluated_at,
+               c.*
+        FROM book_hunt_matches m
+        JOIN book_candidates c ON c.id = m.candidate_id
+        WHERE m.hunt_id = ? AND m.concept_score >= ?
+        ORDER BY m.combined_score DESC, m.concept_score DESC, c.id ASC
+        """,
+        (int(hunt_id), float(min_concept_score)),
+    ).fetchall()
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        cand = _candidate_row_to_dict(row)
+        gr_id = cand["goodreads_id"]
+        nk = cand["normalized_key"]
+        if (gr_id and gr_id in excl_gr) or (nk and nk in excl_norm):
+            continue
+        if _is_candidate_blocked(cand, blocked_authors, blocked_genres):
+            continue
+        if lang_filter and (not cand["language"] or normalize_lang_code(cand["language"]) != lang_filter):
+            continue
+        if max_pages is not None and max_pages > 0 and cand["pages"] > 0 and cand["pages"] > max_pages:
+            continue
+        cand["concept_score"] = round(float(row["concept_score"] or 0.0), 1)
+        cand["taste_score"] = round(float(row["taste_score"] or 0.0), 1)
+        cand["combined_score"] = round(float(row["combined_score"] or 0.0), 1)
+        cand["rerank_score"] = cand["combined_score"]
+        cand["reasoning"] = str(row["reasoning"] or "")
+        cand["evidence_summary"] = str(row["evidence_summary"] or "")
+        cand["taste_match_reason"] = str(row["taste_match_reason"] or "")
+        cand["match_reason"] = cand["evidence_summary"] or cand["taste_match_reason"]
+        cand["evaluated_at"] = str(row["evaluated_at"] or "")
+        cand["in_want_to_read"] = bool((gr_id and gr_id in wtr_gr) or (nk and nk in wtr_norm))
+        cand["in_archive"] = bool(nk and nk in arch_norm)
+        cand.pop("raw_context", None)
+        items.append(cand)
+        if len(items) >= limit:
+            break
+    return items

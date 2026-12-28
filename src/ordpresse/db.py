@@ -64,6 +64,7 @@ def get_connection(db_path: Path, read_only: bool = False, synchronous_off: bool
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
     cursor.execute("PRAGMA busy_timeout = 30000;")
+    cursor.execute("PRAGMA foreign_keys = ON;")
     if not read_only:
         cursor.execute("PRAGMA journal_mode = WAL;")
     if synchronous_off:
@@ -533,6 +534,125 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 payload_json TEXT NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS discovery_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                llm_api_base_url TEXT NOT NULL DEFAULT 'https://api.openai.com/v1',
+                llm_api_key TEXT NOT NULL DEFAULT '',
+                llm_model TEXT NOT NULL DEFAULT 'gpt-4o-mini',
+                hardcover_api_token TEXT NOT NULL DEFAULT '',
+                enable_time_decay_beta INTEGER NOT NULL DEFAULT 0,
+                blocked_authors_json TEXT NOT NULL DEFAULT '[]',
+                blocked_genres_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS discovery_signals (
+                signal_key TEXT PRIMARY KEY,
+                goodreads_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                author TEXT NOT NULL DEFAULT '',
+                normalized_key TEXT NOT NULL DEFAULT '',
+                signal_type TEXT NOT NULL,
+                weight REAL NOT NULL DEFAULT 1.0,
+                rating INTEGER NOT NULL DEFAULT 0,
+                review_text TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                dnf_overridden INTEGER NOT NULL DEFAULT 0,
+                progress_pct REAL NOT NULL DEFAULT 0.0,
+                signal_date TEXT NOT NULL DEFAULT '',
+                candidate_id INTEGER,
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_disc_sig_type ON discovery_signals(signal_type, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_disc_sig_norm ON discovery_signals(normalized_key);
+            CREATE INDEX IF NOT EXISTS idx_disc_sig_gr ON discovery_signals(goodreads_id);
+
+            CREATE TABLE IF NOT EXISTS author_profiles (
+                author_key TEXT PRIMARY KEY,
+                author_name TEXT NOT NULL DEFAULT '',
+                profile_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS book_candidates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                goodreads_id TEXT UNIQUE,
+                hardcover_id TEXT NOT NULL DEFAULT '',
+                openlibrary_key TEXT NOT NULL DEFAULT '',
+                isbn13 TEXT NOT NULL DEFAULT '',
+                normalized_key TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                author TEXT NOT NULL DEFAULT '',
+                language TEXT NOT NULL DEFAULT '',
+                pages INTEGER NOT NULL DEFAULT 0,
+                pub_year INTEGER,
+                cover_url TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'cf',
+                raw_context_json TEXT NOT NULL DEFAULT '{}',
+                profile_json TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_book_cand_norm ON book_candidates(normalized_key);
+            CREATE INDEX IF NOT EXISTS idx_book_cand_source ON book_candidates(source);
+            CREATE INDEX IF NOT EXISTS idx_book_cand_ol ON book_candidates(openlibrary_key);
+
+            CREATE TABLE IF NOT EXISTS user_taste_summary (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                core_summary TEXT NOT NULL DEFAULT '',
+                hypotheses_json TEXT NOT NULL DEFAULT '[]',
+                time_decay_enabled INTEGER NOT NULL DEFAULT 0,
+                signals_count_at_gen INTEGER NOT NULL DEFAULT 0,
+                generated_at TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS calibration_responses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tested_axis TEXT NOT NULL,
+                premise_a TEXT NOT NULL,
+                premise_b TEXT NOT NULL,
+                choice TEXT NOT NULL,
+                optional_note TEXT,
+                created_at TEXT NOT NULL,
+                compressed_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS book_recommendations (
+                candidate_id INTEGER NOT NULL REFERENCES book_candidates(id) ON DELETE CASCADE,
+                feed_type TEXT NOT NULL,
+                rerank_score REAL NOT NULL DEFAULT 0.0,
+                reasoning TEXT NOT NULL DEFAULT '',
+                match_reason TEXT NOT NULL DEFAULT '',
+                is_wildcard_rescue INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (candidate_id, feed_type)
+            );
+
+            CREATE TABLE IF NOT EXISTS book_hunts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                seed_authors_json TEXT NOT NULL DEFAULT '[]',
+                seed_shelves_json TEXT NOT NULL DEFAULT '[]',
+                languages_json TEXT NOT NULL DEFAULT '["da", "en"]',
+                last_run_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS book_hunt_matches (
+                hunt_id INTEGER NOT NULL REFERENCES book_hunts(id) ON DELETE CASCADE,
+                candidate_id INTEGER NOT NULL REFERENCES book_candidates(id) ON DELETE CASCADE,
+                concept_score REAL NOT NULL DEFAULT 0.0,
+                taste_score REAL NOT NULL DEFAULT 0.0,
+                combined_score REAL NOT NULL DEFAULT 0.0,
+                reasoning TEXT NOT NULL DEFAULT '',
+                evidence_summary TEXT NOT NULL DEFAULT '',
+                taste_match_reason TEXT NOT NULL DEFAULT '',
+                evaluated_at TEXT NOT NULL,
+                PRIMARY KEY (hunt_id, candidate_id)
+            );
             """
         )
         # Ensure CrossPoint columns exist on pre-existing goodreads_config tables
@@ -556,6 +676,12 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 "WHERE id = 1 AND start_threshold_pct = 2.0"
             )
             conn.execute("UPDATE goodreads_config SET smart_sync_migrated = 1 WHERE id = 1")
+        # Ensure llm_disabled and hardcover_disabled columns exist on pre-existing discovery_config tables
+        disc_cols = {row[1] for row in conn.execute("PRAGMA table_info(discovery_config)").fetchall()}
+        if "llm_disabled" not in disc_cols:
+            conn.execute("ALTER TABLE discovery_config ADD COLUMN llm_disabled INTEGER NOT NULL DEFAULT 0")
+        if "hardcover_disabled" not in disc_cols:
+            conn.execute("ALTER TABLE discovery_config ADD COLUMN hardcover_disabled INTEGER NOT NULL DEFAULT 0")
     clean_corrupted_cached_definitions(conn)
 
 
@@ -617,10 +743,13 @@ class Database:
             conn = get_connection(self.cache_path)
             needs_init = (not existed) or (key not in _INITIALIZED_CACHE_PATHS)
             if not needs_init:
-                has_table = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='definitions'"
-                ).fetchone()
-                if has_table is None:
+                found_tables = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('definitions', 'book_hunts')"
+                    ).fetchall()
+                }
+                if len(found_tables) < 2:
                     needs_init = True
             if needs_init:
                 init_cache_db(conn)

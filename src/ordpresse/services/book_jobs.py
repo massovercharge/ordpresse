@@ -11,7 +11,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 import uuid
 import zipfile
 
@@ -86,6 +86,8 @@ class BookJob:
     finished_at: Optional[str] = None
     result_book: Optional[dict[str, Any]] = None
     error: Optional[str] = None
+    task_key: str = ""
+    result_meta: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -107,6 +109,8 @@ class BookJob:
             "finished_at": self.finished_at,
             "result_book": self.result_book,
             "error": self.error,
+            "task_key": self.task_key,
+            "result_meta": self.result_meta,
         }
 
 
@@ -118,9 +122,13 @@ class BookJobQueueService:
         self.laundry_service = laundry_service
         self.fxl_converter = fxl_converter
         self._jobs: OrderedDict[str, BookJob] = OrderedDict()
+        self._custom_runners: dict[str, Callable[[BookJob], Awaitable[dict[str, Any]]]] = {}
         self._queue: Optional[asyncio.Queue[str]] = None
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._discovery_queue: Optional[asyncio.Queue[str]] = None
+        self._worker_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._discovery_loop: Optional[asyncio.AbstractEventLoop] = None
         self._worker_task: Optional[asyncio.Task[None]] = None
+        self._discovery_worker_task: Optional[asyncio.Task[None]] = None
 
     def _prune_old_jobs(self) -> None:
         while len(self._jobs) > MAX_BOOK_JOBS:
@@ -137,25 +145,48 @@ class BookJobQueueService:
         loop = asyncio.get_running_loop()
         if (
             self._queue is None
-            or self._loop is not loop
+            or self._worker_loop is not loop
             or self._worker_task is None
             or self._worker_task.done()
         ):
             pending_ids = [
-                jid for jid, job in self._jobs.items() if job.status in ("queued", "running")
+                jid for jid, job in self._jobs.items()
+                if job.job_type != "discovery" and job.status in ("queued", "running")
             ]
             self._queue = asyncio.Queue()
-            self._loop = loop
+            self._worker_loop = loop
             for jid in pending_ids:
                 self._jobs[jid].status = "queued"
                 self._queue.put_nowait(jid)
-            self._worker_task = loop.create_task(self._worker_loop())
+            self._worker_task = loop.create_task(self._worker_loop_fn(self._queue))
         return self._queue
 
+    def _ensure_discovery_worker(self) -> asyncio.Queue[str]:
+        loop = asyncio.get_running_loop()
+        if (
+            self._discovery_queue is None
+            or self._discovery_loop is not loop
+            or self._discovery_worker_task is None
+            or self._discovery_worker_task.done()
+        ):
+            pending_ids = [
+                jid for jid, job in self._jobs.items()
+                if job.job_type == "discovery" and job.status in ("queued", "running")
+            ]
+            self._discovery_queue = asyncio.Queue()
+            self._discovery_loop = loop
+            for jid in pending_ids:
+                self._jobs[jid].status = "queued"
+                self._discovery_queue.put_nowait(jid)
+            self._discovery_worker_task = loop.create_task(self._worker_loop_fn(self._discovery_queue))
+        return self._discovery_queue
+
     async def wait_until_idle(self, timeout: float = 10.0) -> None:
-        """Await pending queued jobs (primarily useful in automated tests)."""
+        """Await pending queued jobs across both book and discovery queues."""
         if self._queue is not None:
             await asyncio.wait_for(self._queue.join(), timeout=timeout)
+        if self._discovery_queue is not None:
+            await asyncio.wait_for(self._discovery_queue.join(), timeout=timeout)
 
     def enqueue_download(
         self,
@@ -201,6 +232,40 @@ class BookJobQueueService:
         self._jobs[job.id] = job
         self._prune_old_jobs()
         q = self._ensure_worker()
+        q.put_nowait(job.id)
+        return job
+
+    def enqueue_discovery(
+        self,
+        task_key: str,
+        title: str,
+        runner: Callable[[BookJob], Awaitable[dict[str, Any]]],
+    ) -> BookJob:
+        """Enqueue a background Opdag discovery or hunt task on the existing queue."""
+        cleaned_key = (task_key or "").strip()
+        for job in reversed(self._jobs.values()):
+            if (
+                job.job_type == "discovery"
+                and cleaned_key
+                and job.task_key == cleaned_key
+                and job.status in ("queued", "running")
+            ):
+                return job
+
+        job = BookJob(
+            id=uuid.uuid4().hex[:12],
+            job_type="discovery",
+            md5="",
+            title=title.strip() or "Opdag-kørsel",
+            author="Ordpresse AI",
+            target_format="discovery",
+            stage="I Opdag-kø...",
+            task_key=cleaned_key,
+        )
+        self._jobs[job.id] = job
+        self._custom_runners[job.id] = runner
+        self._prune_old_jobs()
+        q = self._ensure_discovery_worker()
         q.put_nowait(job.id)
         return job
 
@@ -264,17 +329,20 @@ class BookJobQueueService:
             job.stage = "Annulleret"
             job.error = "Annulleret af bruger"
             job.finished_at = _now_iso()
+            self._custom_runners.pop(job_id, None)
             self._jobs.pop(job_id, None)
             return True
         if job.status in ("done", "failed"):
+            self._custom_runners.pop(job_id, None)
             self._jobs.pop(job_id, None)
             return True
         return False
 
-    async def _worker_loop(self) -> None:
-        assert self._queue is not None
+    async def _worker_loop_fn(self, queue: Optional[asyncio.Queue[str]] = None) -> None:
+        target_q = queue if queue is not None else self._queue
+        assert target_q is not None
         while True:
-            job_id = await self._queue.get()
+            job_id = await target_q.get()
             try:
                 job = self._jobs.get(job_id)
                 if not job or job.status != "queued":
@@ -287,16 +355,28 @@ class BookJobQueueService:
                         await self._run_download_job(job)
                     elif job.job_type == "convert":
                         await self._run_convert_job(job)
+                    elif job.job_type == "discovery":
+                        runner = self._custom_runners.pop(job.id, None)
+                        if runner is None:
+                            raise ValueError("Discovery-runner blev ikke fundet.")
+                        meta = await runner(job)
+                        job.result_meta = meta if isinstance(meta, dict) else {"result": meta}
+                        job.progress_pct = 100
+                        job.status = "done"
+                        if job.stage in ("I kø...", "I Opdag-kø..."):
+                            job.stage = "Færdig!"
+                        job.finished_at = _now_iso()
                     else:
                         raise ValueError(f"Ukendt jobtype: {job.job_type}")
                 except Exception as exc:
+                    self._custom_runners.pop(job.id, None)
                     logger.exception(f"Baggrundsjob {job.id} ({job.job_type} {job.md5}) fejlede: {exc}")
                     job.status = "failed"
                     job.error = str(exc)
                     job.stage = f"Fejlede: {exc}"
                     job.finished_at = _now_iso()
             finally:
-                self._queue.task_done()
+                target_q.task_done()
 
     async def _stream_download_from_mirror(
         self,

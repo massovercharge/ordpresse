@@ -1,0 +1,864 @@
+"""Lag A (AuthorProfile) and Lag B (BookProfile) enrichment + external book verification."""
+
+from __future__ import annotations
+
+import asyncio
+from difflib import SequenceMatcher
+import json
+import logging
+import re
+from typing import Any, Optional
+from urllib.parse import quote
+
+import httpx
+
+from ordpresse.db import Database
+from ordpresse.services.discovery.llm_client import LLMCaller, call_json_llm
+from ordpresse.services.discovery.schemas import AuthorProfile, BookProfile
+from ordpresse.services.discovery.store import (
+    get_author_profile,
+    normalize_lang_code,
+    update_candidate_context_and_profile,
+    upsert_author_profile,
+)
+from ordpresse.services.goodreads_sync import parse_book_page_discovery_context
+
+logger = logging.getLogger(__name__)
+
+_UA = "DenDanskeOrdpresse/1.0 (https://github.com/ordpresse; book-discovery)"
+_WIKI_SECTION_RE = re.compile(
+    r"^(?:themes?|style|literary style|writing style|reception|critical reception|"
+    r"temaer?|stil|modtagelse|kritisk modtagelse|analyse|baggrund)$",
+    re.IGNORECASE,
+)
+
+
+def _norm_compare(text: str) -> str:
+    s = re.sub(r"\([^)]*\)", " ", text or "")
+    s = re.sub(r"\s*:\s*.*$", "", s)
+    s = re.sub(r"[^a-z0-9æøåäöü]+", " ", s.lower())
+    return " ".join(s.split())
+
+
+def _title_similarity(a: str, b: str) -> float:
+    na = _norm_compare(a)
+    nb = _norm_compare(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    if na in nb or nb in na:
+        return max(0.84, min(len(na), len(nb)) / max(1, max(len(na), len(nb))))
+    return SequenceMatcher(None, na, nb).ratio()
+
+
+def _author_match_score(target: str, candidate: str) -> float:
+    ta = {t for t in _norm_compare(target).split() if len(t) > 1}
+    ca = {t for t in _norm_compare(candidate).split() if len(t) > 1}
+    if not ta or not ca:
+        return 0.0
+    if ta == ca:
+        return 1.0
+    inter = len(ta & ca)
+    if inter == 0:
+        return 0.0
+    target_last = _norm_compare(target).split()[-1]
+    if target_last in ca:
+        return max(0.75, inter / max(len(ta), len(ca)))
+    return inter / max(len(ta), len(ca))
+
+
+# ---------------------------------------------------------------------
+# External Open Metadata Collectors (all graceful on error)
+# ---------------------------------------------------------------------
+
+
+async def fetch_wikipedia_author_intro(
+    client: httpx.AsyncClient,
+    author_name: str,
+) -> str:
+    clean_name = (author_name or "").strip()
+    if not clean_name:
+        return ""
+    for lang in ("en", "da"):
+        url = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{quote(clean_name.replace(' ', '_'))}"
+        try:
+            resp = await client.get(url, headers={"User-Agent": _UA}, timeout=5.0)
+            if resp.status_code != 200:
+                continue
+            data = resp.json()
+            if data.get("type") == "disambiguation":
+                continue
+            extract = str(data.get("extract") or "").strip()
+            if extract:
+                return extract[:600]
+        except Exception:
+            continue
+    return ""
+
+
+async def fetch_wikipedia_book_sections(
+    client: httpx.AsyncClient,
+    title: str,
+    author: str = "",
+) -> str:
+    """Fetch only Themes, Style, and Reception sections from Wikipedia MediaWiki API."""
+    clean_title = (title or "").strip()
+    if not clean_title:
+        return ""
+    for lang in ("en", "da"):
+        api_url = f"https://{lang}.wikipedia.org/w/api.php"
+        try:
+            search_q = f"{clean_title} {author}".strip() if author else clean_title
+            sr = await client.get(
+                api_url,
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": search_q,
+                    "srlimit": 2,
+                    "format": "json",
+                },
+                headers={"User-Agent": _UA},
+                timeout=5.0,
+            )
+            if sr.status_code != 200:
+                continue
+            hits = ((sr.json() or {}).get("query") or {}).get("search") or []
+            if not hits:
+                continue
+            page_title = str(hits[0].get("title") or "")
+            if _title_similarity(clean_title, page_title) < 0.60:
+                continue
+
+            sec_resp = await client.get(
+                api_url,
+                params={
+                    "action": "parse",
+                    "page": page_title,
+                    "prop": "sections",
+                    "format": "json",
+                },
+                headers={"User-Agent": _UA},
+                timeout=5.0,
+            )
+            target_sections: list[tuple[str, str]] = []
+            if sec_resp.status_code == 200:
+                sections = ((sec_resp.json() or {}).get("parse") or {}).get("sections") or []
+                for s in sections:
+                    line = re.sub(r"<[^>]+>", "", str(s.get("line") or "")).strip()
+                    idx = str(s.get("index") or "").strip()
+                    if idx and _WIKI_SECTION_RE.match(line):
+                        target_sections.append((idx, line))
+
+            chunks: list[str] = []
+            for idx, heading in target_sections[:3]:
+                pr = await client.get(
+                    api_url,
+                    params={
+                        "action": "parse",
+                        "page": page_title,
+                        "section": idx,
+                        "prop": "text",
+                        "format": "json",
+                    },
+                    headers={"User-Agent": _UA},
+                    timeout=5.0,
+                )
+                if pr.status_code != 200:
+                    continue
+                raw_html = (((pr.json() or {}).get("parse") or {}).get("text") or {}).get("*") or ""
+                plain = re.sub(r"<[^>]+>", " ", raw_html)
+                plain = re.sub(r"\[\d+\]", "", plain)
+                plain = re.sub(r"\s+", " ", plain).strip()
+                if plain:
+                    chunks.append(f"{heading}: {plain[:420]}")
+
+            if chunks:
+                return "\n".join(chunks)[:1200]
+
+            # Fallback to intro summary if no matching sections existed
+            sum_resp = await client.get(
+                f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{quote(page_title.replace(' ', '_'))}",
+                headers={"User-Agent": _UA},
+                timeout=5.0,
+            )
+            if sum_resp.status_code == 200:
+                ext = str((sum_resp.json() or {}).get("extract") or "").strip()
+                if ext:
+                    return ext[:600]
+        except Exception:
+            continue
+    return ""
+
+
+async def fetch_openlibrary_book(
+    client: httpx.AsyncClient,
+    title: str,
+    author: str = "",
+    isbn13: str = "",
+    *,
+    strict_match: bool = False,
+) -> dict[str, Any]:
+    """Query OpenLibrary search (+ work description) for a book."""
+    params: dict[str, Any] = {"limit": 5}
+    if isbn13:
+        params["isbn"] = isbn13
+    else:
+        if not title:
+            return {}
+        params["title"] = title
+        if author:
+            params["author"] = author
+
+    try:
+        resp = await client.get(
+            "https://openlibrary.org/search.json",
+            params=params,
+            headers={"User-Agent": _UA},
+            timeout=6.0,
+        )
+        if resp.status_code != 200:
+            return {}
+        docs = (resp.json() or {}).get("docs") or []
+    except Exception:
+        return {}
+
+    best_doc: Optional[dict[str, Any]] = None
+    best_score = 0.0
+    for doc in docs:
+        if not isinstance(doc, dict):
+            continue
+        c_title = str(doc.get("title") or "")
+        c_authors = [str(a) for a in (doc.get("author_name") or []) if a]
+        t_sim = 1.0 if isbn13 else _title_similarity(title, c_title)
+        if t_sim < (0.72 if strict_match else 0.65):
+            continue
+        a_sim = 1.0
+        if author and not isbn13:
+            a_sim = max((_author_match_score(author, ca) for ca in c_authors), default=0.0)
+            if strict_match and a_sim < 0.55:
+                continue
+        score = t_sim * 0.65 + a_sim * 0.35
+        if score > best_score:
+            best_score = score
+            best_doc = doc
+
+    if not best_doc:
+        return {}
+
+    ol_key = str(best_doc.get("key") or "").strip()
+    langs = best_doc.get("language") or []
+    lang_code = normalize_lang_code(str(langs[0])) if isinstance(langs, list) and langs else ""
+    cover_i = best_doc.get("cover_i")
+    cover_url = f"https://covers.openlibrary.org/b/id/{cover_i}-M.jpg" if isinstance(cover_i, int) and cover_i > 0 else ""
+    subjects = [str(s).strip() for s in (best_doc.get("subject") or []) if str(s).strip()][:10]
+    first_author = str((best_doc.get("author_name") or [""])[0] or "").strip()
+    isbns = [str(x).strip() for x in (best_doc.get("isbn") or []) if len(str(x).strip()) == 13]
+    out: dict[str, Any] = {
+        "openlibrary_key": ol_key,
+        "title": str(best_doc.get("title") or title).strip(),
+        "author": first_author or author,
+        "pages": int(best_doc.get("number_of_pages_median") or 0),
+        "pub_year": best_doc.get("first_publish_year"),
+        "language": lang_code,
+        "cover_url": cover_url,
+        "subjects": subjects,
+        "isbn13": isbns[0] if isbns else isbn13,
+        "description": "",
+    }
+
+    if ol_key.startswith("/works/"):
+        try:
+            w_resp = await client.get(
+                f"https://openlibrary.org{ol_key}.json",
+                headers={"User-Agent": _UA},
+                timeout=4.0,
+            )
+            if w_resp.status_code == 200:
+                w_data = w_resp.json() or {}
+                desc = w_data.get("description")
+                if isinstance(desc, dict):
+                    desc = desc.get("value")
+                if isinstance(desc, str) and desc.strip():
+                    out["description"] = re.sub(r"\s+", " ", desc).strip()[:1000]
+                if not out["subjects"] and isinstance(w_data.get("subjects"), list):
+                    out["subjects"] = [str(s).strip() for s in w_data["subjects"] if str(s).strip()][:10]
+        except Exception:
+            pass
+    return out
+
+
+async def fetch_openlibrary_search(
+    client: httpx.AsyncClient,
+    query: str,
+    *,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Search OpenLibrary for candidate books (used in CF fallback and Concept Hunts)."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    try:
+        resp = await client.get(
+            "https://openlibrary.org/search.json",
+            params={"q": q, "limit": int(limit)},
+            headers={"User-Agent": _UA},
+            timeout=6.0,
+        )
+        if resp.status_code != 200:
+            return []
+        docs = (resp.json() or {}).get("docs") or []
+    except Exception:
+        return []
+
+    results: list[dict[str, Any]] = []
+    for doc in docs:
+        if not isinstance(doc, dict) or not doc.get("title"):
+            continue
+        langs = doc.get("language") or []
+        lang_code = normalize_lang_code(str(langs[0])) if isinstance(langs, list) and langs else ""
+        cover_i = doc.get("cover_i")
+        cover_url = f"https://covers.openlibrary.org/b/id/{cover_i}-M.jpg" if isinstance(cover_i, int) and cover_i > 0 else ""
+        results.append({
+            "openlibrary_key": str(doc.get("key") or "").strip(),
+            "title": str(doc.get("title") or "").strip(),
+            "author": str((doc.get("author_name") or [""])[0] or "").strip(),
+            "pages": int(doc.get("number_of_pages_median") or 0),
+            "pub_year": doc.get("first_publish_year"),
+            "language": lang_code,
+            "cover_url": cover_url,
+            "subjects": [str(s).strip() for s in (doc.get("subject") or []) if str(s).strip()][:10],
+            "source": "cf",
+        })
+    return results
+
+
+def _extract_hardcover_tags(raw_tags: Any) -> tuple[list[str], list[str]]:
+    """Parse Hardcover tags/cached_tags supporting both flat lists and categorized dicts."""
+    moods: list[str] = []
+    tags: list[str] = []
+
+    def _pull(val: Any) -> list[str]:
+        out: list[str] = []
+        if isinstance(val, list):
+            for el in val:
+                if isinstance(el, str) and el.strip():
+                    out.append(el.strip())
+                elif isinstance(el, dict):
+                    name = str(el.get("tag") or el.get("name") or el.get("slug") or "").strip()
+                    if name:
+                        out.append(name)
+        return out
+
+    if isinstance(raw_tags, list):
+        tags.extend(_pull(raw_tags))
+    elif isinstance(raw_tags, dict):
+        for k, v in raw_tags.items():
+            items = _pull(v)
+            kl = str(k).strip().lower()
+            if "mood" in kl:
+                moods.extend(items)
+            else:
+                tags.extend(items)
+    return list(dict.fromkeys(moods))[:8], list(dict.fromkeys(tags))[:10]
+
+
+def _parse_hardcover_result_fields(best_doc: dict[str, Any], title: str, author: str) -> dict[str, Any]:
+    moods_from_field = [str(m).strip() for m in (best_doc.get("moods") or []) if str(m).strip()][:8]
+    tags_from_field: list[str] = []
+    cached_tags_only: list[str] = []
+    if best_doc.get("tags"):
+        _, tags_from_field = _extract_hardcover_tags(best_doc.get("tags"))
+    if best_doc.get("cached_tags"):
+        moods_from_cached, cached_tags_only = _extract_hardcover_tags(best_doc.get("cached_tags"))
+        moods_from_field = list(dict.fromkeys(moods_from_field + moods_from_cached))[:8]
+    tags = list(dict.fromkeys(tags_from_field + cached_tags_only))[:10]
+    img = best_doc.get("image")
+    cover_url = str(img.get("url") if isinstance(img, dict) else (img or "")).strip()
+    return {
+        "hardcover_id": str(best_doc.get("id") or "").strip(),
+        "title": str(best_doc.get("title") or title).strip(),
+        "author": str((best_doc.get("author_names") or [author])[0] or author).strip(),
+        "pages": int(best_doc.get("pages") or 0),
+        "pub_year": best_doc.get("release_year"),
+        "description": re.sub(r"\s+", " ", str(best_doc.get("description") or "")).strip()[:1000],
+        "moods": moods_from_field,
+        "tags": tags,
+        "cover_url": cover_url,
+    }
+
+
+async def fetch_hardcover_book(
+    client: httpx.AsyncClient,
+    token: str,
+    title: str,
+    author: str = "",
+    *,
+    strict_match: bool = False,
+) -> dict[str, Any]:
+    """Optional Hardcover.app GraphQL API enrichment (gracefully returns {} without token)."""
+    clean_tok = (token or "").strip()
+    if not clean_tok or not title:
+        return {}
+    auth_header = clean_tok if clean_tok.lower().startswith("bearer ") else f"Bearer {clean_tok}"
+    query = """
+    query SearchBooks($q: String!) {
+      search(query: $q, query_type: "Book", per_page: 5, page: 1) {
+        results
+      }
+    }
+    """
+    try:
+        resp = await client.post(
+            "https://api.hardcover.app/v1/graphql",
+            json={"query": query, "variables": {"q": f"{title} {author}".strip()}},
+            headers={
+                "Authorization": auth_header,
+                "Content-Type": "application/json",
+                "User-Agent": _UA,
+            },
+            timeout=6.0,
+        )
+        if resp.status_code != 200:
+            return {}
+        payload = resp.json() or {}
+        raw_results = ((payload.get("data") or {}).get("search") or {}).get("results") or {}
+        if isinstance(raw_results, str):
+            raw_results = json.loads(raw_results)
+        hits = raw_results.get("hits") if isinstance(raw_results, dict) else []
+        if not isinstance(hits, list):
+            return {}
+    except Exception:
+        return {}
+
+    best_doc: Optional[dict[str, Any]] = None
+    best_score = 0.0
+    for hit in hits:
+        doc = hit.get("document") if isinstance(hit, dict) else None
+        if not isinstance(doc, dict):
+            continue
+        c_title = str(doc.get("title") or "")
+        c_authors = [str(a) for a in (doc.get("author_names") or []) if a]
+        t_sim = _title_similarity(title, c_title)
+        if t_sim < (0.72 if strict_match else 0.65):
+            continue
+        a_sim = max((_author_match_score(author, ca) for ca in c_authors), default=0.0) if author else 1.0
+        if strict_match and author and a_sim < 0.55:
+            continue
+        score = t_sim * 0.65 + a_sim * 0.35
+        if score > best_score:
+            best_score = score
+            best_doc = doc
+
+    if not best_doc:
+        return {}
+
+    return _parse_hardcover_result_fields(best_doc, title, author)
+
+
+async def fetch_goodreads_book_context(
+    client: httpx.AsyncClient,
+    goodreads_id: str,
+) -> dict[str, Any]:
+    """Fetch public Goodreads book page metadata, tags, similar books, and contrast reviews."""
+    gid = str(goodreads_id or "").strip()
+    if not gid or not gid.isdigit():
+        return {}
+    try:
+        resp = await client.get(
+            f"https://www.goodreads.com/book/show/{gid}",
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/126.0.0.0 Safari/537.36"},
+            follow_redirects=True,
+            timeout=6.0,
+        )
+        if resp.status_code != 200 or not resp.text:
+            return {}
+        return parse_book_page_discovery_context(resp.text, current_book_id=gid)
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------------
+# Hallucination Verification Gate
+# ---------------------------------------------------------------------
+
+
+async def verify_book_candidate_externally(
+    title: str,
+    author: str,
+    cfg: dict[str, Any],
+    *,
+    client: Optional[httpx.AsyncClient] = None,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> Optional[dict[str, Any]]:
+    """
+    Strictly verify an LLM-seeded book title against OpenLibrary (and Hardcover if configured).
+    Returns verified metadata dict, or None if unverified (rejects hallucinated titles 100%).
+    """
+    clean_title = (title or "").strip()
+    clean_author = (author or "").strip()
+    if not clean_title or not clean_author:
+        return None
+
+    own_client = client is None
+    if own_client:
+        kwargs: dict[str, Any] = {"timeout": httpx.Timeout(8.0, connect=5.0), "follow_redirects": True}
+        if transport is not None:
+            kwargs["transport"] = transport
+        client = httpx.AsyncClient(**kwargs)
+
+    try:
+        ol = await fetch_openlibrary_book(client, clean_title, clean_author, strict_match=True)
+        if ol and ol.get("openlibrary_key"):
+            return {
+                "title": ol.get("title") or clean_title,
+                "author": ol.get("author") or clean_author,
+                "openlibrary_key": ol["openlibrary_key"],
+                "isbn13": ol.get("isbn13", ""),
+                "pages": ol.get("pages", 0),
+                "pub_year": ol.get("pub_year"),
+                "language": ol.get("language", ""),
+                "cover_url": ol.get("cover_url", ""),
+                "raw_context": {
+                    "description": ol.get("description", ""),
+                    "subjects": ol.get("subjects", []),
+                },
+            }
+
+        hc_token = str(cfg.get("hardcover_api_token") or "").strip()
+        if hc_token:
+            hc = await fetch_hardcover_book(client, hc_token, clean_title, clean_author, strict_match=True)
+            if hc and hc.get("hardcover_id"):
+                return {
+                    "title": hc.get("title") or clean_title,
+                    "author": hc.get("author") or clean_author,
+                    "hardcover_id": hc["hardcover_id"],
+                    "pages": hc.get("pages", 0),
+                    "pub_year": hc.get("pub_year"),
+                    "cover_url": hc.get("cover_url", ""),
+                    "raw_context": {
+                        "description": hc.get("description", ""),
+                        "moods": hc.get("moods", []),
+                        "tags": hc.get("tags", []),
+                    },
+                }
+        return None
+    finally:
+        if own_client:
+            await client.aclose()
+
+
+# ---------------------------------------------------------------------
+# Lag A: AuthorProfile
+# ---------------------------------------------------------------------
+
+
+async def ensure_author_profile(
+    db: Database,
+    author_name: str,
+    cfg: dict[str, Any],
+    *,
+    client: Optional[httpx.AsyncClient] = None,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+    llm_caller: Optional[LLMCaller] = None,
+) -> Optional[dict[str, Any]]:
+    """Return cached AuthorProfile or generate & cache it once per author."""
+    clean_author = (author_name or "").strip()
+    if not clean_author:
+        return None
+    cached = get_author_profile(db, clean_author)
+    if cached and cached.get("profile"):
+        return cached
+
+    if llm_caller is None and not str(cfg.get("llm_api_key") or "").strip():
+        return None
+
+    own_client = client is None
+    if own_client:
+        kwargs: dict[str, Any] = {"timeout": httpx.Timeout(8.0, connect=5.0), "follow_redirects": True}
+        if transport is not None:
+            kwargs["transport"] = transport
+        client = httpx.AsyncClient(**kwargs)
+
+    try:
+        wiki_intro = await fetch_wikipedia_author_intro(client, clean_author)
+        system_prompt = (
+            "Du laver en ultrakort, nøgtern forfatterprofil til litteratur-filtrering.\n"
+            "Returnér KUN et enkelt gyldigt JSON-objekt:\n"
+            "{\n"
+            '  "writing_style": "kort beskrivelse af sprog og stil (maks 160 tegn)",\n'
+            '  "typical_themes": ["2-5 typiske temaer"],\n'
+            '  "research_depth": "low|medium|high",\n'
+            '  "melodrama_risk": "low|medium|high",\n'
+            '  "short_summary": "1-2 nøgterne sætninger (maks 320 tegn)"\n'
+            "}"
+        )
+        user_payload = {"author": clean_author, "wikipedia_intro": wiki_intro}
+        raw = await call_json_llm(
+            cfg,
+            system_prompt=system_prompt,
+            user_prompt=json.dumps(user_payload, ensure_ascii=False),
+            temperature=0.1,
+            max_tokens=2048,
+            transport=transport,
+            llm_caller=llm_caller,
+        )
+        profile = AuthorProfile.model_validate({
+            "writing_style": str(raw.get("writing_style") or "").strip()[:160],
+            "typical_themes": [str(t).strip() for t in (raw.get("typical_themes") or []) if str(t).strip()][:6] or ["fiction"],
+            "research_depth": str(raw.get("research_depth") or "medium").strip().lower(),
+            "melodrama_risk": str(raw.get("melodrama_risk") or "low").strip().lower(),
+            "short_summary": str(raw.get("short_summary") or "").strip()[:320],
+        })
+        return upsert_author_profile(db, clean_author, profile.model_dump())
+    except Exception as exc:
+        logger.warning("Could not generate AuthorProfile for %s: %s", clean_author, exc)
+        return None
+    finally:
+        if own_client:
+            await client.aclose()
+
+
+def score_author_fit(
+    author_profile_record: Optional[dict[str, Any]],
+    taste_summary: Optional[dict[str, Any]],
+) -> float:
+    """Lightweight Trin 0 priority score for ordering/filtering authors before Lag B."""
+    if not author_profile_record or not author_profile_record.get("profile"):
+        return 0.0
+    ap = author_profile_record["profile"]
+    score = 0.0
+    if not taste_summary:
+        return score
+    summary_low = (taste_summary.get("core_summary") or "").lower()
+    dislikes_low = " ".join(
+        str(h.get("statement") or "").lower()
+        for h in (taste_summary.get("hypotheses") or [])
+        if h.get("polarity") == "dislike" and h.get("status") != "rejected"
+    )
+    if ap.get("melodrama_risk") == "high" and ("melodrama" in dislikes_low or "melodrama" in summary_low):
+        score -= 2.0
+    if ap.get("research_depth") == "high" and any(w in summary_low for w in ("research", "faglig", "håndværk", "historisk", "dybde")):
+        score += 1.5
+    themes = [str(t).lower() for t in (ap.get("typical_themes") or [])]
+    for t in themes:
+        if len(t) >= 4 and t in summary_low:
+            score += 0.5
+    return score
+
+
+# ---------------------------------------------------------------------
+# Lag B: BookProfile
+# ---------------------------------------------------------------------
+
+
+async def gather_book_raw_context(
+    candidate: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    client: Optional[httpx.AsyncClient] = None,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Collect compact ~800-1200 token context package + metadata upgrades for a book."""
+    own_client = client is None
+    if own_client:
+        kwargs: dict[str, Any] = {"timeout": httpx.Timeout(8.0, connect=5.0), "follow_redirects": True}
+        if transport is not None:
+            kwargs["transport"] = transport
+        client = httpx.AsyncClient(**kwargs)
+
+    ctx: dict[str, Any] = dict(candidate.get("raw_context") or {})
+    meta_updates: dict[str, Any] = {}
+    title = str(candidate.get("title") or "")
+    author = str(candidate.get("author") or "")
+    isbn13 = str(candidate.get("isbn13") or "")
+    gr_id = str(candidate.get("goodreads_id") or "")
+
+    try:
+        ol = await fetch_openlibrary_book(client, title, author, isbn13=isbn13)
+        if ol:
+            for k in ("openlibrary_key", "pages", "pub_year", "language", "cover_url", "isbn13"):
+                if ol.get(k):
+                    meta_updates[k] = ol[k]
+            if ol.get("description") and not ctx.get("description"):
+                ctx["description"] = ol["description"]
+            if ol.get("subjects"):
+                existing_tags = list(ctx.get("tags") or [])
+                ctx["tags"] = list(dict.fromkeys(existing_tags + list(ol["subjects"])))[:10]
+
+        hc_token = str(cfg.get("hardcover_api_token") or "").strip()
+        if hc_token:
+            hc = await fetch_hardcover_book(client, hc_token, title, author)
+            if hc:
+                for k in ("hardcover_id", "pages", "pub_year", "cover_url"):
+                    if hc.get(k):
+                        meta_updates[k] = hc[k]
+                if hc.get("description") and not ctx.get("description"):
+                    ctx["description"] = hc["description"]
+                if hc.get("moods"):
+                    ctx["moods"] = hc["moods"]
+                if hc.get("tags"):
+                    existing_tags = list(ctx.get("tags") or [])
+                    ctx["tags"] = list(dict.fromkeys(existing_tags + list(hc["tags"])))[:10]
+
+        if gr_id and gr_id.isdigit():
+            gr_ctx = await fetch_goodreads_book_context(client, gr_id)
+            if gr_ctx:
+                if gr_ctx.get("description") and not ctx.get("description"):
+                    ctx["description"] = gr_ctx["description"]
+                if gr_ctx.get("tags"):
+                    existing_tags = list(ctx.get("tags") or [])
+                    ctx["tags"] = list(dict.fromkeys(gr_ctx["tags"] + existing_tags))[:10]
+                if gr_ctx.get("positive_reviews"):
+                    ctx["positive_reviews"] = gr_ctx["positive_reviews"][:2]
+                if gr_ctx.get("critical_reviews"):
+                    ctx["critical_reviews"] = gr_ctx["critical_reviews"][:2]
+                if gr_ctx.get("similar_books"):
+                    ctx["similar_books"] = gr_ctx["similar_books"][:10]
+
+        if not ctx.get("wikipedia_extract"):
+            wiki = await fetch_wikipedia_book_sections(client, title, author)
+            if wiki:
+                ctx["wikipedia_extract"] = wiki
+
+        if not meta_updates.get("language") and not candidate.get("language"):
+            from ordpresse.services.discovery.signals import infer_language_hint
+
+            hint = infer_language_hint(title, str(ctx.get("description") or ctx.get("wikipedia_extract") or ""))
+            if hint:
+                meta_updates["language"] = hint
+
+        return ctx, meta_updates
+    finally:
+        if own_client:
+            await client.aclose()
+
+
+async def ensure_book_profile(
+    db: Database,
+    candidate: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    client: Optional[httpx.AsyncClient] = None,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+    llm_caller: Optional[LLMCaller] = None,
+    fetch_external: bool = True,
+) -> dict[str, Any]:
+    """Ensure candidate has raw context and (when LLM configured) a validated BookProfile."""
+    if candidate.get("profile"):
+        return candidate
+
+    ctx = dict(candidate.get("raw_context") or {})
+    meta_updates: dict[str, Any] = {}
+    if fetch_external and not (ctx.get("description") or ctx.get("wikipedia_extract") or ctx.get("positive_reviews")):
+        ctx, meta_updates = await gather_book_raw_context(
+            candidate, cfg, client=client, transport=transport
+        )
+
+    profile_dict: Optional[dict[str, Any]] = None
+    if llm_caller is not None or str(cfg.get("llm_api_key") or "").strip():
+        compact_package = {
+            "title": candidate.get("title"),
+            "author": candidate.get("author"),
+            "pages": meta_updates.get("pages") or candidate.get("pages") or None,
+            "pub_year": meta_updates.get("pub_year") or candidate.get("pub_year") or None,
+            "blurb": str(ctx.get("description") or "")[:700],
+            "tags": (ctx.get("tags") or ctx.get("subjects") or [])[:10],
+            "moods": (ctx.get("moods") or [])[:6],
+            "wikipedia_notes": str(ctx.get("wikipedia_extract") or "")[:900],
+            "positive_5star_reviews": (ctx.get("positive_reviews") or [])[:2],
+            "critical_2_3star_reviews": (ctx.get("critical_reviews") or [])[:2],
+        }
+        system_prompt = (
+            "Du laver en nøgtern, kondenseret bogprofil ud fra metadata, blurb, Wikipedia og kontrast-anmeldelser.\n"
+            "Brug især 2-3★ anmeldelser til at afsløre typiske kritikpunkter og dealbreakers.\n"
+            "Returnér KUN et enkelt gyldigt JSON-objekt med nøglerne:\n"
+            "{\n"
+            '  "primary_driver": "plot|character|ideas_craft|worldbuilding|atmosphere",\n'
+            '  "realism_level": "grounded_historical|contemporary_realistic|hard_speculative|soft_speculative|fantastical",\n'
+            '  "pacing": "slow_burn|steady|fast",\n'
+            '  "prose_style": "kort karakteristik (maks 120 tegn)",\n'
+            '  "primary_themes": ["2-6 temaer"],\n'
+            '  "strengths": ["2-4 konkrete grunde til at læsere elsker bogen"],\n'
+            '  "common_criticisms": ["2-4 typiske grunde til at læsere står af"],\n'
+            '  "summary_of_appeal": "1-2 nøgterne sætninger (maks 350 tegn)"\n'
+            "}"
+        )
+        try:
+            raw = await call_json_llm(
+                cfg,
+                system_prompt=system_prompt,
+                user_prompt=json.dumps(compact_package, ensure_ascii=False),
+                temperature=0.1,
+                max_tokens=3072,
+                transport=transport,
+                llm_caller=llm_caller,
+            )
+            themes = [str(x).strip() for x in (raw.get("primary_themes") or []) if str(x).strip()][:6]
+            if len(themes) < 2:
+                themes = (themes + ["litteratur", "tema"])[:2]
+            strengths = [str(x).strip() for x in (raw.get("strengths") or []) if str(x).strip()][:4]
+            if not strengths:
+                strengths = ["Solid fortælling og formidling"]
+            criticisms = [str(x).strip() for x in (raw.get("common_criticisms") or []) if str(x).strip()][:4]
+            if not criticisms:
+                criticisms = ["Ikke alle læsere matcher tempo/tone"]
+            validated = BookProfile.model_validate({
+                "primary_driver": str(raw.get("primary_driver") or "plot").strip().lower(),
+                "realism_level": str(raw.get("realism_level") or "contemporary_realistic").strip().lower(),
+                "pacing": str(raw.get("pacing") or "steady").strip().lower(),
+                "prose_style": str(raw.get("prose_style") or "").strip()[:120],
+                "primary_themes": themes,
+                "strengths": strengths,
+                "common_criticisms": criticisms,
+                "summary_of_appeal": str(raw.get("summary_of_appeal") or "").strip()[:350],
+            })
+            profile_dict = validated.model_dump()
+        except Exception as exc:
+            logger.warning("BookProfile generation failed for '%s': %s", candidate.get("title"), exc)
+
+    updated = update_candidate_context_and_profile(
+        db,
+        int(candidate["id"]),
+        raw_context=ctx,
+        profile=profile_dict,
+        extra_meta=meta_updates,
+    )
+    return updated or candidate
+
+
+async def profile_candidates_concurrently(
+    db: Database,
+    candidates: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    *,
+    concurrency: int = 4,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+    llm_caller: Optional[LLMCaller] = None,
+    fetch_external: bool = True,
+) -> list[dict[str, Any]]:
+    """Profile a list of candidates concurrently with a single shared httpx.AsyncClient."""
+    if not candidates:
+        return []
+    sem = asyncio.Semaphore(max(1, int(concurrency)))
+    kwargs: dict[str, Any] = {"timeout": httpx.Timeout(8.0, connect=5.0), "follow_redirects": True}
+    if transport is not None:
+        kwargs["transport"] = transport
+
+    async with httpx.AsyncClient(**kwargs) as client:
+        async def _one(cand: dict[str, Any]) -> dict[str, Any]:
+            if cand.get("profile"):
+                return cand
+            async with sem:
+                return await ensure_book_profile(
+                    db,
+                    cand,
+                    cfg,
+                    client=client,
+                    transport=transport,
+                    llm_caller=llm_caller,
+                    fetch_external=fetch_external,
+                )
+
+        return list(await asyncio.gather(*(_one(c) for c in candidates)))

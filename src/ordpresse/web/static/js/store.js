@@ -2034,15 +2034,23 @@ window.pollBookJobs = async function (force = false) {
         const activeCount = Number(data.active_count || 0);
 
         let anyNewlyDone = false;
+        let anyDiscoveryNewlyDone = false;
         for (const j of jobs) {
             const prev = _seenBookJobStatuses.get(j.id);
             if (prev && prev !== 'done' && j.status === 'done') {
-                anyNewlyDone = true;
+                if (j.job_type === 'discovery') {
+                    anyDiscoveryNewlyDone = true;
+                } else {
+                    anyNewlyDone = true;
+                }
             }
             _seenBookJobStatuses.set(j.id, j.status);
         }
         if (anyNewlyDone) {
             loadBooksArchive();
+        }
+        if (anyDiscoveryNewlyDone && !window._discoveryOwnPollingActive && typeof window.loadDiscoveryTab === 'function') {
+            window.loadDiscoveryTab();
         }
 
         if (jobs.length === 0) {
@@ -2060,8 +2068,11 @@ window.pollBookJobs = async function (force = false) {
             const isDone = j.status === 'done';
             const isFailed = j.status === 'failed';
             const pct = Math.max(0, Math.min(100, Number(j.progress_pct || 0)));
-            const icon = (j.job_type === 'convert' || j.convert_to) ? '📄' : '⬇️';
-            const fmtBadge = j.convert_to ? `${j.target_format || 'epub'} → ${j.convert_to}` : (j.target_format || '');
+            const isDiscovery = j.job_type === 'discovery';
+            const icon = isDiscovery ? '✨' : ((j.job_type === 'convert' || j.convert_to) ? '📄' : '⬇️');
+            const fmtBadge = isDiscovery
+                ? 'opdag'
+                : (j.convert_to ? `${j.target_format || 'epub'} → ${j.convert_to}` : (j.target_format || ''));
             const barClass = isFailed ? 'bg-red-500' : (isDone ? 'bg-emerald-500' : 'bg-amber-400');
             const stageColor = isFailed ? 'text-red-400' : (isDone ? 'text-emerald-400' : 'text-amber-200');
             return `

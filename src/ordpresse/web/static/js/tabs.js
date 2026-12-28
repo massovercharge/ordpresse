@@ -7,6 +7,7 @@ const VALID_TABS = [
     'tab-build',
     'tab-devices',
     'tab-store',
+    'tab-discovery',
     'tab-search',
     'tab-archive',
     'tab-admin'
@@ -19,6 +20,8 @@ const LEGACY_HASH_MAP = {
     '#articles-and-udklip-section': 'tab-archive',
     '#goodreads-sync-section': 'tab-archive',
     '#goodreads-crosspoint-settings-section': 'tab-admin',
+    '#discovery-taste-admin-section': 'tab-admin',
+    '#discovery-section': 'tab-discovery',
     '#build-form': 'tab-build',
     '#koreader-plugin-section': 'tab-devices'
 };
@@ -79,6 +82,9 @@ function switchTab(tabId, updateHash = true) {
         loadApiKeys();
     } else if (tabId === 'tab-store') {
         if (typeof loadStoreMirrors === 'function') loadStoreMirrors();
+    } else if (tabId === 'tab-discovery') {
+        if (typeof loadDiscoveryTab === 'function') loadDiscoveryTab();
+        if (typeof pollBookJobs === 'function') pollBookJobs();
     } else if (tabId === 'tab-search') {
         if (typeof loadBooksArchive === 'function') loadBooksArchive();
         if (typeof pollBookJobs === 'function') pollBookJobs();
@@ -90,6 +96,7 @@ function switchTab(tabId, updateHash = true) {
     } else if (tabId === 'tab-admin') {
         if (typeof loadAdminStats === 'function') loadAdminStats();
         if (typeof loadGoodreadsStatus === 'function') loadGoodreadsStatus();
+        if (typeof loadAdminDiscoverySection === 'function') loadAdminDiscoverySection();
     }
 }
 
