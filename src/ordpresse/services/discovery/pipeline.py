@@ -31,6 +31,7 @@ from ordpresse.services.discovery.llm_client import (
 )
 from ordpresse.services.discovery.schemas import RerankBatchResponse, RerankItem
 from ordpresse.services.discovery.store import (
+    LANGUAGE_LABELS_DA,
     _is_candidate_blocked,
     canonical_work_keys,
     delete_recommendation_for_candidate,
@@ -41,9 +42,11 @@ from ordpresse.services.discovery.store import (
     get_ranked_candidate_titles,
     get_taste_summary,
     is_candidate_excluded,
+    is_candidate_language_allowed,
     list_book_candidates,
     list_signals,
     normalize_author_key,
+    normalize_preferred_languages,
     purge_low_score_recommendations,
     replace_or_upsert_recommendations,
     update_candidate_context_and_profile,
@@ -185,19 +188,30 @@ def _build_blind_book_payload(cand: dict[str, Any], candidate_index: int) -> dic
     return payload
 
 
-def _build_rerank_system_prompt(feed_type: str = "for_you") -> str:
+def _format_lang_list_da(langs: list[str]) -> str:
+    labels = [LANGUAGE_LABELS_DA.get(code, code) for code in normalize_preferred_languages(langs)]
+    if len(labels) == 1:
+        return labels[0]
+    return f"{', '.join(labels[:-1])} eller {labels[-1]}"
+
+
+def _build_rerank_system_prompt(
+    feed_type: str = "for_you",
+    preferred_languages: Optional[list[str]] = None,
+) -> str:
     if feed_type == "tbr":
         mode_hint = (
             "Du rangerer brugerens egen Want-to-Read-liste (TBR), så brugeren kan se hvilken bog der matcher smagen bedst lige nu."
         )
         extra_rules = ""
     else:
+        pref_label = _format_lang_list_da(preferred_languages or ["da", "en"])
         mode_hint = "Du vurderer hver kandidat (#1 til #N) mod brugerens litterære smagsprofil."
         extra_rules = (
             "\nVIGTIGE REGLER FOR DUPLIKATER & LÆSTE BØGER:\n"
             '- Sæt "already_read_or_duplicate": true hvis bogen er SAMME VÆRK (uanset sprog, oversættelse, udgave eller samlebind) som en titel i "already_read_books", '
-            "ELLER hvis den er en duplikat/oversættelse af en anden kandidat i samme batch (behold kun den engelske eller danske udgave).\n"
-            "- Giv lav score (<40) til ikke-danske/ikke-engelske udgaver når brugeren læser dansk/engelsk, samt til børne-/billedbøger eller uvedkommende samlinger."
+            f"ELLER hvis den er en duplikat/oversættelse af en anden kandidat i samme batch (behold kun en udgave på {pref_label}).\n"
+            f"- Giv lav score (<40) til udgaver på andre sprog end {pref_label}, samt til børne-/billedbøger eller uvedkommende samlinger."
         )
     return (
         f"Du er en præcis dansk boganbefalings-reranker. {mode_hint}\n"
@@ -308,7 +322,10 @@ async def rerank_batches_blind(
             try:
                 raw = await call_json_llm(
                     cfg,
-                    system_prompt=_build_rerank_system_prompt(feed_type),
+                    system_prompt=_build_rerank_system_prompt(
+                        feed_type,
+                        preferred_languages=cfg.get("preferred_languages"),
+                    ),
                     user_prompt=user_prompt,
                     temperature=0.1,
                     retries=0,
@@ -370,12 +387,16 @@ async def generate_llm_seed_candidates(
             seen_excl.add(low_t)
             dedup_excl.append(clean_t)
 
+    pref_langs = normalize_preferred_languages(cfg.get("preferred_languages"))
+    pref_langs_set = set(pref_langs)
+    pref_label = _format_lang_list_da(pref_langs)
+    pref_pipe = "|".join(pref_langs)
     system_prompt = (
-        f"Foreslå {count} konkrete, virkelige, ikke-mainstream bøger KUN på engelsk eller dansk (ingen spanske, franske, italienske, tyske eller kinesiske udgaver), "
+        f"Foreslå {count} konkrete, virkelige, ikke-mainstream bøger KUN på {pref_label}, "
         "der kan overraske en kræsen læser positivt ud fra smagsprofilen.\n"
         "Foreslå ALDRIG oversættelser eller alternative udgaver af bøger i exclude_titles.\n"
         "Returnér KUN et enkelt gyldigt JSON-objekt:\n"
-        '{"proposals": [{"title": "Bogtitel", "author": "Forfatter", "language": "en|da", "rationale": "kort"}]}'
+        f'{{"proposals": [{{"title": "Bogtitel", "author": "Forfatter", "language": "{pref_pipe}", "rationale": "kort"}}]}}'
     )
     user_prompt = json.dumps(
         {
@@ -468,6 +489,9 @@ async def generate_llm_seed_candidates(
         if dedup_key in seen_verified:
             continue
         seen_verified.add(dedup_key)
+        if not is_candidate_language_allowed(ver, pref_langs_set):
+            rejected_count += 1
+            continue
         verified.append(ver)
     return verified, rejected_count
 
@@ -512,6 +536,7 @@ async def gather_for_you_candidates(
     excl_index = get_exclusion_index(db)
     blocked_authors = {a.lower() for a in cfg.get("blocked_authors") or []}
     blocked_genres = {g.lower() for g in cfg.get("blocked_genres") or []}
+    pref_langs_set = set(normalize_preferred_languages(cfg.get("preferred_languages")))
     hc_token = str(cfg.get("hardcover_api_token") or "").strip()
 
     def _is_soft_excluded(cand: dict[str, Any]) -> bool:
@@ -524,6 +549,8 @@ async def gather_for_you_candidates(
         if _is_soft_excluded(cand):
             return False
         if _is_candidate_blocked(cand, blocked_authors, blocked_genres):
+            return False
+        if not is_candidate_language_allowed(cand, pref_langs_set):
             return False
         return True
 

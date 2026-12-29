@@ -987,7 +987,7 @@ def test_clear_llm_key_disables_env_fallback(tmp_path, monkeypatch):
 
 def test_strict_language_filter_and_proxy_safe_signal_patch(tmp_path, monkeypatch):
     """Selecting language=da must exclude unknown-language books; PATCH /api/discovery/signals handles '/' in title."""
-    from ordpresse.services.discovery.store import replace_or_upsert_recommendations
+    from ordpresse.services.discovery.store import get_discovery_config, replace_or_upsert_recommendations
 
     db = _make_isolated_db(tmp_path, monkeypatch)
     c_da = upsert_book_candidate(db, {"title": "Rødder i jorden", "author": "Dansk Forf", "language": "da", "source": "cf"})
@@ -3183,7 +3183,7 @@ def test_openlibrary_and_hardcover_author_filter_blocks_junk_and_wrong_authors()
 
 def test_feed_deduplicates_editions_by_hardcover_id_and_bilingual_title_and_excludes_read_variants(tmp_path, monkeypatch):
     """Feed collapses duplicate editions (same hardcover_id / bilingual title) preferring en/da and excludes read variants."""
-    from ordpresse.services.discovery.store import replace_or_upsert_recommendations, upsert_signal
+    from ordpresse.services.discovery.store import get_discovery_config, replace_or_upsert_recommendations, upsert_signal
 
     db = _make_isolated_db(tmp_path, monkeypatch)
 
@@ -3217,10 +3217,10 @@ def test_feed_deduplicates_editions_by_hardcover_id_and_bilingual_title_and_excl
                 ("806232", "/works/OL9107104W", "la catedral del mar the cathedral of the sea::ildefonso falcones de sierra", "La Catedral del mar / The Cathedral of the Sea", "Ildefonso Falcones de Sierra", "en", "cf"),
             )
             c_cat_en = {"id": int(cur2.lastrowid)}
-    # Distinct book with same author (different canonical title & id)
+    # Distinct book with same author (different canonical title & id, English edition)
     c_other = upsert_book_candidate(
         db,
-        {"hardcover_id": "1102866", "title": "La reina descalza", "author": "Ildefonso Falcones", "language": "es", "source": "cf"},
+        {"hardcover_id": "1102866", "title": "The Barefoot Queen", "author": "Ildefonso Falcones", "language": "en", "source": "cf"},
     )
 
     replace_or_upsert_recommendations(
@@ -3270,7 +3270,7 @@ def test_reranker_excludes_already_read_translations_and_low_score_junk(tmp_path
 
     c_trans = upsert_book_candidate(
         db,
-        {"openlibrary_key": "/works/OL_T1", "title": "La cattedrale del mare", "author": "Ildefonso Falcones", "language": "", "source": "cf"},
+        {"openlibrary_key": "/works/OL_T1", "title": "Cathedral of the Sea", "author": "Ildefonso Falcones", "language": "en", "source": "cf"},
     )
     c_junk = upsert_book_candidate(
         db,
@@ -3308,7 +3308,7 @@ def test_reranker_excludes_already_read_translations_and_low_score_junk(tmp_path
         saw_already_read.extend(payload.get("already_read_books") or [])
         out = []
         for c in payload["candidates"]:
-            if c["title"] == "La cattedrale del mare":
+            if c["title"] == "Cathedral of the Sea":
                 out.append({"candidate_index": c["candidate_index"], "reasoning": "Oversættelse af læst bog.", "rerank_score": 85, "match_reason": "Match.", "already_read_or_duplicate": True})
             elif c["title"] == "Mimbo Jimbo":
                 out.append({"candidate_index": c["candidate_index"], "reasoning": "Billedbog.", "rerank_score": 12, "match_reason": "Ikke match.", "already_read_or_duplicate": False})
@@ -3368,7 +3368,7 @@ def test_gemini_reasoning_effort_400_falls_back_without_param():
 
 def test_for_you_run_purges_existing_low_score_rows(tmp_path, monkeypatch):
     """A completed for_you run removes pre-existing junk (<55) rows but leaves other feeds untouched."""
-    from ordpresse.services.discovery.store import replace_or_upsert_recommendations, save_taste_summary
+    from ordpresse.services.discovery.store import get_discovery_config, replace_or_upsert_recommendations, save_taste_summary
 
     db = _make_isolated_db(tmp_path, monkeypatch)
     cfg = save_discovery_config(db, llm_api_key="test-key")
@@ -3421,3 +3421,81 @@ def test_for_you_run_purges_existing_low_score_rows(tmp_path, monkeypatch):
     assert good["id"] in for_you_ids
     tbr_rows = db.cache_conn.execute("SELECT candidate_id FROM book_recommendations WHERE feed_type = 'tbr'").fetchall()
     assert {int(r[0]) for r in tbr_rows} == {tbr_low["id"]}
+
+
+def test_preferred_languages_config_and_feed_filtering(tmp_path, monkeypatch):
+    """Default preferred_languages is ['da', 'en'] and filters explicit & title-hinted foreign editions out of for_you."""
+    from ordpresse.services.discovery.store import get_discovery_config, replace_or_upsert_recommendations
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = get_discovery_config(db, include_secrets=False)
+    assert cfg["preferred_languages"] == ["da", "en"]
+
+    keep_titles = [
+        ("Fall of Giants", "Ken Follett", "en"),
+        ("Fiskerne", "Hans Kirk", "en"),
+        ("Moby Dick", "Herman Melville", "en"),
+        ("The Bridge on the Drina", "Ivo Andrić", "en"),
+        ("Dune", "Frank Herbert", ""),
+        ("Æbleskiver i julen", "Børge Hansen", "da"),
+    ]
+    drop_titles = [
+        ("Los herederos de la tierra", "Ildefonso Falcones", ""),
+        ("En el amor y en la guerra", "Ildefonso Falcones", ""),
+        ("La reina descalza", "Ildefonso Falcones", "es"),
+        ("Cinq semaines en ballon", "Jules Verne", "en"),
+        ("De la terre à la lune", "Jules Verne", "en"),
+        ("Voyage au Centre de la Terre", "Jules Verne", "en"),
+        ("Min svenska historia", "Vilhelm Moberg", "en"),
+    ]
+
+    rows = []
+    keep_ids: set[int] = set()
+    for i, (t, a, l) in enumerate(keep_titles):
+        c = upsert_book_candidate(db, {"openlibrary_key": f"/works/OL_KP_{i}", "title": t, "author": a, "language": l, "source": "cf"})
+        keep_ids.add(c["id"])
+        rows.append({"candidate_id": c["id"], "rerank_score": 85, "match_reason": "Keep"})
+    es_ids: set[int] = set()
+    for i, (t, a, l) in enumerate(drop_titles):
+        c = upsert_book_candidate(db, {"openlibrary_key": f"/works/OL_DR_{i}", "title": t, "author": a, "language": l, "source": "cf"})
+        if "herederos" in t or "amor" in t or l == "es":
+            es_ids.add(c["id"])
+        rows.append({"candidate_id": c["id"], "rerank_score": 84, "match_reason": "Drop"})
+
+    replace_or_upsert_recommendations(db, "for_you", rows)
+
+    default_feed = get_recommendation_feed(db, "for_you")
+    default_ids = {x["id"] for x in default_feed}
+    assert default_ids == keep_ids
+
+    # Enable Spanish via PATCH /api/discovery/config -> Spanish editions immediately appear
+    with TestClient(app) as client:
+        client.cookies.set("ordpresse_session", create_session_token(db))
+        r_patch = client.patch("/api/discovery/config", json={"preferred_languages": ["da", "en", "es"]})
+        assert r_patch.status_code == 200
+        assert r_patch.json()["preferred_languages"] == ["da", "en", "es"]
+
+        r_feed = client.get("/api/discovery/feed?feed=for_you")
+        assert r_feed.status_code == 200
+        body = r_feed.json()
+        assert body["preferred_languages"] == ["da", "en", "es"]
+        new_ids = {x["id"] for x in body["items"]}
+        assert keep_ids.issubset(new_ids)
+        assert es_ids.issubset(new_ids)
+        # French and Swedish remain hidden
+        titles = {x["title"] for x in body["items"]}
+        assert "Cinq semaines en ballon" not in titles
+        assert "Min svenska historia" not in titles
+
+
+def test_openlibrary_language_picker_respects_foreign_title_hints():
+    """OpenLibrary picker keeps foreign title language when present instead of stamping 'en'."""
+    from ordpresse.services.discovery.enrichment import _pick_openlibrary_language
+
+    assert _pick_openlibrary_language(["fre", "eng"], title="Cinq semaines en ballon") == "fr"
+    assert _pick_openlibrary_language(["fre", "eng"], title="De la terre à la lune") == "fr"
+    assert _pick_openlibrary_language(["fre", "eng"], title="Voyage au Centre de la Terre") == "fr"
+    assert _pick_openlibrary_language(["swe", "eng"], title="Min svenska historia") == "sv"
+    assert _pick_openlibrary_language(["spa", "eng"], title="Los herederos de la tierra") == "es"
+    assert _pick_openlibrary_language(["chi", "eng", "dan"], title="Fall of Giants") == "en"
+    assert _pick_openlibrary_language(["chi", "eng", "dan"], title="Æbleskiver i julen") == "da"

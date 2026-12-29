@@ -22,6 +22,7 @@ from ordpresse.services.discovery.llm_client import (
 )
 from ordpresse.services.discovery.schemas import AuthorProfile, BookProfile
 from ordpresse.services.discovery.store import (
+    detect_title_language_hint,
     get_author_profile,
     normalize_lang_code,
     update_candidate_context_and_profile,
@@ -198,12 +199,6 @@ async def fetch_wikipedia_book_sections(
     return ""
 
 
-_DANISH_TITLE_STOPWORDS = frozenset({
-    "og", "det", "den", "til", "fra", "på", "af", "som", "med",
-    "om", "en", "et", "ikke", "ved", "over", "under",
-})
-
-
 def _pick_openlibrary_language(raw_langs: Any, title: str = "") -> str:
     """Choose the best language code from OpenLibrary's unordered language list."""
     raw_list = raw_langs if isinstance(raw_langs, list) else ([raw_langs] if raw_langs else [])
@@ -217,12 +212,10 @@ def _pick_openlibrary_language(raw_langs: Any, title: str = "") -> str:
     if not langs:
         return ""
 
-    t_low = (title or "").lower()
-    da_tokens = sum(1 for tok in re.findall(r"[a-zæøå]+", t_low) if tok in _DANISH_TITLE_STOPWORDS)
-    is_danish_title = any(ch in t_low for ch in ("æ", "ø", "å")) or da_tokens >= 2
+    title_hint = detect_title_language_hint(title)
+    if title_hint and title_hint in langs:
+        return title_hint
 
-    if is_danish_title and "da" in langs:
-        return "da"
     if "en" in langs:
         return "en"
     if "da" in langs:

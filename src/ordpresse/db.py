@@ -544,6 +544,7 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 enable_time_decay_beta INTEGER NOT NULL DEFAULT 0,
                 blocked_authors_json TEXT NOT NULL DEFAULT '[]',
                 blocked_genres_json TEXT NOT NULL DEFAULT '[]',
+                preferred_languages_json TEXT NOT NULL DEFAULT '["da","en"]',
                 auto_fetch_enabled INTEGER NOT NULL DEFAULT 0,
                 auto_fetch_min_score REAL NOT NULL DEFAULT 85.0,
                 auto_fetch_max_per_run INTEGER NOT NULL DEFAULT 2,
@@ -708,6 +709,7 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
             ("auto_fetch_max_per_run", "INTEGER NOT NULL DEFAULT 2"),
             ("auto_fetch_feeds_json", "TEXT NOT NULL DEFAULT '[\"for_you\",\"tbr\",\"hunt\"]'"),
             ("auto_fetch_format", "TEXT NOT NULL DEFAULT 'epub'"),
+            ("preferred_languages_json", "TEXT NOT NULL DEFAULT '[\"da\",\"en\"]'"),
         ]
         for col_name, col_def in disc_migrations:
             if col_name not in disc_cols:

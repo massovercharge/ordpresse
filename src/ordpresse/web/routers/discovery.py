@@ -107,6 +107,8 @@ def api_patch_discovery_config(payload: DiscoveryConfigPatchPayload):
             updates["blocked_authors"] = payload.blocked_authors
         if payload.blocked_genres is not None:
             updates["blocked_genres"] = payload.blocked_genres
+        if payload.preferred_languages is not None:
+            updates["preferred_languages"] = payload.preferred_languages
         if payload.auto_fetch_enabled is not None:
             updates["auto_fetch_enabled"] = payload.auto_fetch_enabled
         if payload.auto_fetch_min_score is not None:
@@ -397,6 +399,7 @@ def api_get_discovery_feed(
             "feed": feed,
             "mode": "llm" if cfg["llm_configured"] else "metadata_only",
             "llm_configured": cfg["llm_configured"],
+            "preferred_languages": cfg["preferred_languages"],
             "auto_fetch_enabled": bool(cfg["auto_fetch_enabled"]),
             "auto_fetch_min_score": cfg["auto_fetch_min_score"],
             "count": len(items),
@@ -753,6 +756,7 @@ def api_get_hunt_feed(
         )
         return {
             "hunt": hunt,
+            "preferred_languages": cfg["preferred_languages"],
             "auto_fetch_enabled": bool(cfg["auto_fetch_enabled"]),
             "auto_fetch_min_score": cfg["auto_fetch_min_score"],
             "count": len(items),

@@ -139,15 +139,15 @@
                     <div class="flex items-center gap-1.5">
                         <label for="discovery-filter-lang" class="text-[#9E978D]">Sprog</label>
                         <select id="discovery-filter-lang"
-                            data-tip="Bøger med ukendt sprog skjules, når et bestemt sprog vælges."
+                            data-tip="Viser som standard dine foretrukne læsesprog. Vælg et enkelt sprog eller tilpas dine sprog under Opsætning."
                             class="px-2.5 py-1 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#D4A359]">
-                            <option value="">Alle</option>
+                            <option value="">Mine sprog (DA, EN)</option>
                             <option value="da">Dansk</option>
                             <option value="en">Engelsk</option>
-                            <option value="no">Norsk</option>
-                            <option value="sv">Svensk</option>
-                            <option value="de">Tysk</option>
                         </select>
+                        <button type="button" data-tab-switch="tab-admin" data-subtab="integrations"
+                            data-tip="Vælg hvilke sprog du læser under Opsætning → AI & metadata til Opdag."
+                            class="text-[11px] text-[#9E978D] hover:text-[#D4A359] underline cursor-pointer">Tilpas</button>
                     </div>
                     <div class="flex items-center gap-1.5">
                         <label for="discovery-filter-max-pages" class="text-[#9E978D]">Maks. sider</label>

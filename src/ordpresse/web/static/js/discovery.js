@@ -3,6 +3,16 @@
  */
 
 (function () {
+    const LANG_LABELS = {
+        da: 'Dansk',
+        en: 'Engelsk',
+        no: 'Norsk',
+        sv: 'Svensk',
+        de: 'Tysk',
+        fr: 'Fransk',
+        es: 'Spansk',
+    };
+
     const state = {
         activeMode: 'for_you', // 'for_you' | 'tbr' | 'hunt'
         activeHuntId: null,
@@ -10,10 +20,35 @@
         items: [],
         calibrationQuestions: [],
         calibrationChoices: {},
+        preferredLanguages: ['da', 'en'],
         autoFetchEnabled: false,
         autoFetchMinScore: 85,
         pollToken: 0,
     };
+
+    function _syncLanguageFilterDropdown() {
+        const sel = document.getElementById('discovery-filter-lang');
+        if (!sel) return;
+        const langs = (Array.isArray(state.preferredLanguages) && state.preferredLanguages.length)
+            ? state.preferredLanguages
+            : ['da', 'en'];
+        const prevVal = sel.value || '';
+        const defaultLabel = `Mine sprog (${langs.map(l => String(l).toUpperCase()).join(', ')})`;
+        sel.innerHTML = '';
+        const optAll = document.createElement('option');
+        optAll.value = '';
+        optAll.textContent = defaultLabel;
+        sel.appendChild(optAll);
+        if (langs.length > 1) {
+            langs.forEach(code => {
+                const opt = document.createElement('option');
+                opt.value = code;
+                opt.textContent = LANG_LABELS[code] || String(code).toUpperCase();
+                sel.appendChild(opt);
+            });
+        }
+        sel.value = langs.includes(prevVal) ? prevVal : '';
+    }
 
     function _updateAutoFetchBadge() {
         const btn = document.getElementById('discovery-autofetch-badge');
@@ -351,6 +386,10 @@
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
             state.items = data.items || [];
+            if (Array.isArray(data.preferred_languages) && data.preferred_languages.length) {
+                state.preferredLanguages = data.preferred_languages;
+                _syncLanguageFilterDropdown();
+            }
             if (typeof data.auto_fetch_enabled === 'boolean') {
                 state.autoFetchEnabled = data.auto_fetch_enabled;
             }
@@ -453,7 +492,12 @@
         document.getElementById('hunt-form-description').value = hunt ? (hunt.description || '') : '';
         document.getElementById('hunt-form-authors').value = hunt ? (hunt.seed_authors || []).join(', ') : '';
         document.getElementById('hunt-form-shelves').value = hunt ? (hunt.seed_shelves || []).join(', ') : '';
-        document.getElementById('hunt-form-languages').value = hunt ? (hunt.languages || ['da', 'en']).join(', ') : 'da, en';
+        const defaultLangs = (Array.isArray(state.preferredLanguages) && state.preferredLanguages.length)
+            ? state.preferredLanguages
+            : ['da', 'en'];
+        document.getElementById('hunt-form-languages').value = hunt
+            ? (hunt.languages || defaultLangs).join(', ')
+            : defaultLangs.join(', ');
         modal.classList.remove('hidden');
     }
 
@@ -669,6 +713,14 @@
             if (baEl) baEl.value = (cfg.blocked_authors || []).join(', ');
             const bgEl = document.getElementById('disc-blocked-genres');
             if (bgEl) bgEl.value = (cfg.blocked_genres || []).join(', ');
+            state.preferredLanguages = (Array.isArray(cfg.preferred_languages) && cfg.preferred_languages.length)
+                ? cfg.preferred_languages
+                : ['da', 'en'];
+            _syncLanguageFilterDropdown();
+            const prefSet = new Set(state.preferredLanguages);
+            document.querySelectorAll('.disc-pref-lang-cb').forEach(cb => {
+                cb.checked = prefSet.has(cb.value);
+            });
             state.autoFetchEnabled = !!cfg.auto_fetch_enabled;
             state.autoFetchMinScore = Number(cfg.auto_fetch_min_score || 85);
             _updateAutoFetchBadge();
@@ -1087,6 +1139,15 @@
                 blocked_authors: _parseCsv(document.getElementById('disc-blocked-authors').value),
                 blocked_genres: _parseCsv(document.getElementById('disc-blocked-genres').value),
             };
+            const prefCbs = Array.from(document.querySelectorAll('.disc-pref-lang-cb'));
+            if (prefCbs.length) {
+                const picked = prefCbs.filter(cb => cb.checked).map(cb => cb.value);
+                if (picked.length === 0) {
+                    if (statusEl) statusEl.textContent = '⚠️ Vælg mindst ét læsesprog.';
+                    return;
+                }
+                payload.preferred_languages = picked;
+            }
             const afEnEl = document.getElementById('disc-autofetch-enabled');
             if (afEnEl) {
                 const afFeeds = [];
@@ -1119,6 +1180,7 @@
                         : '✅ AI-konfiguration gemt!';
                 }
                 await loadAdminDiscoverySection();
+                await loadActiveFeed();
             } catch (err) {
                 if (statusEl) statusEl.textContent = `Fejl: ${err.message}`;
             }
@@ -1206,6 +1268,7 @@
                 document.getElementById('disc-llm-api-key').value = '';
                 if (statusEl) statusEl.textContent = 'LLM-nøgle fjernet.';
                 await loadAdminDiscoverySection();
+                await loadActiveFeed();
             } catch (err) {
                 if (statusEl) statusEl.textContent = `Fejl: ${err.message}`;
             }
@@ -1225,6 +1288,7 @@
                 document.getElementById('disc-hardcover-token').value = '';
                 if (statusEl) statusEl.textContent = 'Hardcover-token fjernet.';
                 await loadAdminDiscoverySection();
+                await loadActiveFeed();
             } catch (err) {
                 if (statusEl) statusEl.textContent = `Fejl: ${err.message}`;
             }

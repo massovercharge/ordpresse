@@ -96,7 +96,7 @@ def _get_lingua_detector():
                 LanguageDetectorBuilder.from_languages(
                     Language.DANISH,
                     Language.ENGLISH,
-                    Language.NORWEGIAN,
+                    Language.BOKMAL,
                     Language.SWEDISH,
                     Language.GERMAN,
                     Language.FRENCH,

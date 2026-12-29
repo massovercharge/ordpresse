@@ -154,6 +154,138 @@ def _parse_json_dict(raw: Any) -> dict[str, Any]:
     return {}
 
 
+DEFAULT_PREFERRED_LANGUAGES = ["da", "en"]
+SUPPORTED_DISCOVERY_LANGUAGES = ["da", "en", "no", "sv", "de", "fr", "es"]
+LANGUAGE_LABELS_DA = {
+    "da": "dansk",
+    "en": "engelsk",
+    "no": "norsk",
+    "sv": "svensk",
+    "de": "tysk",
+    "fr": "fransk",
+    "es": "spansk",
+}
+
+_EN_GUARD_RE = re.compile(r"\b(?:the|of|and|with|from|into|that|this)\b", re.IGNORECASE)
+_DA_STOPWORDS = frozenset({
+    "og", "det", "den", "til", "fra", "på", "af", "som", "med",
+    "om", "en", "et", "ikke", "ved", "over", "under",
+})
+_ES_PHRASE_RE = re.compile(
+    r"\b(?:en el|de los|de las|en la|por el|para el|el amor|la tierra|la mano|la reina|los herederos|esclava de la|catedral del)\b",
+    re.IGNORECASE,
+)
+_ES_ARTICLE_RE = re.compile(r"^(?:los|las|la|el)\s+", re.IGNORECASE)
+_ES_WORDS = frozenset({
+    "de", "del", "y", "en", "con", "por", "para", "una", "guerra", "amor",
+    "tierra", "reina", "mano", "descalza", "libertad", "esclava", "catedral",
+    "medico", "médico", "herederos", "fatima", "fátima",
+})
+_FR_PHRASE_RE = re.compile(
+    r"\b(?:de la|au centre|du |des |dans le|dans la|sur la|notre dame|cinq semaines|en ballon|à la)\b",
+    re.IGNORECASE,
+)
+_FR_WORDS = frozenset({
+    "le", "la", "les", "au", "du", "des", "une", "dans", "avec", "sur",
+    "cinq", "semaines", "terre", "lune", "ballon", "voyage", "centre", "treize",
+})
+_IT_PHRASE_RE = re.compile(r"\b(?:cattedrale|della|delle|degli|nella|nel)\b", re.IGNORECASE)
+_IT_WORDS = frozenset({"cattedrale", "mare", "della", "delle", "degli", "nella", "nel", "il", "lo", "gli", "di"})
+_DE_ARTICLE_RE = re.compile(r"^(?:der|die|das)\s+", re.IGNORECASE)
+_DE_WORDS = frozenset({
+    "der", "die", "das", "und", "ein", "eine", "mit", "von", "für", "über",
+    "nicht", "prozess", "verwandlung", "geschichte",
+})
+_SV_WORDS = frozenset({"och", "att", "från", "är", "inte", "för", "min", "historia", "svenska"})
+
+
+def normalize_preferred_languages(items: list[str] | None) -> list[str]:
+    """Normalize a list of preferred reading languages, defaulting to ['da', 'en'] when empty."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items or []:
+        norm = normalize_lang_code(str(it or ""))
+        if not norm:
+            continue
+        if norm in SUPPORTED_DISCOVERY_LANGUAGES or (len(norm) == 2 and norm.isalpha()):
+            if norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+    return out or list(DEFAULT_PREFERRED_LANGUAGES)
+
+
+def detect_title_language_hint(title: str) -> str:
+    """Strict, low-false-positive title language hint for filtering foreign editions."""
+    clean = (title or "").strip()
+    if len(clean) < 4:
+        return ""
+    low = clean.lower()
+    tokens = re.findall(r"[a-zæøåäöüàáâãçéèêëíìîïñóòôõúùûýß]+", low)
+    if not tokens:
+        return ""
+    tok_set = set(tokens)
+    has_en_guard = bool(_EN_GUARD_RE.search(low))
+
+    # 1. Danish
+    if any(ch in low for ch in ("æ", "ø", "å")) or (not has_en_guard and len(tok_set & _DA_STOPWORDS) >= 2):
+        return "da"
+
+    # 2. Spanish (checked BEFORE French so 'Los herederos de la tierra' classifies as 'es')
+    if any(ch in low for ch in ("ñ", "¡", "¿")):
+        return "es"
+    if not has_en_guard and (
+        bool(_ES_PHRASE_RE.search(low))
+        or (bool(_ES_ARTICLE_RE.match(low)) and len(tok_set & _ES_WORDS) >= 1)
+    ):
+        return "es"
+
+    # 3. Italian
+    if not has_en_guard and ("cattedrale" in tok_set or (bool(_IT_PHRASE_RE.search(low)) and len(tok_set & _IT_WORDS) >= 2)):
+        return "it"
+
+    # 4. French
+    if "quatrevingt" in low or any(ch in low for ch in ("ç", "œ")):
+        return "fr"
+    if not has_en_guard and (
+        "à" in low
+        or bool(_FR_PHRASE_RE.search(low))
+        or len(tok_set & _FR_WORDS) >= 2
+    ):
+        return "fr"
+
+    # 5. German
+    if "ß" in low:
+        return "de"
+    if not has_en_guard and (
+        (bool(_DE_ARTICLE_RE.match(low)) and len(tok_set & _DE_WORDS) >= 2)
+        or len(tok_set & _DE_WORDS) >= 2
+    ):
+        return "de"
+
+    # 6. Swedish
+    if not has_en_guard and (
+        "svenska" in tok_set
+        or (any(ch in low for ch in ("ä", "ö")) and len(tok_set & _SV_WORDS) >= 1)
+        or len(tok_set & _SV_WORDS) >= 2
+    ):
+        return "sv"
+
+    return ""
+
+
+def is_candidate_language_allowed(cand: dict[str, Any], allowed_langs: set[str]) -> bool:
+    """Return False if a candidate's explicit language or title language hint falls outside allowed_langs."""
+    if not allowed_langs:
+        return True
+    explicit = normalize_lang_code(str(cand.get("language") or ""))
+    if explicit and explicit not in allowed_langs:
+        return False
+    title_hint = detect_title_language_hint(str(cand.get("title") or ""))
+    if title_hint and title_hint not in allowed_langs:
+        return False
+    return True
+
+
 def _clean_string_list(items: list[str] | None) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
@@ -184,6 +316,10 @@ def get_discovery_config(db: Database, *, include_secrets: bool = True) -> dict[
     time_decay = bool(row["enable_time_decay_beta"]) if row else False
     blocked_authors = _parse_json_list(row["blocked_authors_json"]) if row else []
     blocked_genres = _parse_json_list(row["blocked_genres_json"]) if row else []
+    if row and "preferred_languages_json" in row.keys():
+        preferred_languages = normalize_preferred_languages(_parse_json_list(row["preferred_languages_json"]))
+    else:
+        preferred_languages = list(DEFAULT_PREFERRED_LANGUAGES)
     valid_feeds = ("for_you", "tbr", "hunt")
     if row and "auto_fetch_enabled" in row.keys():
         af_enabled = bool(row["auto_fetch_enabled"])
@@ -254,6 +390,7 @@ def get_discovery_config(db: Database, *, include_secrets: bool = True) -> dict[
         "enable_time_decay_beta": time_decay,
         "blocked_authors": blocked_authors,
         "blocked_genres": blocked_genres,
+        "preferred_languages": preferred_languages,
         "auto_fetch_enabled": af_enabled,
         "auto_fetch_min_score": af_min_score,
         "auto_fetch_max_per_run": af_max_per_run,
@@ -287,6 +424,10 @@ def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
         time_decay = int(existing["enable_time_decay_beta"]) if existing else 0
         blocked_authors = _parse_json_list(existing["blocked_authors_json"]) if existing else []
         blocked_genres = _parse_json_list(existing["blocked_genres_json"]) if existing else []
+        if existing and "preferred_languages_json" in existing.keys():
+            preferred_languages = normalize_preferred_languages(_parse_json_list(existing["preferred_languages_json"]))
+        else:
+            preferred_languages = list(DEFAULT_PREFERRED_LANGUAGES)
         valid_feeds = ("for_you", "tbr", "hunt")
         af_enabled = int(existing["auto_fetch_enabled"]) if (existing and "auto_fetch_enabled" in existing.keys()) else 0
         af_min_score = float(existing["auto_fetch_min_score"] or 85.0) if (existing and "auto_fetch_min_score" in existing.keys()) else 85.0
@@ -321,6 +462,8 @@ def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
             blocked_authors = _clean_string_list(fields["blocked_authors"])
         if "blocked_genres" in fields and fields["blocked_genres"] is not None:
             blocked_genres = _clean_string_list(fields["blocked_genres"])
+        if "preferred_languages" in fields and fields["preferred_languages"] is not None:
+            preferred_languages = normalize_preferred_languages(fields["preferred_languages"])
         if "auto_fetch_enabled" in fields and fields["auto_fetch_enabled"] is not None:
             af_enabled = 1 if fields["auto_fetch_enabled"] else 0
         if "auto_fetch_min_score" in fields and fields["auto_fetch_min_score"] is not None:
@@ -340,10 +483,10 @@ def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
                 INSERT INTO discovery_config (
                     id, llm_api_base_url, llm_api_key, llm_model, hardcover_api_token,
                     llm_disabled, hardcover_disabled, enable_time_decay_beta,
-                    blocked_authors_json, blocked_genres_json,
+                    blocked_authors_json, blocked_genres_json, preferred_languages_json,
                     auto_fetch_enabled, auto_fetch_min_score, auto_fetch_max_per_run,
                     auto_fetch_feeds_json, auto_fetch_format, updated_at
-                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     llm_api_base_url = excluded.llm_api_base_url,
                     llm_api_key = excluded.llm_api_key,
@@ -354,6 +497,7 @@ def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
                     enable_time_decay_beta = excluded.enable_time_decay_beta,
                     blocked_authors_json = excluded.blocked_authors_json,
                     blocked_genres_json = excluded.blocked_genres_json,
+                    preferred_languages_json = excluded.preferred_languages_json,
                     auto_fetch_enabled = excluded.auto_fetch_enabled,
                     auto_fetch_min_score = excluded.auto_fetch_min_score,
                     auto_fetch_max_per_run = excluded.auto_fetch_max_per_run,
@@ -371,6 +515,7 @@ def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
                     time_decay,
                     json.dumps(blocked_authors, ensure_ascii=False),
                     json.dumps(blocked_genres, ensure_ascii=False),
+                    json.dumps(preferred_languages, ensure_ascii=False),
                     af_enabled,
                     af_min_score,
                     af_max_per_run,
@@ -1961,6 +2106,12 @@ def get_recommendation_feed(
     archive_index = build_archive_index(db)
     af_map = get_auto_fetch_map(db)
     lang_filter = normalize_lang_code(language) if language and language.lower() != "all" else ""
+    apply_preferred_langs = (
+        not lang_filter
+        and feed_type == "for_you"
+        and (language or "").strip().lower() != "all"
+    )
+    preferred_set = set(cfg["preferred_languages"]) if apply_preferred_langs else set()
 
     rows = db.cache_conn.execute(
         """
@@ -1994,6 +2145,8 @@ def get_recommendation_feed(
         if _is_candidate_blocked(cand, blocked_authors, blocked_genres):
             continue
         if lang_filter and (not cand["language"] or normalize_lang_code(cand["language"]) != lang_filter):
+            continue
+        if apply_preferred_langs and not is_candidate_language_allowed(cand, preferred_set):
             continue
         if max_pages is not None and max_pages > 0 and cand["pages"] > 0 and cand["pages"] > max_pages:
             continue
