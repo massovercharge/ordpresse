@@ -8,11 +8,63 @@ from starlette.testclient import TestClient
 import ordpresse.config as cfg
 import ordpresse.db as db_mod
 
+_ORIG_DATASETS_DB_PATH = cfg.DATASETS_DB_PATH
 
-@pytest.fixture(scope="session", autouse=True)
-def isolate_test_data_dir(tmp_path_factory):
-    """Redirect mutable test state (cache.sqlite3, books, plugin_cache, output) to an isolated temp directory."""
-    tmp_data = tmp_path_factory.mktemp("ordpresse_test_data")
+
+def _reset_web_singletons() -> None:
+    """Reset shared in-memory web singletons and close cached default DB handles."""
+    from ordpresse.web.state import (
+        ACTIVE_BUILDS,
+        book_job_queue,
+        crosspoint_service,
+        goodreads_service,
+        metadata_enricher,
+        mirror_prober,
+    )
+
+    for svc in (goodreads_service, crosspoint_service):
+        default_db = getattr(svc, "_default_db", None)
+        if default_db is not None:
+            try:
+                default_db.close()
+            except Exception:
+                pass
+            svc._default_db = None
+    goodreads_service.last_shelf_warning = ""
+
+    ACTIVE_BUILDS.clear()
+    book_job_queue._jobs.clear()
+    book_job_queue._custom_runners.clear()
+
+    mirror_prober._cache = None
+    mirror_prober._last_updated = 0.0
+    mirror_prober._search_cache.clear()
+    mirror_prober._backoff_until.clear()
+    mirror_prober._fail_counts.clear()
+    mirror_prober._direct_downloads.clear()
+
+    metadata_enricher._gb_rate_limited_until = 0.0
+
+    import ordpresse.web.lookup_service as lookup_service
+    from ordpresse.web.app import coordinator
+
+    lookup_service._LAST_EXTERNAL_CALL_TIME = 0.0
+
+    coordinator.missing_by_build.clear()
+    coordinator.missing_items_by_build.clear()
+    coordinator.build_modes.clear()
+    coordinator.skip_remaining_flags.clear()
+    coordinator.resolved_words.clear()
+    coordinator.resolved_order.clear()
+    coordinator.mode_events.clear()
+    coordinator.word_resolved_events.clear()
+    coordinator._rr_queue.clear()
+
+
+@pytest.fixture(scope="function", autouse=True)
+def isolate_test_data_dir(tmp_path):
+    """Redirect mutable test state (cache.sqlite3, books, plugin_cache, output) to a fresh temp directory per test."""
+    tmp_data = tmp_path / "ordpresse_test_data"
     for sub in ("output", "books", "books/articles", "plugin_cache"):
         (tmp_data / sub).mkdir(parents=True, exist_ok=True)
 
@@ -23,7 +75,7 @@ def isolate_test_data_dir(tmp_path_factory):
     orig_output_dir = cfg.OUTPUT_DIR
 
     # Keep read-only access to existing datasets.sqlite3 if present in workspace data/
-    datasets_path = orig_datasets_db if orig_datasets_db.exists() else (tmp_data / "datasets.sqlite3")
+    datasets_path = _ORIG_DATASETS_DB_PATH if _ORIG_DATASETS_DB_PATH.exists() else (tmp_data / "datasets.sqlite3")
     cache_path = tmp_data / "cache.sqlite3"
     output_dir = tmp_data / "output"
 
@@ -34,25 +86,31 @@ def isolate_test_data_dir(tmp_path_factory):
     cfg.OUTPUT_DIR = output_dir
 
     # Also update modules that imported CACHE_DB_PATH / OUTPUT_DIR by value
-    import ordpresse.web.routers.pages as pages_router
+    import ordpresse.web.lookup_service as lookup_service
     import ordpresse.web.routers.build as build_router
+    import ordpresse.web.routers.pages as pages_router
     import ordpresse.web.routers.preview as preview_router
 
     orig_pages_cache = pages_router.CACHE_DB_PATH
     orig_pages_datasets = pages_router.DATASETS_DB_PATH
     orig_build_output = build_router.OUTPUT_DIR
     orig_preview_output = preview_router.OUTPUT_DIR
+    orig_lookup_output = lookup_service.OUTPUT_DIR
 
     pages_router.CACHE_DB_PATH = cache_path
     pages_router.DATASETS_DB_PATH = datasets_path
     build_router.OUTPUT_DIR = output_dir
     preview_router.OUTPUT_DIR = output_dir
+    lookup_service.OUTPUT_DIR = output_dir
 
     db_mod._INITIALIZED_CACHE_PATHS.discard(str(cache_path.resolve()))
+    _reset_web_singletons()
 
     try:
         yield tmp_data
     finally:
+        _reset_web_singletons()
+        db_mod._INITIALIZED_CACHE_PATHS.discard(str(cache_path.resolve()))
         if orig_env is None:
             os.environ.pop("ORDPRESSE_DATA_DIR", None)
         else:
@@ -65,6 +123,7 @@ def isolate_test_data_dir(tmp_path_factory):
         pages_router.DATASETS_DB_PATH = orig_pages_datasets
         build_router.OUTPUT_DIR = orig_build_output
         preview_router.OUTPUT_DIR = orig_preview_output
+        lookup_service.OUTPUT_DIR = orig_lookup_output
 
 
 @pytest.fixture(autouse=True)

@@ -555,8 +555,10 @@ def test_discovery_api_graceful_no_llm_actions_queue_and_security(tmp_path, monk
     cand_da = upsert_book_candidate(db, {"goodreads_id": "55501", "title": "Dansk Kort Bog", "author": "Hans Jensen", "language": "da", "pages": 240, "source": "cf"})
     cand_en = upsert_book_candidate(db, {"goodreads_id": "55502", "title": "Long English Book", "author": "Jane Smith", "language": "en", "pages": 820, "source": "cf"})
 
+    from ordpresse.services.goodreads_sync import GoodreadsSyncService
+
     monkeypatch.setattr(
-        goodreads_service,
+        GoodreadsSyncService,
         "add_to_want_to_read",
         AsyncMock(return_value={"status": "synced", "remote_synced": True, "goodreads_book_id": "55501", "detail": ""}),
     )
@@ -919,8 +921,10 @@ def test_goodreads_add_wtr_no_local_id_pollution_and_auth_expiry(tmp_path, monke
     assert db.list_goodreads_want_to_read() == []
 
     # API endpoint still promotes candidate to local TBR pool without polluting goodreads_want_to_read
+    from ordpresse.services.goodreads_sync import GoodreadsSyncService
+
     cand = upsert_book_candidate(db, {"title": "Promote Me", "author": "Auth Z", "source": "cf"})
-    monkeypatch.setattr(goodreads_service, "add_to_want_to_read", AsyncMock(return_value={"status": "local_only", "remote_synced": False, "goodreads_book_id": "", "detail": ""}))
+    monkeypatch.setattr(GoodreadsSyncService, "add_to_want_to_read", AsyncMock(return_value={"status": "local_only", "remote_synced": False, "goodreads_book_id": "", "detail": ""}))
     with TestClient(app) as client:
         r = client.post(f"/api/discovery/candidates/{cand['id']}/want-to-read")
         assert r.status_code == 200
@@ -1549,9 +1553,11 @@ def test_hardcover_wtr_mutation_primary_with_goodreads_failing(tmp_path, monkeyp
 
     import ordpresse.web.routers.discovery as disc_router
 
+    from ordpresse.services.goodreads_sync import GoodreadsSyncService
+
     monkeypatch.setattr(disc_router.httpx, "AsyncClient", _FakeAsyncClient)
     monkeypatch.setattr(
-        goodreads_service,
+        GoodreadsSyncService,
         "add_to_want_to_read",
         AsyncMock(side_effect=RuntimeError("Goodreads HTTP 202")),
     )
@@ -2217,10 +2223,12 @@ def test_run_auto_fetch_respects_gates_dedup_cooldown_and_history_endpoints(tmp_
     # History endpoints: GET lists attempts, DELETE clears only not_found/error while keeping actively queued jobs
     import ordpresse.web.routers.discovery as disc_router
 
+    from ordpresse.services.book_jobs import BookJobQueueService
+
     monkeypatch.setattr(
-        disc_router.book_job_queue,
+        BookJobQueueService,
         "list_jobs",
-        lambda limit=50: [
+        lambda self, limit=50: [
             {"id": "job-1", "job_type": "download", "status": "running", "md5": "11111111111111111111111111111111"},
             {"id": "job-2", "job_type": "download", "status": "queued", "md5": "22222222222222222222222222222222"},
         ],
@@ -2518,14 +2526,17 @@ def test_autofetch_review_fixes_series_roman_author_orphaned_jobs_offline_and_ma
     )
     enq_titles: list[str] = []
 
-    async def ok_search(query, category="all_books", languages=None, formats=None):
+    from ordpresse.services.book_jobs import BookJobQueueService
+    from ordpresse.services.mirror_prober import MirrorProberService
+
+    async def ok_search(self, query, category="all_books", languages=None, formats=None):
         t = "Manual One" if "Manual One" in query else "Manual Two"
         m = "a" * 32 if t == "Manual One" else "b" * 32
         return {"results": [{"md5": m, "title": t, "author": "Author M", "format": "epub", "language": "en", "source": "libgen"}], "source_status": {"libgen": "ok"}}
 
-    monkeypatch.setattr(disc_router.mirror_prober, "search_books", ok_search)
-    monkeypatch.setattr(disc_router.book_job_queue, "enqueue_download", lambda **kw: (enq_titles.append(kw["title"]), {"id": f"j-{len(enq_titles)}"})[1])
-    monkeypatch.setattr(disc_router.book_job_queue, "list_jobs", lambda limit=50: [])
+    monkeypatch.setattr(MirrorProberService, "search_books", ok_search)
+    monkeypatch.setattr(BookJobQueueService, "enqueue_download", lambda self, **kw: (enq_titles.append(kw["title"]), {"id": f"j-{len(enq_titles)}"})[1])
+    monkeypatch.setattr(BookJobQueueService, "list_jobs", lambda self, limit=50: [])
 
     client = TestClient(app)
     client.cookies.set("ordpresse_session", create_session_token(db))

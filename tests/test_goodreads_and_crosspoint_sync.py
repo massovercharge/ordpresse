@@ -2010,11 +2010,11 @@ async def _run_goodreads_post_202_queue_coalescing_backoff_and_debounced_stats(t
     })
     captured: dict = {}
 
-    async def fake_sync_ev(**kw):
+    async def fake_sync_ev(self, **kw):
         captured.update(kw)
         return {"status": "synced", "action": "finished"}
 
-    monkeypatch.setattr(gr_router.goodreads_service, "sync_reading_event", fake_sync_ev)
+    monkeypatch.setattr(GoodreadsSyncService, "sync_reading_event", fake_sync_ev)
     monkeypatch.setattr(gr_router, "Database", lambda: db)
     # Prevent TestClient endpoint's `with Database()` from closing our handle early before assertion
     monkeypatch.setattr(db, "__exit__", lambda *a: None)

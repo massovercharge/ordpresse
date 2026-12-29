@@ -165,12 +165,12 @@ def test_opds_and_koreader_download_block_ssrf_redirect(monkeypatch):
     with Database() as db:
         raw_key, _ = db.create_api_key("Redirect Sec Tester")
 
-    from ordpresse.web.state import mirror_prober
+    from ordpresse.services.mirror_prober import MirrorProberService
 
-    async def fake_ticket(md5: str):
+    async def fake_ticket(self, md5: str):
         return {"status": "ok", "download_url": "https://mirror.example.com/dl"}
 
-    monkeypatch.setattr(mirror_prober, "resolve_download_ticket", fake_ticket)
+    monkeypatch.setattr(MirrorProberService, "resolve_download_ticket", fake_ticket)
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(302, headers={"Location": "http://127.0.0.1:18088/api/stats"})

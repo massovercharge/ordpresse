@@ -279,10 +279,24 @@ def test_lookup_input_sanitization_and_validation(client):
     assert "•" in data["display_text"]
 
 
-def test_lookup_pre_1948_aa_orthography(client):
+def test_lookup_pre_1948_aa_orthography(client, monkeypatch):
     """Pre-1948 orthography 'daabskjole' resolves to 'dåbskjole'."""
-    db = Database()
-    raw_key, _ = db.create_api_key("Orthography Tester")
+    monkeypatch.setattr(
+        "ordpresse.web.lookup_service._scrape_ordnet_live_worker",
+        lambda *a, **kw: (None, None, False, False),
+    )
+    with Database() as db:
+        raw_key, _ = db.create_api_key("Orthography Tester")
+        db.set_cached(
+            word="dåbskjole",
+            source="ddo",
+            headword="dåbskjole",
+            html_content=(
+                "<div><b>dåbskjole</b> <i>sb.</i>"
+                "<ol><li>lang, hvid kjole som et barn bærer ved sin dåb.</li></ol></div>"
+            ),
+            synonyms=[],
+        )
     headers = {"X-API-Key": raw_key}
 
     res = client.get("/api/v1/koreader/lookup?q=daabskjole", headers=headers)
