@@ -104,6 +104,11 @@ class DiscoveryConfigPatchPayload(BaseModel):
     enable_time_decay_beta: Optional[bool] = None
     blocked_authors: Optional[list[str]] = None
     blocked_genres: Optional[list[str]] = None
+    auto_fetch_enabled: Optional[bool] = None
+    auto_fetch_min_score: Optional[float] = Field(default=None, ge=50.0, le=100.0)
+    auto_fetch_max_per_run: Optional[int] = Field(default=None, ge=1, le=10)
+    auto_fetch_feeds: Optional[list[Literal["for_you", "tbr", "hunt"]]] = None
+    auto_fetch_format: Optional[Literal["epub", "epub_or_pdf"]] = None
 
 
 class HypothesisActionPayload(BaseModel):

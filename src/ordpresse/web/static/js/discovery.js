@@ -10,8 +10,26 @@
         items: [],
         calibrationQuestions: [],
         calibrationChoices: {},
+        autoFetchEnabled: false,
+        autoFetchMinScore: 85,
         pollToken: 0,
     };
+
+    function _updateAutoFetchBadge() {
+        const btn = document.getElementById('discovery-autofetch-badge');
+        if (!btn) return;
+        const enabled = !!state.autoFetchEnabled;
+        const minScore = Math.round(Number(state.autoFetchMinScore || 85));
+        if (enabled) {
+            btn.className = 'text-[11px] bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/40 px-2.5 py-0.5 rounded-full font-medium cursor-pointer tap-feedback';
+            btn.textContent = '⚡ Auto-hent: Til';
+            btn.setAttribute('data-tip', `Auto-hent er aktiv (score ≥ ${minScore}). Klik for at slå fra.`);
+        } else {
+            btn.className = 'text-[11px] bg-[#1A1815] text-[#9E978D] border border-[#2C2823] px-2.5 py-0.5 rounded-full font-medium cursor-pointer tap-feedback';
+            btn.textContent = 'Auto-hent: Fra';
+            btn.setAttribute('data-tip', 'Auto-hent er slået fra. Klik for automatisk at hente top-matches efter Opdag/Jagt.');
+        }
+    }
 
     function _setBanner(msg, tone = 'info') {
         const el = document.getElementById('discovery-status-banner');
@@ -201,7 +219,13 @@
                         <div class="flex flex-wrap items-center gap-1.5 text-[10px] text-[#9E978D]">
                             ${metaBits.map(b => `<span class="px-1.5 py-0.5 bg-[#12110F] border border-[#2C2823] rounded">${b}</span>`).join('')}
                             ${item.is_wildcard_rescue ? '<span data-tip="Wildcard-redning: Et utraditionelt AI-forslag der slog batch-medianen og scorede mindst 70." class="px-1.5 py-0.5 bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/30 rounded font-medium">✨ Uden for boksen</span>' : ''}
-                            ${item.in_archive ? '<span data-tip="Bogen findes allerede i dit lokale Ordpresse-bibliotek." class="px-1.5 py-0.5 bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/30 rounded">I biblioteket</span>' : ''}
+                            ${item.in_archive
+                                ? (item.auto_fetch_status === 'queued'
+                                    ? '<span data-tip="Bogen blev automatisk hentet til dit lokale Ordpresse-bibliotek." class="px-1.5 py-0.5 bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/35 rounded font-medium">⚡ Auto-hentet</span>'
+                                    : '<span data-tip="Bogen findes allerede i dit lokale Ordpresse-bibliotek." class="px-1.5 py-0.5 bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/30 rounded">I biblioteket</span>')
+                                : (item.auto_fetch_status === 'queued'
+                                    ? '<span data-tip="Bogen er sat i baggrundskø til automatisk download." class="px-1.5 py-0.5 bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/30 rounded font-medium">⚡ Auto-hent i kø</span>'
+                                    : '')}
                         </div>
                         ${reasonHtml}
                         ${profileHtml}
@@ -316,6 +340,13 @@
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const data = await res.json();
             state.items = data.items || [];
+            if (typeof data.auto_fetch_enabled === 'boolean') {
+                state.autoFetchEnabled = data.auto_fetch_enabled;
+            }
+            if (data.auto_fetch_min_score != null) {
+                state.autoFetchMinScore = Number(data.auto_fetch_min_score || 85);
+            }
+            _updateAutoFetchBadge();
             const badge = document.getElementById('discovery-mode-badge');
             if (badge) {
                 badge.removeAttribute('title');
@@ -377,7 +408,13 @@
                         } else if (target && target.result_meta && target.result_meta.status === 'partial_error') {
                             _setBanner('Midlertidig LLM-fejl — eksisterende anbefalinger er bevaret.', 'warn');
                         } else {
-                            _setBanner(target && target.stage ? target.stage : 'Opdag-kørsel færdig — feedet er opdateret!', 'ok');
+                            const afQueued = Number((target && target.result_meta && target.result_meta.auto_fetch && target.result_meta.auto_fetch.queued) || 0);
+                            if (afQueued > 0) {
+                                if (typeof pollBookJobs === 'function') pollBookJobs(true);
+                                _setBanner(target && target.stage ? target.stage : `Opdag-kørsel færdig — ${afQueued} sat i auto-hent!`, 'ok');
+                            } else {
+                                _setBanner(target && target.stage ? target.stage : 'Opdag-kørsel færdig — feedet er opdateret!', 'ok');
+                            }
                         }
                         return;
                     }
@@ -620,6 +657,24 @@
             if (baEl) baEl.value = (cfg.blocked_authors || []).join(', ');
             const bgEl = document.getElementById('disc-blocked-genres');
             if (bgEl) bgEl.value = (cfg.blocked_genres || []).join(', ');
+            state.autoFetchEnabled = !!cfg.auto_fetch_enabled;
+            state.autoFetchMinScore = Number(cfg.auto_fetch_min_score || 85);
+            _updateAutoFetchBadge();
+            const afEnEl = document.getElementById('disc-autofetch-enabled');
+            if (afEnEl) afEnEl.checked = state.autoFetchEnabled;
+            const afScoreEl = document.getElementById('disc-autofetch-min-score');
+            if (afScoreEl) afScoreEl.value = String(Math.round(state.autoFetchMinScore));
+            const afMaxEl = document.getElementById('disc-autofetch-max-per-run');
+            if (afMaxEl) afMaxEl.value = String(cfg.auto_fetch_max_per_run || 2);
+            const afFmtEl = document.getElementById('disc-autofetch-format');
+            if (afFmtEl) afFmtEl.value = cfg.auto_fetch_format || 'epub';
+            const feeds = new Set(Array.isArray(cfg.auto_fetch_feeds) ? cfg.auto_fetch_feeds : ['for_you', 'tbr', 'hunt']);
+            const fFy = document.getElementById('disc-autofetch-feed-for-you');
+            if (fFy) fFy.checked = feeds.has('for_you');
+            const fTbr = document.getElementById('disc-autofetch-feed-tbr');
+            if (fTbr) fTbr.checked = feeds.has('tbr');
+            const fHunt = document.getElementById('disc-autofetch-feed-hunt');
+            if (fHunt) fHunt.checked = feeds.has('hunt');
         } catch (err) {
             console.error('Kunne ikke indlæse discovery-konfiguration:', err);
         }
@@ -724,6 +779,38 @@
                 loadActiveFeed();
             });
         });
+
+        const autoFetchBadge = document.getElementById('discovery-autofetch-badge');
+        if (autoFetchBadge) {
+            autoFetchBadge.addEventListener('click', async () => {
+                const nextVal = !state.autoFetchEnabled;
+                autoFetchBadge.disabled = true;
+                try {
+                    const r = await fetch('/api/discovery/config', {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ auto_fetch_enabled: nextVal }),
+                    });
+                    const data = await r.json().catch(() => ({}));
+                    if (!r.ok) throw new Error(_extractApiError(data, r.status));
+                    state.autoFetchEnabled = !!data.auto_fetch_enabled;
+                    state.autoFetchMinScore = Number(data.auto_fetch_min_score || 85);
+                    _updateAutoFetchBadge();
+                    const afEnEl = document.getElementById('disc-autofetch-enabled');
+                    if (afEnEl) afEnEl.checked = state.autoFetchEnabled;
+                    _setBanner(
+                        state.autoFetchEnabled
+                            ? `⚡ Auto-hent slået til — top-matches (≥ ${Math.round(state.autoFetchMinScore)}) hentes automatisk efter Opdag/Jagt.`
+                            : 'Auto-hent slået fra.',
+                        state.autoFetchEnabled ? 'ok' : 'info'
+                    );
+                } catch (err) {
+                    _setBanner(`Kunne ikke skifte Auto-hent: ${err.message}`, 'err');
+                } finally {
+                    autoFetchBadge.disabled = false;
+                }
+            });
+        }
 
         const helpToggle = document.getElementById('discovery-help-toggle-btn');
         const onboarding = document.getElementById('discovery-onboarding-strip');
@@ -953,6 +1040,18 @@
                 blocked_authors: _parseCsv(document.getElementById('disc-blocked-authors').value),
                 blocked_genres: _parseCsv(document.getElementById('disc-blocked-genres').value),
             };
+            const afEnEl = document.getElementById('disc-autofetch-enabled');
+            if (afEnEl) {
+                const afFeeds = [];
+                if (document.getElementById('disc-autofetch-feed-for-you')?.checked) afFeeds.push('for_you');
+                if (document.getElementById('disc-autofetch-feed-tbr')?.checked) afFeeds.push('tbr');
+                if (document.getElementById('disc-autofetch-feed-hunt')?.checked) afFeeds.push('hunt');
+                payload.auto_fetch_enabled = !!afEnEl.checked;
+                payload.auto_fetch_min_score = Number(document.getElementById('disc-autofetch-min-score')?.value || 85);
+                payload.auto_fetch_max_per_run = Number(document.getElementById('disc-autofetch-max-per-run')?.value || 2);
+                payload.auto_fetch_format = document.getElementById('disc-autofetch-format')?.value || 'epub';
+                payload.auto_fetch_feeds = afFeeds;
+            }
             const apiKey = document.getElementById('disc-llm-api-key').value.trim();
             if (apiKey) payload.llm_api_key = apiKey;
             const hcTok = document.getElementById('disc-hardcover-token').value.trim();

@@ -544,8 +544,30 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 enable_time_decay_beta INTEGER NOT NULL DEFAULT 0,
                 blocked_authors_json TEXT NOT NULL DEFAULT '[]',
                 blocked_genres_json TEXT NOT NULL DEFAULT '[]',
+                auto_fetch_enabled INTEGER NOT NULL DEFAULT 0,
+                auto_fetch_min_score REAL NOT NULL DEFAULT 85.0,
+                auto_fetch_max_per_run INTEGER NOT NULL DEFAULT 2,
+                auto_fetch_feeds_json TEXT NOT NULL DEFAULT '["for_you","tbr","hunt"]',
+                auto_fetch_format TEXT NOT NULL DEFAULT 'epub',
                 updated_at TEXT NOT NULL DEFAULT ''
             );
+
+            CREATE TABLE IF NOT EXISTS discovery_auto_fetches (
+                candidate_id INTEGER PRIMARY KEY REFERENCES book_candidates(id) ON DELETE CASCADE,
+                normalized_key TEXT NOT NULL DEFAULT '',
+                feed_source TEXT NOT NULL DEFAULT '',
+                score REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'queued',
+                md5 TEXT NOT NULL DEFAULT '',
+                job_id TEXT NOT NULL DEFAULT '',
+                matched_title TEXT NOT NULL DEFAULT '',
+                matched_author TEXT NOT NULL DEFAULT '',
+                matched_format TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                attempted_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_disc_autofetch_norm ON discovery_auto_fetches(normalized_key);
+            CREATE INDEX IF NOT EXISTS idx_disc_autofetch_status ON discovery_auto_fetches(status, attempted_at DESC);
 
             CREATE TABLE IF NOT EXISTS discovery_signals (
                 signal_key TEXT PRIMARY KEY,
@@ -676,12 +698,20 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 "WHERE id = 1 AND start_threshold_pct = 2.0"
             )
             conn.execute("UPDATE goodreads_config SET smart_sync_migrated = 1 WHERE id = 1")
-        # Ensure llm_disabled and hardcover_disabled columns exist on pre-existing discovery_config tables
+        # Ensure llm_disabled, hardcover_disabled, and auto_fetch_* columns exist on pre-existing discovery_config tables
         disc_cols = {row[1] for row in conn.execute("PRAGMA table_info(discovery_config)").fetchall()}
-        if "llm_disabled" not in disc_cols:
-            conn.execute("ALTER TABLE discovery_config ADD COLUMN llm_disabled INTEGER NOT NULL DEFAULT 0")
-        if "hardcover_disabled" not in disc_cols:
-            conn.execute("ALTER TABLE discovery_config ADD COLUMN hardcover_disabled INTEGER NOT NULL DEFAULT 0")
+        disc_migrations = [
+            ("llm_disabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("hardcover_disabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("auto_fetch_enabled", "INTEGER NOT NULL DEFAULT 0"),
+            ("auto_fetch_min_score", "REAL NOT NULL DEFAULT 85.0"),
+            ("auto_fetch_max_per_run", "INTEGER NOT NULL DEFAULT 2"),
+            ("auto_fetch_feeds_json", "TEXT NOT NULL DEFAULT '[\"for_you\",\"tbr\",\"hunt\"]'"),
+            ("auto_fetch_format", "TEXT NOT NULL DEFAULT 'epub'"),
+        ]
+        for col_name, col_def in disc_migrations:
+            if col_name not in disc_cols:
+                conn.execute(f"ALTER TABLE discovery_config ADD COLUMN {col_name} {col_def}")
     clean_corrupted_cached_definitions(conn)
 
 

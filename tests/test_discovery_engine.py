@@ -2006,8 +2006,365 @@ def test_calibration_generate_returns_429_on_rate_limit(tmp_path, monkeypatch):
     assert "429" in resp.json()["detail"]
 
 
+def test_auto_fetch_config_defaults_and_patch_roundtrip(tmp_path, monkeypatch):
+    """Auto-fetch defaults to OFF with score 85 / max 2 / epub / all 3 feeds and persists via PATCH."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    client = TestClient(app)
+    client.cookies.set("ordpresse_session", create_session_token(db))
+
+    r_get = client.get("/api/discovery/config")
+    assert r_get.status_code == 200
+    cfg = r_get.json()
+    assert cfg["auto_fetch_enabled"] is False
+    assert cfg["auto_fetch_min_score"] == 85.0
+    assert cfg["auto_fetch_max_per_run"] == 2
+    assert cfg["auto_fetch_feeds"] == ["for_you", "tbr", "hunt"]
+    assert cfg["auto_fetch_format"] == "epub"
+
+    r_patch = client.patch(
+        "/api/discovery/config",
+        json={
+            "auto_fetch_enabled": True,
+            "auto_fetch_min_score": 88,
+            "auto_fetch_max_per_run": 3,
+            "auto_fetch_feeds": ["for_you", "hunt"],
+            "auto_fetch_format": "epub_or_pdf",
+        },
+    )
+    assert r_patch.status_code == 200
+    updated = r_patch.json()
+    assert updated["auto_fetch_enabled"] is True
+    assert updated["auto_fetch_min_score"] == 88.0
+    assert updated["auto_fetch_max_per_run"] == 3
+    assert updated["auto_fetch_feeds"] == ["for_you", "hunt"]
+    assert updated["auto_fetch_format"] == "epub_or_pdf"
 
 
+def test_pick_best_search_match_strict_guards():
+    """Verify strict title/author/language/format/summary-noise guards in pick_best_search_match."""
+    from ordpresse.services.discovery.autofetch import pick_best_search_match
 
+    cand = {"title": "Project Hail Mary", "author": "Andy Weir", "language": "en"}
+    results = [
+        {
+            "md5": "11111111111111111111111111111111",
+            "title": "Summary of Project Hail Mary by Andy Weir",
+            "author": "QuickReads",
+            "format": "epub",
+            "language": "en",
+            "source": "libgen",
+        },
+        {
+            "md5": "22222222222222222222222222222222",
+            "title": "Project Hail Mary",
+            "author": "Andy Weir",
+            "format": "pdf",
+            "language": "en",
+            "source": "libgen",
+        },
+        {
+            "md5": "33333333333333333333333333333333",
+            "title": "Project Hail Mary",
+            "author": "Andy Weir",
+            "format": "epub",
+            "language": "de",
+            "source": "libgen",
+        },
+        {
+            "md5": "44444444444444444444444444444444",
+            "title": "Project Hail Mary",
+            "author": "Different Person",
+            "format": "epub",
+            "language": "en",
+            "source": "libgen",
+        },
+        {
+            "md5": "55555555555555555555555555555555",
+            "title": "Project Hail Mary",
+            "author": "Andy Weir",
+            "format": "epub",
+            "language": "en",
+            "source": "annas",
+        },
+    ]
+
+    match = pick_best_search_match(cand, results, allowed_formats=["epub"])
+    assert match is not None
+    assert match["md5"] == "55555555555555555555555555555555"
+    assert match["format"] == "epub"
+
+    # Rejects PDF when epub-only
+    assert pick_best_search_match(cand, [results[1]], allowed_formats=["epub"]) is None
+    # Accepts PDF when epub_or_pdf
+    pdf_match = pick_best_search_match(cand, [results[1]], allowed_formats=["epub", "pdf"])
+    assert pdf_match is not None and pdf_match["format"] == "pdf"
+    # Rejects noise / wrong language / wrong author
+    assert pick_best_search_match(cand, [results[0], results[2], results[3]], allowed_formats=["epub", "pdf"]) is None
+
+
+def test_run_auto_fetch_respects_gates_dedup_cooldown_and_history_endpoints(tmp_path, monkeypatch):
+    """Auto-fetch respects enabled/feeds/min_score/max_per_run, skips archive & metadata-only, caches not_found cooldown, and works for hunts."""
+    from ordpresse.services.discovery.autofetch import run_auto_fetch_for_feed
+    from ordpresse.services.discovery.store import (
+        create_hunt,
+        get_hunt_feed,
+        get_recommendation_feed,
+        replace_or_upsert_recommendations,
+        upsert_hunt_match,
+    )
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+
+    c_top = upsert_book_candidate(db, {"title": "Top Match", "author": "Jane Doe", "language": "en", "source": "cf"})
+    c_miss = upsert_book_candidate(db, {"title": "Rare Obscure Book", "author": "Unknown Pen", "language": "en", "source": "cf"})
+    c_second = upsert_book_candidate(db, {"title": "Second Match", "author": "John Roe", "language": "en", "source": "cf"})
+    c_low = upsert_book_candidate(db, {"title": "Low Score Book", "author": "Bob Smith", "language": "en", "source": "cf"})
+    c_meta = upsert_book_candidate(db, {"title": "Meta Only Book", "author": "Alice Kay", "language": "en", "source": "cf"})
+    c_arch = upsert_book_candidate(db, {"title": "Already Owned", "author": "Own Author", "language": "en", "source": "cf"})
+    db.save_downloaded_book(
+        md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        title="Already Owned",
+        author="Own Author",
+        filename="Already Owned - Own Author.epub",
+        size_bytes=1234,
+        format="epub",
+    )
+
+    replace_or_upsert_recommendations(
+        db,
+        "for_you",
+        [
+            {"candidate_id": c_top["id"], "rerank_score": 94, "match_reason": "Perfekt match"},
+            {"candidate_id": c_miss["id"], "rerank_score": 92, "match_reason": "Ikke på spejl"},
+            {"candidate_id": c_second["id"], "rerank_score": 90, "match_reason": "Også stærkt match"},
+            {"candidate_id": c_arch["id"], "rerank_score": 95, "match_reason": "Allerede i arkiv"},
+            {"candidate_id": c_meta["id"], "rerank_score": 99, "match_reason": "Metadata-forslag uden LLM"},
+            {"candidate_id": c_low["id"], "rerank_score": 80, "match_reason": "Under grænsen"},
+        ],
+    )
+
+    searched: list[str] = []
+    enqueued: list[dict[str, str]] = []
+
+    async def fake_search(query, category="all_books", languages=None, formats=None):
+        searched.append(query)
+        if "Rare Obscure Book" in query:
+            return {"results": []}
+        md5 = "11111111111111111111111111111111" if "Top Match" in query else "22222222222222222222222222222222"
+        return {
+            "results": [
+                {
+                    "md5": md5,
+                    "title": query.replace(" Jane Doe", "").replace(" John Roe", ""),
+                    "author": "Jane Doe" if "Jane Doe" in query else "John Roe",
+                    "format": "epub",
+                    "language": "en",
+                    "source": "libgen",
+                }
+            ]
+        }
+
+    def fake_enqueue(md5, title="", author="", target_format="epub"):
+        enqueued.append({"md5": md5, "title": title, "author": author, "format": target_format})
+        return {"id": f"job-{len(enqueued)}"}
+
+    # Disabled by default -> no searches or downloads
+    res_off = asyncio.run(
+        run_auto_fetch_for_feed(db, feed_type="for_you", search_fn=fake_search, enqueue_fn=fake_enqueue)
+    )
+    assert res_off["enabled"] is False
+    assert res_off["checked"] == 0
+    assert searched == []
+
+    # Enable with max_per_run=2, min_score=85, feeds=["for_you", "hunt"]
+    save_discovery_config(
+        db,
+        auto_fetch_enabled=True,
+        auto_fetch_min_score=85.0,
+        auto_fetch_max_per_run=2,
+        auto_fetch_feeds=["for_you", "hunt"],
+        auto_fetch_format="epub",
+    )
+
+    # Excluded feed ("tbr") does nothing
+    res_tbr = asyncio.run(
+        run_auto_fetch_for_feed(db, feed_type="tbr", search_fn=fake_search, enqueue_fn=fake_enqueue)
+    )
+    assert res_tbr["checked"] == 0
+
+    res_on = asyncio.run(
+        run_auto_fetch_for_feed(db, feed_type="for_you", search_fn=fake_search, enqueue_fn=fake_enqueue)
+    )
+    assert res_on["checked"] == 3  # c_top (queued), c_miss (not_found), c_second (queued)
+    assert res_on["queued"] == 2
+    assert res_on["not_found"] == 1
+    assert [e["title"] for e in enqueued] == ["Top Match", "Second Match"]
+
+    # Rare Obscure Book MUST stay visible in feed with auto_fetch_status == 'not_found'
+    feed_after = {it["title"]: it for it in get_recommendation_feed(db, "for_you")}
+    assert "Rare Obscure Book" in feed_after
+    assert feed_after["Rare Obscure Book"]["auto_fetch_status"] == "not_found"
+    assert feed_after["Top Match"]["auto_fetch_status"] == "queued"
+
+    # Second run respects queued dedup & 14-day not_found cooldown
+    searched.clear()
+    res_again = asyncio.run(
+        run_auto_fetch_for_feed(db, feed_type="for_you", search_fn=fake_search, enqueue_fn=fake_enqueue)
+    )
+    assert res_again["checked"] == 0
+    assert searched == []
+
+    # History endpoints: GET lists attempts, DELETE clears only not_found/error
+    client = TestClient(app)
+    client.cookies.set("ordpresse_session", create_session_token(db))
+    r_hist = client.get("/api/discovery/auto-fetch/history")
+    assert r_hist.status_code == 200
+    assert len(r_hist.json()["items"]) == 3
+    r_del = client.delete("/api/discovery/auto-fetch/history")
+    assert r_del.status_code == 200
+    assert r_del.json()["cleared"] == 1
+    assert len(client.get("/api/discovery/auto-fetch/history").json()["items"]) == 2
+
+    # Hunt feed auto-fetch works too
+    hunt = create_hunt(db, name="Test Hunt", description="Science craft", languages=["en"])
+    c_hunt = upsert_book_candidate(db, {"title": "Hunt Winner", "author": "Jane Doe", "language": "en", "source": "hunt"})
+    upsert_hunt_match(
+        db,
+        hunt_id=hunt["id"],
+        candidate_id=c_hunt["id"],
+        concept_score=90,
+        taste_score=90,
+        reasoning="Great",
+        evidence_summary="Matches",
+        taste_match_reason="Love it",
+    )
+    res_hunt = asyncio.run(
+        run_auto_fetch_for_feed(db, feed_type="hunt", hunt_id=hunt["id"], search_fn=fake_search, enqueue_fn=fake_enqueue)
+    )
+    assert res_hunt["queued"] == 1
+    hunt_items = get_hunt_feed(db, hunt["id"])
+    assert hunt_items[0]["auto_fetch_status"] == "queued"
+
+
+def test_archive_duplicate_guards_across_editions_formats_active_jobs_and_no_false_positives(tmp_path, monkeypatch):
+    """Archive check skips edition/format/subtitle/Last-First variants, post-search MD5 matches, and active jobs without blocking sequels."""
+    from ordpresse.services.discovery.autofetch import run_auto_fetch_for_feed
+    from ordpresse.services.discovery.store import get_recommendation_feed, replace_or_upsert_recommendations
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    save_discovery_config(
+        db,
+        auto_fetch_enabled=True,
+        auto_fetch_min_score=85.0,
+        auto_fetch_max_per_run=5,
+        auto_fetch_feeds=["for_you"],
+        auto_fetch_format="epub",
+    )
+
+    # Archive already has PDF edition with subtitle + "Last, First" author
+    db.save_downloaded_book(
+        md5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        title="Project Hail Mary: A Novel (1st Edition)",
+        author="Weir, Andy",
+        filename="Project Hail Mary - Andy Weir.pdf",
+        size_bytes=2000,
+        format="pdf",
+    )
+    # Archive already has book 1 ("Dune") and "Mistborn 1"
+    db.save_downloaded_book(
+        md5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        title="Dune",
+        author="Frank Herbert",
+        filename="Dune - Frank Herbert.epub",
+        size_bytes=2000,
+        format="epub",
+    )
+    db.save_downloaded_book(
+        md5="cccccccccccccccccccccccccccccccc",
+        title="Mistborn 1",
+        author="Brandon Sanderson",
+        filename="Mistborn 1 - Brandon Sanderson.epub",
+        size_bytes=2000,
+        format="epub",
+    )
+    # MD5-only collision book (different title in archive)
+    db.save_downloaded_book(
+        md5="dddddddddddddddddddddddddddddddd",
+        title="Completely Different Archive Title",
+        author="Someone Else",
+        filename="other.epub",
+        size_bytes=2000,
+        format="epub",
+    )
+
+    c_hail = upsert_book_candidate(db, {"title": "Project Hail Mary", "author": "Andy Weir", "language": "en", "source": "cf"})
+    c_dune2 = upsert_book_candidate(db, {"title": "Dune Messiah", "author": "Frank Herbert", "language": "en", "source": "cf"})
+    c_mist2 = upsert_book_candidate(db, {"title": "Mistborn 2", "author": "Brandon Sanderson", "language": "en", "source": "cf"})
+    c_md5dup = upsert_book_candidate(db, {"title": "Unique Candidate", "author": "New Author", "language": "en", "source": "cf"})
+    c_active = upsert_book_candidate(db, {"title": "In Flight Book", "author": "Flight Author", "language": "en", "source": "cf"})
+
+    replace_or_upsert_recommendations(
+        db,
+        "for_you",
+        [
+            {"candidate_id": c_hail["id"], "rerank_score": 96, "match_reason": "Match"},
+            {"candidate_id": c_dune2["id"], "rerank_score": 95, "match_reason": "Match"},
+            {"candidate_id": c_mist2["id"], "rerank_score": 94, "match_reason": "Match"},
+            {"candidate_id": c_md5dup["id"], "rerank_score": 93, "match_reason": "Match"},
+            {"candidate_id": c_active["id"], "rerank_score": 92, "match_reason": "Match"},
+        ],
+    )
+
+    # get_recommendation_feed MUST mark edition/subtitle/PDF variant as in_archive=True, sequels as False
+    feed_map = {it["title"]: it for it in get_recommendation_feed(db, "for_you")}
+    assert feed_map["Project Hail Mary"]["in_archive"] is True
+    assert feed_map["Dune Messiah"]["in_archive"] is False
+    assert feed_map["Mistborn 2"]["in_archive"] is False
+
+    searched: list[str] = []
+    enqueued: list[str] = []
+
+    async def fake_search(query, category="all_books", languages=None, formats=None):
+        searched.append(query)
+        if "Dune Messiah" in query:
+            return {"results": [{"md5": "22222222222222222222222222222222", "title": "Dune Messiah", "author": "Frank Herbert", "format": "epub", "language": "en", "source": "libgen"}]}
+        if "Mistborn 2" in query:
+            return {"results": [{"md5": "33333333333333333333333333333333", "title": "Mistborn 2", "author": "Brandon Sanderson", "format": "epub", "language": "en", "source": "libgen"}]}
+        if "Unique Candidate" in query:
+            # Post-search MD5 collides with archived book!
+            return {"results": [{"md5": "dddddddddddddddddddddddddddddddd", "title": "Unique Candidate", "author": "New Author", "format": "epub", "language": "en", "source": "libgen"}]}
+        return {"results": []}
+
+    def fake_enqueue(md5, title="", author="", target_format="epub"):
+        enqueued.append(title)
+        return {"id": f"job-{len(enqueued)}"}
+
+    active_jobs = [
+        {
+            "job_type": "download",
+            "status": "running",
+            "md5": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "title": "In Flight Book",
+            "author": "Flight Author",
+            "target_format": "epub",
+        }
+    ]
+
+    res = asyncio.run(
+        run_auto_fetch_for_feed(
+            db,
+            feed_type="for_you",
+            search_fn=fake_search,
+            enqueue_fn=fake_enqueue,
+            active_jobs=active_jobs,
+        )
+    )
+    # Project Hail Mary & In Flight Book skipped BEFORE search
+    assert not any("Project Hail Mary" in q for q in searched)
+    assert not any("In Flight Book" in q for q in searched)
+    # Unique Candidate blocked AFTER search via MD5 match
+    assert enqueued == ["Dune Messiah", "Mistborn 2"]
+    assert res["queued"] == 2
+    assert res["skipped_in_archive"] == 3
 
 

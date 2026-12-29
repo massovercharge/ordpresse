@@ -96,6 +96,9 @@ def test_index_page_contains_five_domains_and_subtabs(auth_client):
     assert "_extractApiError" in disc_resp.text
     assert "Gemmer..." in disc_resp.text
     assert "A/B-svar gemt!" in disc_resp.text
+    assert 'id="disc-autofetch-enabled"' in html
+    assert 'id="disc-autofetch-min-score"' in html
+    assert 'id="discovery-autofetch-badge"' in html
     assert "toggleArchiveDrawer('upload')" in html
     assert "toggleArchiveDrawer('opds')" in html
     upload_btn_match = re.search(r'<button[^>]*id="btn-toggle-archive-upload"[^>]*>', html)

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 import json
 import os
 import re
 import sqlite3
 from typing import Any, Optional
+import unicodedata
 
 from ordpresse.db import Database
 
@@ -117,6 +119,29 @@ def get_discovery_config(db: Database, *, include_secrets: bool = True) -> dict[
     time_decay = bool(row["enable_time_decay_beta"]) if row else False
     blocked_authors = _parse_json_list(row["blocked_authors_json"]) if row else []
     blocked_genres = _parse_json_list(row["blocked_genres_json"]) if row else []
+    valid_feeds = ("for_you", "tbr", "hunt")
+    if row and "auto_fetch_enabled" in row.keys():
+        af_enabled = bool(row["auto_fetch_enabled"])
+    else:
+        af_enabled = False
+    if row and "auto_fetch_min_score" in row.keys():
+        af_min_score = float(row["auto_fetch_min_score"] or 85.0)
+    else:
+        af_min_score = 85.0
+    if row and "auto_fetch_max_per_run" in row.keys():
+        af_max_per_run = max(1, min(10, int(row["auto_fetch_max_per_run"] or 2)))
+    else:
+        af_max_per_run = 2
+    if row and "auto_fetch_feeds_json" in row.keys():
+        raw_feeds = _parse_json_list(row["auto_fetch_feeds_json"])
+        af_feeds = [f for f in raw_feeds if f in valid_feeds]
+    else:
+        af_feeds = list(valid_feeds)
+    if row and "auto_fetch_format" in row.keys():
+        raw_fmt = str(row["auto_fetch_format"] or "epub").strip().lower()
+        af_format = raw_fmt if raw_fmt in ("epub", "epub_or_pdf") else "epub"
+    else:
+        af_format = "epub"
     updated_at = str(row["updated_at"]) if row else ""
 
     env_base = os.getenv("ORDPRESSE_LLM_BASE_URL", "").strip()
@@ -164,6 +189,11 @@ def get_discovery_config(db: Database, *, include_secrets: bool = True) -> dict[
         "enable_time_decay_beta": time_decay,
         "blocked_authors": blocked_authors,
         "blocked_genres": blocked_genres,
+        "auto_fetch_enabled": af_enabled,
+        "auto_fetch_min_score": af_min_score,
+        "auto_fetch_max_per_run": af_max_per_run,
+        "auto_fetch_feeds": af_feeds,
+        "auto_fetch_format": af_format,
         "updated_at": updated_at,
     }
     if include_secrets:
@@ -192,6 +222,17 @@ def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
         time_decay = int(existing["enable_time_decay_beta"]) if existing else 0
         blocked_authors = _parse_json_list(existing["blocked_authors_json"]) if existing else []
         blocked_genres = _parse_json_list(existing["blocked_genres_json"]) if existing else []
+        valid_feeds = ("for_you", "tbr", "hunt")
+        af_enabled = int(existing["auto_fetch_enabled"]) if (existing and "auto_fetch_enabled" in existing.keys()) else 0
+        af_min_score = float(existing["auto_fetch_min_score"] or 85.0) if (existing and "auto_fetch_min_score" in existing.keys()) else 85.0
+        af_max_per_run = max(1, min(10, int(existing["auto_fetch_max_per_run"] or 2))) if (existing and "auto_fetch_max_per_run" in existing.keys()) else 2
+        if existing and "auto_fetch_feeds_json" in existing.keys():
+            af_feeds = [f for f in _parse_json_list(existing["auto_fetch_feeds_json"]) if f in valid_feeds]
+        else:
+            af_feeds = list(valid_feeds)
+        af_format = str(existing["auto_fetch_format"] or "epub").strip().lower() if (existing and "auto_fetch_format" in existing.keys()) else "epub"
+        if af_format not in ("epub", "epub_or_pdf"):
+            af_format = "epub"
 
         if "llm_api_base_url" in fields and fields["llm_api_base_url"] is not None:
             base_url = str(fields["llm_api_base_url"]).strip() or "https://api.openai.com/v1"
@@ -215,6 +256,18 @@ def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
             blocked_authors = _clean_string_list(fields["blocked_authors"])
         if "blocked_genres" in fields and fields["blocked_genres"] is not None:
             blocked_genres = _clean_string_list(fields["blocked_genres"])
+        if "auto_fetch_enabled" in fields and fields["auto_fetch_enabled"] is not None:
+            af_enabled = 1 if fields["auto_fetch_enabled"] else 0
+        if "auto_fetch_min_score" in fields and fields["auto_fetch_min_score"] is not None:
+            af_min_score = max(50.0, min(100.0, float(fields["auto_fetch_min_score"])))
+        if "auto_fetch_max_per_run" in fields and fields["auto_fetch_max_per_run"] is not None:
+            af_max_per_run = max(1, min(10, int(fields["auto_fetch_max_per_run"])))
+        if "auto_fetch_feeds" in fields and fields["auto_fetch_feeds"] is not None:
+            af_feeds = [f for f in _clean_string_list(fields["auto_fetch_feeds"]) if f in valid_feeds]
+        if "auto_fetch_format" in fields and fields["auto_fetch_format"] is not None:
+            cand_fmt = str(fields["auto_fetch_format"]).strip().lower()
+            if cand_fmt in ("epub", "epub_or_pdf"):
+                af_format = cand_fmt
 
         with db.cache_conn:
             db.cache_conn.execute(
@@ -222,8 +275,10 @@ def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
                 INSERT INTO discovery_config (
                     id, llm_api_base_url, llm_api_key, llm_model, hardcover_api_token,
                     llm_disabled, hardcover_disabled, enable_time_decay_beta,
-                    blocked_authors_json, blocked_genres_json, updated_at
-                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    blocked_authors_json, blocked_genres_json,
+                    auto_fetch_enabled, auto_fetch_min_score, auto_fetch_max_per_run,
+                    auto_fetch_feeds_json, auto_fetch_format, updated_at
+                ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     llm_api_base_url = excluded.llm_api_base_url,
                     llm_api_key = excluded.llm_api_key,
@@ -234,6 +289,11 @@ def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
                     enable_time_decay_beta = excluded.enable_time_decay_beta,
                     blocked_authors_json = excluded.blocked_authors_json,
                     blocked_genres_json = excluded.blocked_genres_json,
+                    auto_fetch_enabled = excluded.auto_fetch_enabled,
+                    auto_fetch_min_score = excluded.auto_fetch_min_score,
+                    auto_fetch_max_per_run = excluded.auto_fetch_max_per_run,
+                    auto_fetch_feeds_json = excluded.auto_fetch_feeds_json,
+                    auto_fetch_format = excluded.auto_fetch_format,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -246,6 +306,11 @@ def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
                     time_decay,
                     json.dumps(blocked_authors, ensure_ascii=False),
                     json.dumps(blocked_genres, ensure_ascii=False),
+                    af_enabled,
+                    af_min_score,
+                    af_max_per_run,
+                    json.dumps(af_feeds, ensure_ascii=False),
+                    af_format,
                     now,
                 ),
             )
@@ -1083,6 +1148,207 @@ def promote_candidate_to_tbr(
     return _candidate_row_to_dict(row) if row else None
 
 
+_LEADING_ARTICLE_RE = re.compile(r"^(?:the|a|an|den|det|de|en|et)\s+", re.IGNORECASE)
+_EDITION_SUFFIX_RE = re.compile(
+    r"\s+\b(?:illustrated|anniversary|revised|unabridged|complete|special|deluxe|collectors?|expanded|new|\d+(?:st|nd|rd|th))?\s*edition\b$|\s+\bunabridged\b$",
+    re.IGNORECASE,
+)
+_UNKNOWN_AUTHORS = {"", "ukendt", "ukendt forfatter", "unknown", "unknown author"}
+
+
+def _fold_text(value: str) -> str:
+    s = (value or "").lower()
+    s = s.replace("æ", "ae").replace("ø", "o").replace("å", "a").replace("ß", "ss")
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return " ".join(s.split())
+
+
+def _archive_title_norm(title: str) -> str:
+    """Normalize a book title for edition-/format-/subtitle-independent archive matching."""
+    raw = str(title or "").strip()
+    if not raw:
+        return ""
+    raw = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", raw)
+    raw = re.split(r"\s*(?::|\s[—–-]\s)\s*", raw, maxsplit=1)[0]
+    norm = _fold_text(raw)
+    norm = _LEADING_ARTICLE_RE.sub("", norm).strip()
+    prev = None
+    while prev != norm:
+        prev = norm
+        norm = _EDITION_SUFFIX_RE.sub("", norm).strip()
+    return norm
+
+
+def _author_tokens_match(a: str, b: str) -> bool:
+    """Match author names including 'Last, First' vs 'First Last'."""
+    ra = str(a or "").strip()
+    rb = str(b or "").strip()
+    ta = {t for t in _fold_text(ra).split() if len(t) > 1}
+    tb = {t for t in _fold_text(rb).split() if len(t) > 1}
+    if not ta or not tb:
+        return False
+    if ta == tb:
+        return True
+    overlap = len(ta & tb) / max(len(ta), len(tb))
+    if overlap >= 0.65:
+        return True
+
+    def _surname(raw: str) -> str:
+        if "," in raw:
+            parts = _fold_text(raw.split(",", 1)[0]).split()
+            return parts[-1] if parts else ""
+        parts = _fold_text(raw).split()
+        return parts[-1] if parts else ""
+
+    sa = _surname(ra)
+    sb = _surname(rb)
+    return bool((sa and len(sa) > 1 and sa in tb) or (sb and len(sb) > 1 and sb in ta))
+
+
+def _is_known_author(author: str) -> bool:
+    return _fold_text(author) not in _UNKNOWN_AUTHORS
+
+
+def build_archive_index(
+    db: Database,
+    *,
+    active_jobs: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Build an edition-/format-agnostic index of downloaded books and optional active download jobs."""
+    md5s: set[str] = set()
+    norm_keys: set[str] = set()
+    entries: list[dict[str, Any]] = []
+
+    rows = db.cache_conn.execute(
+        "SELECT md5, title, author, filename, format FROM downloaded_books"
+    ).fetchall()
+    for r in rows:
+        md5 = str(r["md5"] or "").strip().lower()
+        title = str(r["title"] or "").strip()
+        author = str(r["author"] or "").strip()
+        filename = str(r["filename"] or "").strip()
+        fmt = str(r["format"] or "").strip().lower()
+        nk = db.normalize_book_key(title, author)
+        if md5:
+            md5s.add(md5)
+        if nk:
+            norm_keys.add(nk)
+        effective_title = title
+        if not effective_title and filename:
+            effective_title = re.sub(r"\.[a-z0-9]{2,5}$", "", filename, flags=re.IGNORECASE)
+        entries.append(
+            {
+                "md5": md5,
+                "title": effective_title,
+                "author": author,
+                "filename": filename,
+                "format": fmt,
+                "norm_title": _archive_title_norm(effective_title),
+                "source": "archive",
+            }
+        )
+
+    for j in active_jobs or []:
+        if not isinstance(j, dict):
+            continue
+        if str(j.get("job_type") or "") not in ("download", "convert"):
+            continue
+        if str(j.get("status") or "") not in ("queued", "running"):
+            continue
+        md5 = str(j.get("md5") or "").strip().lower()
+        title = str(j.get("title") or "").strip()
+        author = str(j.get("author") or "").strip()
+        fmt = str(j.get("target_format") or "").strip().lower()
+        nk = db.normalize_book_key(title, author)
+        if md5:
+            md5s.add(md5)
+        if nk:
+            norm_keys.add(nk)
+        entries.append(
+            {
+                "md5": md5,
+                "title": title,
+                "author": author,
+                "filename": "",
+                "format": fmt,
+                "norm_title": _archive_title_norm(title),
+                "source": "active_job",
+            }
+        )
+
+    return {"md5s": md5s, "norm_keys": norm_keys, "entries": entries}
+
+
+def find_archive_book_match(
+    archive_index: dict[str, Any],
+    *,
+    md5: str = "",
+    title: str = "",
+    author: str = "",
+) -> Optional[dict[str, Any]]:
+    """Return matching archive/active-job entry if any edition/format of the book already exists."""
+    clean_md5 = str(md5 or "").strip().lower()
+    entries = archive_index.get("entries") or []
+    if clean_md5 and clean_md5 in (archive_index.get("md5s") or set()):
+        for e in entries:
+            if e.get("md5") == clean_md5:
+                return e
+        return {"md5": clean_md5, "title": title, "author": author, "format": "", "source": "archive"}
+
+    nk = Database.normalize_book_key(title, author)
+    if nk and nk in (archive_index.get("norm_keys") or set()):
+        for e in entries:
+            if Database.normalize_book_key(e.get("title", ""), e.get("author", "")) == nk:
+                return e
+        return {"md5": "", "title": title, "author": author, "format": "", "source": "archive"}
+
+    na = _archive_title_norm(title)
+    if not na:
+        return None
+    nums_a = re.findall(r"\d+", na)
+    cand_has_author = _is_known_author(author)
+    cand_surname = ""
+    if cand_has_author:
+        raw_a = str(author or "").strip()
+        surname_part = raw_a.split(",", 1)[0] if "," in raw_a else raw_a
+        sp_tokens = _fold_text(surname_part).split()
+        cand_surname = sp_tokens[-1] if sp_tokens else ""
+
+    for e in entries:
+        nb = str(e.get("norm_title") or "")
+        if not nb:
+            continue
+        nums_b = re.findall(r"\d+", nb)
+        if (nums_a or nums_b) and nums_a != nums_b:
+            continue
+        if na == nb:
+            title_ok = True
+        elif SequenceMatcher(None, na, nb).ratio() >= 0.90:
+            title_ok = True
+        else:
+            title_ok = False
+        if not title_ok:
+            continue
+
+        entry_author = str(e.get("author") or "")
+        entry_has_author = _is_known_author(entry_author)
+        if cand_has_author and entry_has_author:
+            if _author_tokens_match(author, entry_author):
+                return e
+        elif cand_has_author and not entry_has_author:
+            fn_fold = _fold_text(str(e.get("filename") or ""))
+            if (cand_surname and len(cand_surname) > 1 and cand_surname in fn_fold.split()) or (
+                na == nb and len(na) >= 12
+            ):
+                return e
+        elif na == nb and len(na) >= 12:
+            return e
+
+    return None
+
+
 def _get_wtr_and_archive_sets(db: Database) -> tuple[set[str], set[str], set[str]]:
     wtr_gr: set[str] = set()
     wtr_norm: set[str] = set()
@@ -1109,6 +1375,129 @@ def _get_wtr_and_archive_sets(db: Database) -> tuple[set[str], set[str], set[str
     return wtr_gr, wtr_norm, arch_norm
 
 
+def record_auto_fetch_attempt(
+    db: Database,
+    *,
+    candidate_id: int,
+    normalized_key: str,
+    feed_source: str,
+    score: float,
+    status: str,
+    md5: str = "",
+    job_id: str = "",
+    matched_title: str = "",
+    matched_author: str = "",
+    matched_format: str = "",
+    note: str = "",
+) -> None:
+    now = utc_now_iso()
+    with db._write_lock:
+        with db.cache_conn:
+            db.cache_conn.execute(
+                """
+                INSERT INTO discovery_auto_fetches (
+                    candidate_id, normalized_key, feed_source, score, status,
+                    md5, job_id, matched_title, matched_author, matched_format,
+                    note, attempted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(candidate_id) DO UPDATE SET
+                    normalized_key = excluded.normalized_key,
+                    feed_source = excluded.feed_source,
+                    score = excluded.score,
+                    status = excluded.status,
+                    md5 = excluded.md5,
+                    job_id = excluded.job_id,
+                    matched_title = excluded.matched_title,
+                    matched_author = excluded.matched_author,
+                    matched_format = excluded.matched_format,
+                    note = excluded.note,
+                    attempted_at = excluded.attempted_at
+                """,
+                (
+                    int(candidate_id),
+                    str(normalized_key or "").strip(),
+                    str(feed_source or "").strip(),
+                    float(score or 0.0),
+                    str(status or "queued").strip(),
+                    str(md5 or "").strip().lower(),
+                    str(job_id or "").strip(),
+                    str(matched_title or "").strip()[:240],
+                    str(matched_author or "").strip()[:160],
+                    str(matched_format or "").strip().lower()[:16],
+                    str(note or "").strip()[:240],
+                    now,
+                ),
+            )
+
+
+def get_auto_fetch_map(db: Database) -> dict[int, dict[str, Any]]:
+    rows = db.cache_conn.execute("SELECT * FROM discovery_auto_fetches").fetchall()
+    return {
+        int(r["candidate_id"]): {
+            "candidate_id": int(r["candidate_id"]),
+            "normalized_key": str(r["normalized_key"] or ""),
+            "feed_source": str(r["feed_source"] or ""),
+            "score": round(float(r["score"] or 0.0), 1),
+            "status": str(r["status"] or ""),
+            "md5": str(r["md5"] or ""),
+            "job_id": str(r["job_id"] or ""),
+            "matched_title": str(r["matched_title"] or ""),
+            "matched_author": str(r["matched_author"] or ""),
+            "matched_format": str(r["matched_format"] or ""),
+            "note": str(r["note"] or ""),
+            "attempted_at": str(r["attempted_at"] or ""),
+        }
+        for r in rows
+    }
+
+
+def get_queued_auto_fetch_norm_keys(db: Database) -> set[str]:
+    rows = db.cache_conn.execute(
+        "SELECT normalized_key FROM discovery_auto_fetches WHERE status = 'queued' AND normalized_key != ''"
+    ).fetchall()
+    return {str(r[0]).strip() for r in rows if r[0]}
+
+
+def list_auto_fetch_history(db: Database, limit: int = 50) -> list[dict[str, Any]]:
+    rows = db.cache_conn.execute(
+        """
+        SELECT a.*, c.title AS candidate_title, c.author AS candidate_author
+        FROM discovery_auto_fetches a
+        LEFT JOIN book_candidates c ON c.id = a.candidate_id
+        ORDER BY a.attempted_at DESC, a.candidate_id DESC
+        LIMIT ?
+        """,
+        (int(limit),),
+    ).fetchall()
+    return [
+        {
+            "candidate_id": int(r["candidate_id"]),
+            "title": str(r["candidate_title"] or r["matched_title"] or ""),
+            "author": str(r["candidate_author"] or r["matched_author"] or ""),
+            "feed_source": str(r["feed_source"] or ""),
+            "score": round(float(r["score"] or 0.0), 1),
+            "status": str(r["status"] or ""),
+            "md5": str(r["md5"] or ""),
+            "job_id": str(r["job_id"] or ""),
+            "matched_title": str(r["matched_title"] or ""),
+            "matched_author": str(r["matched_author"] or ""),
+            "matched_format": str(r["matched_format"] or ""),
+            "note": str(r["note"] or ""),
+            "attempted_at": str(r["attempted_at"] or ""),
+        }
+        for r in rows
+    ]
+
+
+def clear_auto_fetch_not_found(db: Database) -> int:
+    with db._write_lock:
+        with db.cache_conn:
+            cur = db.cache_conn.execute(
+                "DELETE FROM discovery_auto_fetches WHERE status IN ('not_found', 'error')"
+            )
+            return int(cur.rowcount or 0)
+
+
 def get_recommendation_feed(
     db: Database,
     feed_type: str,
@@ -1121,7 +1510,9 @@ def get_recommendation_feed(
     blocked_authors = {a.lower() for a in cfg["blocked_authors"]}
     blocked_genres = {g.lower() for g in cfg["blocked_genres"]}
     excl_gr, excl_norm = get_excluded_book_keys(db)
-    wtr_gr, wtr_norm, arch_norm = _get_wtr_and_archive_sets(db)
+    wtr_gr, wtr_norm, _ = _get_wtr_and_archive_sets(db)
+    archive_index = build_archive_index(db)
+    af_map = get_auto_fetch_map(db)
     lang_filter = normalize_lang_code(language) if language and language.lower() != "all" else ""
 
     rows = db.cache_conn.execute(
@@ -1155,7 +1546,12 @@ def get_recommendation_feed(
         cand["is_wildcard_rescue"] = bool(row["is_wildcard_rescue"])
         cand["updated_at"] = str(row["rec_updated_at"] or cand["updated_at"])
         cand["in_want_to_read"] = bool((gr_id and gr_id in wtr_gr) or (nk and nk in wtr_norm))
-        cand["in_archive"] = bool(nk and nk in arch_norm)
+        cand["in_archive"] = find_archive_book_match(
+            archive_index, title=cand.get("title", ""), author=cand.get("author", "")
+        ) is not None
+        af = af_map.get(int(cand["id"]))
+        cand["auto_fetch_status"] = str(af["status"]) if af else ""
+        cand["auto_fetch_at"] = str(af["attempted_at"]) if af else ""
         cand.pop("raw_context", None)
         items.append(cand)
         if len(items) >= limit:
@@ -1392,7 +1788,9 @@ def get_hunt_feed(
     blocked_authors = {a.lower() for a in cfg["blocked_authors"]}
     blocked_genres = {g.lower() for g in cfg["blocked_genres"]}
     excl_gr, excl_norm = get_excluded_book_keys(db)
-    wtr_gr, wtr_norm, arch_norm = _get_wtr_and_archive_sets(db)
+    wtr_gr, wtr_norm, _ = _get_wtr_and_archive_sets(db)
+    archive_index = build_archive_index(db)
+    af_map = get_auto_fetch_map(db)
     lang_filter = normalize_lang_code(language) if language and language.lower() != "all" else ""
 
     rows = db.cache_conn.execute(
@@ -1431,7 +1829,12 @@ def get_hunt_feed(
         cand["match_reason"] = cand["evidence_summary"] or cand["taste_match_reason"]
         cand["evaluated_at"] = str(row["evaluated_at"] or "")
         cand["in_want_to_read"] = bool((gr_id and gr_id in wtr_gr) or (nk and nk in wtr_norm))
-        cand["in_archive"] = bool(nk and nk in arch_norm)
+        cand["in_archive"] = find_archive_book_match(
+            archive_index, title=cand.get("title", ""), author=cand.get("author", "")
+        ) is not None
+        af = af_map.get(int(cand["id"]))
+        cand["auto_fetch_status"] = str(af["status"]) if af else ""
+        cand["auto_fetch_at"] = str(af["attempted_at"]) if af else ""
         cand.pop("raw_context", None)
         items.append(cand)
         if len(items) >= limit:

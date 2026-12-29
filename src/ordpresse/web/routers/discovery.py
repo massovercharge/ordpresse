@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 import httpx
 
 from ordpresse.db import Database
+from ordpresse.services.discovery.autofetch import run_auto_fetch_for_feed
 from ordpresse.services.discovery.enrichment import add_hardcover_want_to_read
 from ordpresse.services.discovery.hunts import run_book_hunt
 from ordpresse.services.discovery.llm_client import LLMRateLimitError, validate_llm_base_url
@@ -26,6 +27,7 @@ from ordpresse.services.discovery.schemas import (
 )
 from ordpresse.services.discovery.signals import import_goodreads_csv, sync_discovery_signals
 from ordpresse.services.discovery.store import (
+    clear_auto_fetch_not_found,
     create_hunt,
     delete_hunt,
     get_book_candidate,
@@ -34,6 +36,7 @@ from ordpresse.services.discovery.store import (
     get_hunt_feed,
     get_recommendation_feed,
     get_signal_counts,
+    list_auto_fetch_history,
     list_hunts,
     list_signals,
     promote_candidate_to_tbr,
@@ -52,7 +55,7 @@ from ordpresse.services.discovery.taste import (
     synthesize_taste_summary,
     taste_recompute_lock as _taste_recompute_lock,
 )
-from ordpresse.web.state import book_job_queue, goodreads_service
+from ordpresse.web.state import book_job_queue, goodreads_service, mirror_prober
 
 logger = logging.getLogger(__name__)
 
@@ -104,8 +107,30 @@ def api_patch_discovery_config(payload: DiscoveryConfigPatchPayload):
             updates["blocked_authors"] = payload.blocked_authors
         if payload.blocked_genres is not None:
             updates["blocked_genres"] = payload.blocked_genres
+        if payload.auto_fetch_enabled is not None:
+            updates["auto_fetch_enabled"] = payload.auto_fetch_enabled
+        if payload.auto_fetch_min_score is not None:
+            updates["auto_fetch_min_score"] = payload.auto_fetch_min_score
+        if payload.auto_fetch_max_per_run is not None:
+            updates["auto_fetch_max_per_run"] = payload.auto_fetch_max_per_run
+        if payload.auto_fetch_feeds is not None:
+            updates["auto_fetch_feeds"] = payload.auto_fetch_feeds
+        if payload.auto_fetch_format is not None:
+            updates["auto_fetch_format"] = payload.auto_fetch_format
         save_discovery_config(db, **updates)
         return get_discovery_config(db, include_secrets=False)
+
+
+@router.get("/auto-fetch/history")
+def api_get_auto_fetch_history(limit: int = Query(default=50, ge=1, le=200)):
+    with Database() as db:
+        return {"items": list_auto_fetch_history(db, limit=limit)}
+
+
+@router.delete("/auto-fetch/history")
+def api_clear_auto_fetch_not_found():
+    with Database() as db:
+        return {"cleared": clear_auto_fetch_not_found(db)}
 
 
 # ---------------------------------------------------------------------
@@ -223,6 +248,18 @@ async def api_run_discovery(
     if sync:
         with Database() as db:
             res = await run_discovery_pipeline(db, feed_type=feed)
+            if (
+                res.get("status") == "completed"
+                and res.get("mode") == "llm"
+                and get_discovery_config(db, include_secrets=False)["auto_fetch_enabled"]
+            ):
+                res["auto_fetch"] = await run_auto_fetch_for_feed(
+                    db,
+                    feed_type=feed,
+                    search_fn=mirror_prober.search_books,
+                    enqueue_fn=book_job_queue.enqueue_download,
+                    active_jobs=book_job_queue.list_jobs(limit=50),
+                )
             return {"status": "done", "result": res}
 
     title = "Opdag: Til dig" if feed == "for_you" else "Opdag: Rank Min TBR"
@@ -234,6 +271,21 @@ async def api_run_discovery(
 
         with Database() as run_db:
             result = await run_discovery_pipeline(run_db, feed_type=feed, progress_cb=_cb)
+            af_res = None
+            if (
+                result.get("status") == "completed"
+                and result.get("mode") == "llm"
+                and get_discovery_config(run_db, include_secrets=False)["auto_fetch_enabled"]
+            ):
+                af_res = await run_auto_fetch_for_feed(
+                    run_db,
+                    feed_type=feed,
+                    search_fn=mirror_prober.search_books,
+                    enqueue_fn=book_job_queue.enqueue_download,
+                    active_jobs=book_job_queue.list_jobs(limit=50),
+                    progress_cb=_cb,
+                )
+                result["auto_fetch"] = af_res
         if result.get("status") == "rate_limited":
             job.stage = "LLM-kvote overskredet (HTTP 429) — skift model (fx gemini-3.5-flash-lite) eller prøv senere."
         elif result.get("status") == "partial_error":
@@ -242,6 +294,8 @@ async def api_run_discovery(
             job.stage = f"Færdig (metadata-tilstand, {result.get('ranked', 0)} bøger)"
         elif result.get("status") == "no_candidates":
             job.stage = "Ingen nye kandidater fundet endnu."
+        elif af_res and af_res.get("queued", 0) > 0:
+            job.stage = f"Færdig — {result.get('ranked', 0)} anbefalinger · {af_res['queued']} sat i auto-hent!"
         else:
             job.stage = f"Færdig — {result.get('ranked', 0)} anbefalinger rangeret!"
         return result
@@ -278,6 +332,8 @@ def api_get_discovery_feed(
             "feed": feed,
             "mode": "llm" if cfg["llm_configured"] else "metadata_only",
             "llm_configured": cfg["llm_configured"],
+            "auto_fetch_enabled": bool(cfg["auto_fetch_enabled"]),
+            "auto_fetch_min_score": cfg["auto_fetch_min_score"],
             "count": len(items),
             "items": items,
         }
@@ -554,6 +610,20 @@ async def api_run_hunt(
             raise HTTPException(status_code=404, detail="Bog-jagt blev ikke fundet.")
         if sync:
             res = await run_book_hunt(db, hunt_id, force=force)
+            if (
+                res.get("status") == "completed"
+                and res.get("mode") == "llm"
+                and int(res.get("matches_above_gate") or 0) > 0
+                and get_discovery_config(db, include_secrets=False)["auto_fetch_enabled"]
+            ):
+                res["auto_fetch"] = await run_auto_fetch_for_feed(
+                    db,
+                    feed_type="hunt",
+                    hunt_id=hunt_id,
+                    search_fn=mirror_prober.search_books,
+                    enqueue_fn=book_job_queue.enqueue_download,
+                    active_jobs=book_job_queue.list_jobs(limit=50),
+                )
             return {"status": "done", "result": res}
 
     async def _runner(job):
@@ -563,10 +633,29 @@ async def api_run_hunt(
 
         with Database() as run_db:
             res = await run_book_hunt(run_db, hunt_id, force=force, progress_cb=_cb)
+            af_res = None
+            if (
+                res.get("status") == "completed"
+                and res.get("mode") == "llm"
+                and int(res.get("matches_above_gate") or 0) > 0
+                and get_discovery_config(run_db, include_secrets=False)["auto_fetch_enabled"]
+            ):
+                af_res = await run_auto_fetch_for_feed(
+                    run_db,
+                    feed_type="hunt",
+                    hunt_id=hunt_id,
+                    search_fn=mirror_prober.search_books,
+                    enqueue_fn=book_job_queue.enqueue_download,
+                    active_jobs=book_job_queue.list_jobs(limit=50),
+                    progress_cb=_cb,
+                )
+                res["auto_fetch"] = af_res
         if res.get("status") == "rate_limited":
             job.stage = "LLM-kvote overskredet (HTTP 429) — skift model (fx gemini-3.5-flash-lite) eller prøv senere."
         elif res.get("status") == "partial_error":
             job.stage = "Midlertidig LLM-fejl — prøv igen senere."
+        elif af_res and af_res.get("queued", 0) > 0:
+            job.stage = f"Færdig — {res.get('matches_above_gate', 0)} matches i '{hunt['name']}' · {af_res['queued']} sat i auto-hent!"
         else:
             job.stage = f"Færdig — {res.get('matches_above_gate', 0)} matches i '{hunt['name']}'"
         return res
