@@ -707,7 +707,7 @@ def upsert_book_candidate(db: Database, data: dict[str, Any]) -> dict[str, Any]:
                         isbn13 = CASE WHEN ? != '' THEN ? ELSE isbn13 END,
                         normalized_key = CASE WHEN normalized_key = '' THEN ? ELSE normalized_key END,
                         author = CASE WHEN author = '' THEN ? ELSE author END,
-                        language = CASE WHEN language = '' THEN ? ELSE language END,
+                        language = CASE WHEN language = '' OR (length(language) > 2 AND ? IN ('da', 'en')) THEN ? ELSE language END,
                         pages = CASE WHEN pages = 0 THEN ? ELSE pages END,
                         pub_year = COALESCE(pub_year, ?),
                         cover_url = CASE WHEN cover_url = '' THEN ? ELSE cover_url END,
@@ -727,6 +727,7 @@ def upsert_book_candidate(db: Database, data: dict[str, Any]) -> dict[str, Any]:
                         isbn13,
                         norm_key,
                         author,
+                        lang,
                         lang,
                         pages,
                         pub_year,
@@ -816,8 +817,9 @@ def update_candidate_context_and_profile(
         hc_id = str(existing["hardcover_id"] or "")
         isbn13 = str(existing["isbn13"] or "")
         if extra_meta:
-            if not lang and extra_meta.get("language"):
-                lang = normalize_lang_code(str(extra_meta["language"]))
+            new_lang = normalize_lang_code(str(extra_meta.get("language") or ""))
+            if new_lang and (not lang or (len(lang) > 2 and new_lang in ("da", "en"))):
+                lang = new_lang
             if pages == 0 and extra_meta.get("pages"):
                 try:
                     pages = max(0, int(extra_meta["pages"]))
@@ -1081,6 +1083,47 @@ def replace_or_upsert_recommendations(
                         now,
                     ),
                 )
+
+
+def get_ranked_candidate_ids(
+    db: Database,
+    feed_type: str,
+    *,
+    llm_only: bool = False,
+) -> set[int]:
+    """Return candidate IDs already present in book_recommendations for the given feed."""
+    if llm_only:
+        rows = db.cache_conn.execute(
+            "SELECT candidate_id FROM book_recommendations WHERE feed_type = ? AND match_reason NOT LIKE 'Metadata-forslag%'",
+            (feed_type,),
+        ).fetchall()
+    else:
+        rows = db.cache_conn.execute(
+            "SELECT candidate_id FROM book_recommendations WHERE feed_type = ?",
+            (feed_type,),
+        ).fetchall()
+    return {int(r[0]) for r in rows}
+
+
+def get_ranked_candidate_titles(
+    db: Database,
+    feed_type: str,
+    *,
+    limit: int = 80,
+) -> list[str]:
+    """Return titles already ranked in book_recommendations for the given feed (most recent first)."""
+    rows = db.cache_conn.execute(
+        """
+        SELECT c.title
+        FROM book_recommendations r
+        JOIN book_candidates c ON c.id = r.candidate_id
+        WHERE r.feed_type = ?
+        ORDER BY r.updated_at DESC
+        LIMIT ?
+        """,
+        (feed_type, int(limit)),
+    ).fetchall()
+    return [str(r[0]).strip() for r in rows if r[0] and str(r[0]).strip()]
 
 
 def delete_stale_tbr_recommendations(db: Database, valid_candidate_ids: set[int]) -> None:

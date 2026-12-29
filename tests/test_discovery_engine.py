@@ -2712,6 +2712,379 @@ def test_autofetch_round3_paren_volumes_and_cross_feed_active_jobs(tmp_path, mon
     assert res["queued"] == 1
 
 
+def test_openlibrary_language_picker_and_candidate_lang_self_heal(tmp_path, monkeypatch):
+    """_pick_openlibrary_language prefers da/en over arbitrary 3-letter codes; upsert self-heals poisoned rows."""
+    from ordpresse.services.discovery.enrichment import _pick_openlibrary_language
+
+    assert _pick_openlibrary_language(["chi", "eng", "dan"], title="Fall of Giants") == "en"
+    assert _pick_openlibrary_language(["chi", "eng", "dan"], title="Æbleskiver i julen") == "da"
+    assert _pick_openlibrary_language(["dan", "eng"], title="Historien om det store hus") == "da"
+    assert _pick_openlibrary_language(["tur", "eng"], title="Notre Dame de Paris") == "en"
+    assert _pick_openlibrary_language(["pol", "ger"], title="Der Prozess") == "de"
+    assert _pick_openlibrary_language(["jpn", "kor"], title="Unknown") == "jpn"
+    assert _pick_openlibrary_language([], title="Empty") == ""
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    # Poisoned 3-letter code gets healed to 'en'
+    c1 = upsert_book_candidate(
+        db,
+        {"openlibrary_key": "/works/OL1W", "title": "Fall of Giants", "author": "Ken Follett", "language": "chi", "source": "cf"},
+    )
+    assert c1["language"] == "chi"
+    healed = upsert_book_candidate(
+        db,
+        {"openlibrary_key": "/works/OL1W", "title": "Fall of Giants", "author": "Ken Follett", "language": "en", "source": "cf"},
+    )
+    assert healed["id"] == c1["id"]
+    assert healed["language"] == "en"
+
+    # Valid 2-letter code like 'fr' must NOT be overwritten
+    c2 = upsert_book_candidate(
+        db,
+        {"openlibrary_key": "/works/OL2W", "title": "Hernani", "author": "Victor Hugo", "language": "fr", "source": "cf"},
+    )
+    kept = upsert_book_candidate(
+        db,
+        {"openlibrary_key": "/works/OL2W", "title": "Hernani", "author": "Victor Hugo", "language": "en", "source": "cf"},
+    )
+    assert kept["id"] == c2["id"]
+    assert kept["language"] == "fr"
+
+    # update_candidate_context_and_profile also self-heals >2-char codes while preserving valid 2-letter codes
+    from ordpresse.services.discovery.store import update_candidate_context_and_profile
+
+    c3 = upsert_book_candidate(
+        db,
+        {"openlibrary_key": "/works/OL3W", "title": "Notre Dame", "author": "Victor Hugo", "language": "tur", "source": "cf"},
+    )
+    u3 = update_candidate_context_and_profile(db, c3["id"], extra_meta={"language": "en"})
+    assert u3 is not None and u3["language"] == "en"
+
+    c4 = upsert_book_candidate(
+        db,
+        {"openlibrary_key": "/works/OL4W", "title": "Der Prozess", "author": "Franz Kafka", "language": "de", "source": "cf"},
+    )
+    u4 = update_candidate_context_and_profile(db, c4["id"], extra_meta={"language": "en"})
+    assert u4 is not None and u4["language"] == "de"
+
+
+def test_llm_seed_partial_json_salvage_and_concurrent_verification(tmp_path, monkeypatch):
+    """Truncated JSON proposals from LLM are salvaged and verified concurrently against OpenLibrary."""
+    from ordpresse.services.discovery.llm_client import JSONParseError
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="test-key")
+
+    truncated_raw = (
+        '{"proposals": ['
+        '{"title": "Salvaged One", "author": "Alpha Auth", "language": "en"}, '
+        '{"title": "Salvaged Two", "author": "Beta Auth", "language": "da"}, '
+        '{"title": "Salvaged Three", "author": "Gamma Auth", "language": "en"}, '
+        '{"title": "Half Cut", "aut'
+    )
+
+    async def truncated_llm(system_prompt, user_prompt, **kwargs):
+        raise JSONParseError("truncated", raw_content=truncated_raw)
+
+    ol_map = {
+        "Salvaged One": ("/works/OL101W", "Alpha Auth", ["eng"]),
+        "Salvaged Two": ("/works/OL102W", "Beta Auth", ["dan"]),
+        "Salvaged Three": ("/works/OL103W", "Gamma Auth", ["tur", "eng"]),
+    }
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if "openlibrary.org/search.json" in str(req.url):
+            title = req.url.params.get("title", "")
+            hit = ol_map.get(title)
+            if hit:
+                key, author, langs = hit
+                return httpx.Response(200, json={
+                    "docs": [{"key": key, "title": title, "author_name": [author], "language": langs}]
+                })
+            return httpx.Response(200, json={"docs": []})
+        return httpx.Response(404)
+
+    verified, rejected = asyncio.run(
+        generate_llm_seed_candidates(
+            {"core_summary": "test", "hypotheses": []},
+            ["Read A", "Read A", "Read B"],
+            cfg,
+            transport=httpx.MockTransport(handler),
+            llm_caller=truncated_llm,
+        )
+    )
+    assert rejected == 0
+    assert [v["title"] for v in verified] == ["Salvaged One", "Salvaged Two", "Salvaged Three"]
+    assert verified[2]["language"] == "en"
+
+
+def test_for_you_gathers_diverse_authors_hardcover_promotes_overflow_seeds_and_accumulates(tmp_path, monkeypatch):
+    """CF spans unique authors + Hardcover, enforces per-author cap, promotes overflow seeds, and accumulates across runs."""
+    from ordpresse.services.discovery.store import save_taste_summary, upsert_signal
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="test-key", hardcover_api_token="hc-tok-123")
+    save_taste_summary(
+        db,
+        core_summary="Historiske murstensromaner med håndværk og samfundsdrama.",
+        hypotheses=[{"id": "h1", "statement": "Elsker dyb research", "polarity": "like", "status": "confirmed"}],
+        time_decay_enabled=False,
+        signals_count_at_gen=4,
+    )
+
+    # 6 signals across 4 unique authors (including duplicate author Ken Follett without goodreads_id)
+    for title, author, gid in [
+        ("Pillars", "Ken Follett", ""),
+        ("World Without End", "Ken Follett", ""),
+        ("Column of Fire", "Ken Follett", ""),
+        ("Les Miserables", "Victor Hugo", ""),
+        ("The Physician", "Noah Gordon", ""),
+        ("The Women", "Kristin Hannah", ""),
+    ]:
+        upsert_signal(
+            db,
+            signal_key=f"s:{title}",
+            goodreads_id=gid,
+            title=title,
+            author=author,
+            signal_type="favorite",
+            weight=2.0,
+            rating=5,
+            source="hardcover_read",
+        )
+
+    hc_queries: list[str] = []
+    seed_calls: list[list[str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if "api.hardcover.app/v1/graphql" in url:
+            body = json.loads(req.content.decode("utf-8"))
+            q = (body.get("variables") or {}).get("q", "")
+            hc_queries.append(q)
+            if q == "Ken Follett":
+                hits = [
+                    {"document": {"id": 1000 + i, "title": f"Follett Book {i}", "author_names": ["Ken Follett"], "pages": 600}}
+                    for i in range(1, 5)
+                ]
+                return httpx.Response(200, json={"data": {"search": {"results": {"hits": hits}}}})
+            return httpx.Response(200, json={"data": {"search": {"results": {"hits": []}}}})
+        if "openlibrary.org/search.json" in url:
+            title_param = req.url.params.get("title", "")
+            author_param = req.url.params.get("author", "")
+            if title_param:
+                slug = title_param.replace(" ", "")
+                return httpx.Response(200, json={
+                    "docs": [{
+                        "key": f"/works/OL_{slug}",
+                        "title": title_param,
+                        "author_name": [author_param],
+                        "language": ["tur", "eng"],
+                    }]
+                })
+            # Author search
+            q = req.url.params.get("q", "")
+            slug_a = q.replace(" ", "")
+            return httpx.Response(200, json={
+                "docs": [{
+                    "key": f"/works/OL_CF_{slug_a}",
+                    "title": f"{q} Classic",
+                    "author_name": [q],
+                    "language": ["pol", "eng"],
+                }]
+            })
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    call_no = {"n": 0}
+
+    async def fake_llm(system_prompt, user_prompt, **kwargs):
+        if "bogprofil" in system_prompt:
+            data = json.loads(user_prompt)
+            if isinstance(data.get("books"), list):
+                return {
+                    "profiles": [
+                        {
+                            "index": b["index"],
+                            "primary_driver": "plot",
+                            "realism_level": "grounded_historical",
+                            "pacing": "steady",
+                            "prose_style": "Klar",
+                            "primary_themes": ["historie", "samfund"],
+                            "strengths": ["stærk"],
+                            "common_criticisms": ["lang"],
+                            "summary_of_appeal": "Fin bog.",
+                        }
+                        for b in data["books"]
+                    ]
+                }
+            return {
+                "primary_driver": "plot", "realism_level": "grounded_historical", "pacing": "steady",
+                "prose_style": "Klar", "primary_themes": ["historie", "samfund"],
+                "strengths": ["stærk"], "common_criticisms": ["lang"], "summary_of_appeal": "Fin bog.",
+            }
+        if "forfatterprofil" in system_prompt:
+            return {
+                "writing_style": "Klar", "typical_themes": ["historie"],
+                "research_depth": "high", "melodrama_risk": "low", "short_summary": "Solid.",
+            }
+        if "Foreslå" in system_prompt:
+            call_no["n"] += 1
+            payload = json.loads(user_prompt)
+            seed_calls.append(payload.get("exclude_titles") or [])
+            if call_no["n"] == 1:
+                # 25 proposals (> WILDCARD_TARGET=9) -> overflow fills safe_pool to 21 + 9 wildcards = 30!
+                return {
+                    "proposals": [
+                        {"title": f"Seed Wave1 {i}", "author": f"Seed Auth {i}", "language": "en"}
+                        for i in range(1, 26)
+                    ]
+                }
+            return {
+                "proposals": [
+                    {"title": f"Seed Wave2 {i}", "author": f"Seed2 Auth {i}", "language": "en"}
+                    for i in range(1, 11)
+                ]
+            }
+        data = json.loads(user_prompt)
+        return {
+            "results": [
+                {
+                    "candidate_index": c["candidate_index"],
+                    "reasoning": "God historisk dybde.",
+                    "rerank_score": 82,
+                    "match_reason": f"Passer godt: {c['title']}.",
+                }
+                for c in data["candidates"]
+            ]
+        }
+
+    # Run 1
+    r1 = asyncio.run(run_discovery_pipeline(db, feed_type="for_you", cfg=cfg, transport=transport, llm_caller=fake_llm, seed=1))
+    assert r1["status"] == "completed"
+    # Unique authors queried on Hardcover (Ken Follett queried only ONCE despite 3 signals!)
+    assert hc_queries.count("Ken Follett") == 1
+    assert set(["Ken Follett", "Victor Hugo", "Noah Gordon", "Kristin Hannah"]).issubset(set(hc_queries))
+
+    feed1 = get_recommendation_feed(db, "for_you")
+    titles1 = {x["title"] for x in feed1}
+    # All 4 authors represented + overflow seeds promoted beyond 9
+    assert len(titles1) >= 15
+    follett_in_run1 = [t for t in titles1 if "Follett" in t]
+    assert len(follett_in_run1) <= 2
+
+    # Run 2 accumulates new Wave 2 books without wiping Run 1
+    r2 = asyncio.run(run_discovery_pipeline(db, feed_type="for_you", cfg=cfg, transport=transport, llm_caller=fake_llm, seed=2))
+    assert r2["status"] == "completed"
+    assert len(seed_calls) >= 2
+    # Run 1 ranked titles were excluded from Run 2 LLM seeding prompt
+    assert any(t in seed_calls[1] for t in titles1)
+
+    feed2 = get_recommendation_feed(db, "for_you")
+    titles2 = {x["title"] for x in feed2}
+    assert titles1.issubset(titles2)
+    assert len(titles2) > len(titles1)
+    assert any(t.startswith("Seed Wave2 ") for t in titles2)
+
+
+def test_rejected_wildcards_marked_evaluated_and_not_requeued_on_next_run(tmp_path, monkeypatch):
+    """Rejected wildcards get raw_context.wildcard_rejected_at and are excluded from future seeding & wildcard pools."""
+    from ordpresse.services.discovery.store import get_book_candidate, save_taste_summary
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="test-key")
+    save_taste_summary(
+        db,
+        core_summary="Historiske romaner.",
+        hypotheses=[{"id": "h1", "statement": "Dyb research", "polarity": "like", "status": "confirmed"}],
+        time_decay_enabled=False,
+        signals_count_at_gen=2,
+    )
+
+    for i in range(1, 5):
+        upsert_book_candidate(
+            db,
+            {"openlibrary_key": f"/works/OL_CF_{i}", "title": f"CF Safe {i}", "author": f"CF Auth {i}", "language": "en", "source": "cf"},
+        )
+    rej = upsert_book_candidate(
+        db,
+        {"openlibrary_key": "/works/OL_REJ_1", "title": "Rejected Wild", "author": "Rej Auth", "language": "en", "source": "llm_seed"},
+    )
+
+    seen_excl: list[list[str]] = []
+    rerank_seen: list[list[str]] = []
+
+    async def fake_llm(system_prompt, user_prompt, **kwargs):
+        if "bogprofil" in system_prompt:
+            data = json.loads(user_prompt)
+            if isinstance(data.get("books"), list):
+                return {
+                    "profiles": [
+                        {
+                            "index": b["index"], "primary_driver": "plot", "realism_level": "grounded_historical",
+                            "pacing": "steady", "prose_style": "Klar", "primary_themes": ["historie", "samfund"],
+                            "strengths": ["god"], "common_criticisms": ["lang"], "summary_of_appeal": "Fin.",
+                        }
+                        for b in data["books"]
+                    ]
+                }
+            return {
+                "primary_driver": "plot", "realism_level": "grounded_historical", "pacing": "steady",
+                "prose_style": "Klar", "primary_themes": ["historie", "samfund"],
+                "strengths": ["god"], "common_criticisms": ["lang"], "summary_of_appeal": "Fin.",
+            }
+        if "forfatterprofil" in system_prompt:
+            return {
+                "writing_style": "Klar", "typical_themes": ["historie"],
+                "research_depth": "high", "melodrama_risk": "low", "short_summary": "Solid.",
+            }
+        if "Foreslå" in system_prompt:
+            seen_excl.append(json.loads(user_prompt).get("exclude_titles") or [])
+            return {"proposals": []}
+        data = json.loads(user_prompt)
+        rerank_seen.append([c["title"] for c in data["candidates"]])
+        score_map = {"Rejected Wild": 65, "Fresh Wild": 92}
+        return {
+            "results": [
+                {
+                    "candidate_index": c["candidate_index"],
+                    "reasoning": "Evalueret.",
+                    "rerank_score": score_map.get(c["title"], 80),
+                    "match_reason": f"Match: {c['title']}.",
+                }
+                for c in data["candidates"]
+            ]
+        }
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(404))
+    r1 = asyncio.run(run_discovery_pipeline(db, feed_type="for_you", cfg=cfg, transport=transport, llm_caller=fake_llm, seed=1))
+    assert r1["status"] == "completed"
+    assert r1["wildcards_rescued"] == 0
+    feed1_titles = {x["title"] for x in get_recommendation_feed(db, "for_you")}
+    assert "Rejected Wild" not in feed1_titles
+
+    rej_after = get_book_candidate(db, rej["id"])
+    assert rej_after is not None and rej_after["raw_context"].get("wildcard_rejected_at")
+
+    # Add a fresh wildcard and run again
+    upsert_book_candidate(
+        db,
+        {"openlibrary_key": "/works/OL_FRESH_1", "title": "Fresh Wild", "author": "Fresh Auth", "language": "en", "source": "llm_seed"},
+    )
+    rerank_seen.clear()
+    seen_excl.clear()
+
+    r2 = asyncio.run(run_discovery_pipeline(db, feed_type="for_you", cfg=cfg, transport=transport, llm_caller=fake_llm, seed=2))
+    assert r2["status"] == "completed"
+    assert r2["wildcards_rescued"] == 1
+    assert any("Rejected Wild" in ex for ex in seen_excl)
+    assert rerank_seen == [["Fresh Wild"]]
+    feed2_titles = {x["title"] for x in get_recommendation_feed(db, "for_you")}
+    assert "Fresh Wild" in feed2_titles
+    assert "Rejected Wild" not in feed2_titles
+
+
+
 
 
 

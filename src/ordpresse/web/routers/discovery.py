@@ -358,6 +358,8 @@ async def api_run_discovery(
             job.stage = "Ingen nye kandidater fundet endnu."
         elif af_res and af_res.get("queued", 0) > 0:
             job.stage = f"Færdig — {result.get('ranked', 0)} anbefalinger · {af_res['queued']} sat i auto-hent!"
+        elif feed == "for_you":
+            job.stage = f"Færdig — {result.get('ranked', 0)} anbefalinger tilføjet!"
         else:
             job.stage = f"Færdig — {result.get('ranked', 0)} anbefalinger rangeret!"
         return result
@@ -379,7 +381,7 @@ def api_get_discovery_feed(
     feed: Literal["for_you", "tbr"] = Query(default="for_you"),
     language: Optional[str] = Query(default=None),
     max_pages: Optional[int] = Query(default=None, ge=1, le=5000),
-    limit: int = Query(default=60, ge=1, le=200),
+    limit: int = Query(default=100, ge=1, le=200),
 ):
     with Database() as db:
         cfg = get_discovery_config(db, include_secrets=False)
@@ -733,7 +735,7 @@ def api_get_hunt_feed(
     language: Optional[str] = Query(default=None),
     max_pages: Optional[int] = Query(default=None, ge=1, le=5000),
     min_concept_score: float = Query(default=60.0, ge=0.0, le=100.0),
-    limit: int = Query(default=60, ge=1, le=200),
+    limit: int = Query(default=100, ge=1, le=200),
 ):
     with Database() as db:
         hunt = get_hunt(db, hunt_id)

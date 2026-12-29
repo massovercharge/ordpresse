@@ -198,6 +198,41 @@ async def fetch_wikipedia_book_sections(
     return ""
 
 
+_DANISH_TITLE_STOPWORDS = frozenset({
+    "og", "det", "den", "til", "fra", "på", "af", "som", "med",
+    "om", "en", "et", "ikke", "ved", "over", "under",
+})
+
+
+def _pick_openlibrary_language(raw_langs: Any, title: str = "") -> str:
+    """Choose the best language code from OpenLibrary's unordered language list."""
+    raw_list = raw_langs if isinstance(raw_langs, list) else ([raw_langs] if raw_langs else [])
+    langs: list[str] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        norm = normalize_lang_code(str(item or ""))
+        if norm and norm not in seen:
+            seen.add(norm)
+            langs.append(norm)
+    if not langs:
+        return ""
+
+    t_low = (title or "").lower()
+    da_tokens = sum(1 for tok in re.findall(r"[a-zæøå]+", t_low) if tok in _DANISH_TITLE_STOPWORDS)
+    is_danish_title = any(ch in t_low for ch in ("æ", "ø", "å")) or da_tokens >= 2
+
+    if is_danish_title and "da" in langs:
+        return "da"
+    if "en" in langs:
+        return "en"
+    if "da" in langs:
+        return "da"
+    for fallback in ("no", "sv", "de", "fr", "es"):
+        if fallback in langs:
+            return fallback
+    return langs[0]
+
+
 async def fetch_openlibrary_book(
     client: httpx.AsyncClient,
     title: str,
@@ -254,8 +289,10 @@ async def fetch_openlibrary_book(
         return {}
 
     ol_key = str(best_doc.get("key") or "").strip()
-    langs = best_doc.get("language") or []
-    lang_code = normalize_lang_code(str(langs[0])) if isinstance(langs, list) and langs else ""
+    lang_code = _pick_openlibrary_language(
+        best_doc.get("language"),
+        title=str(best_doc.get("title") or title),
+    )
     cover_i = best_doc.get("cover_i")
     cover_url = f"https://covers.openlibrary.org/b/id/{cover_i}-M.jpg" if isinstance(cover_i, int) and cover_i > 0 else ""
     subjects = [str(s).strip() for s in (best_doc.get("subject") or []) if str(s).strip()][:10]
@@ -322,8 +359,10 @@ async def fetch_openlibrary_search(
     for doc in docs:
         if not isinstance(doc, dict) or not doc.get("title"):
             continue
-        langs = doc.get("language") or []
-        lang_code = normalize_lang_code(str(langs[0])) if isinstance(langs, list) and langs else ""
+        lang_code = _pick_openlibrary_language(
+            doc.get("language"),
+            title=str(doc.get("title") or ""),
+        )
         cover_i = doc.get("cover_i")
         cover_url = f"https://covers.openlibrary.org/b/id/{cover_i}-M.jpg" if isinstance(cover_i, int) and cover_i > 0 else ""
         results.append({
@@ -461,6 +500,78 @@ async def fetch_hardcover_book(
         return {}
 
     return _parse_hardcover_result_fields(best_doc, title, author)
+
+
+async def fetch_hardcover_search(
+    client: httpx.AsyncClient,
+    token: str,
+    query: str,
+    *,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Search Hardcover.app GraphQL API for candidate books (gracefully returns [] without token or on error)."""
+    clean_tok = (token or "").strip()
+    clean_q = (query or "").strip()
+    if not clean_tok or not clean_q:
+        return []
+    auth_header = clean_tok if clean_tok.lower().startswith("bearer ") else f"Bearer {clean_tok}"
+    per_page = min(20, max(1, int(limit)))
+    gql = """
+    query SearchBooks($q: String!, $perPage: Int!) {
+      search(query: $q, query_type: "Book", per_page: $perPage, page: 1) {
+        results
+      }
+    }
+    """
+    try:
+        resp = await client.post(
+            "https://api.hardcover.app/v1/graphql",
+            json={"query": gql, "variables": {"q": clean_q, "perPage": per_page}},
+            headers={
+                "Authorization": auth_header,
+                "Content-Type": "application/json",
+                "User-Agent": _UA,
+            },
+            timeout=6.0,
+        )
+        if resp.status_code != 200:
+            return []
+        payload = resp.json() or {}
+        raw_results = ((payload.get("data") or {}).get("search") or {}).get("results") or {}
+        if isinstance(raw_results, str):
+            raw_results = json.loads(raw_results)
+        hits = raw_results.get("hits") if isinstance(raw_results, dict) else []
+        if not isinstance(hits, list):
+            return []
+    except Exception:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for hit in hits:
+        doc = hit.get("document") if isinstance(hit, dict) else None
+        if not isinstance(doc, dict):
+            continue
+        raw_title = str(doc.get("title") or "").strip()
+        if not raw_title:
+            continue
+        parsed = _parse_hardcover_result_fields(doc, raw_title, "")
+        if not parsed.get("title"):
+            continue
+        out.append({
+            "hardcover_id": parsed.get("hardcover_id", ""),
+            "title": parsed["title"],
+            "author": parsed.get("author", ""),
+            "pages": parsed.get("pages", 0),
+            "pub_year": parsed.get("pub_year"),
+            "cover_url": parsed.get("cover_url", ""),
+            "source": "cf",
+            "raw_context": {
+                "description": parsed.get("description", ""),
+                "moods": parsed.get("moods", []),
+                "tags": parsed.get("tags", []),
+            },
+        })
+    return out
 
 
 def _extract_hardcover_author(cached_contributors: Any) -> str:

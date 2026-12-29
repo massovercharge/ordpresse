@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -15,6 +16,7 @@ from ordpresse.db import Database
 from ordpresse.services.discovery.enrichment import (
     ensure_author_profile,
     fetch_goodreads_book_context,
+    fetch_hardcover_search,
     fetch_openlibrary_search,
     profile_candidates_concurrently,
     score_author_fit,
@@ -33,11 +35,16 @@ from ordpresse.services.discovery.store import (
     delete_stale_tbr_recommendations,
     get_discovery_config,
     get_excluded_book_keys,
+    get_ranked_candidate_ids,
+    get_ranked_candidate_titles,
     get_taste_summary,
     list_book_candidates,
     list_signals,
+    normalize_author_key,
     replace_or_upsert_recommendations,
+    update_candidate_context_and_profile,
     upsert_book_candidate,
+    utc_now_iso,
 )
 from ordpresse.services.discovery.taste import (
     is_taste_summary_stale,
@@ -51,6 +58,36 @@ SAFE_TARGET = 21
 WILDCARD_TARGET = 9
 BATCH_SIZE = 10
 WILDCARD_MIN_SCORE = 70
+MAX_PER_AUTHOR_PER_RUN = 2
+LLM_SEED_COUNT = 22
+
+
+def _select_diverse_pool(
+    candidates: list[dict[str, Any]],
+    target: int,
+    *,
+    max_per_author: int = MAX_PER_AUTHOR_PER_RUN,
+    allow_overflow: bool = True,
+) -> list[dict[str, Any]]:
+    """Prefer at most max_per_author books per author, optionally filling any shortfall from overflow."""
+    if target <= 0 or not candidates:
+        return []
+    selected: list[dict[str, Any]] = []
+    overflow: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    for cand in candidates:
+        akey = normalize_author_key(cand.get("author") or "")
+        if not akey or counts.get(akey, 0) < max_per_author:
+            selected.append(cand)
+            if akey:
+                counts[akey] = counts.get(akey, 0) + 1
+            if len(selected) >= target:
+                break
+        else:
+            overflow.append(cand)
+    if allow_overflow and len(selected) < target and overflow:
+        selected.extend(overflow[: target - len(selected)])
+    return selected[:target]
 
 
 def _distribute_batches(
@@ -250,13 +287,24 @@ async def generate_llm_seed_candidates(
     excluded_titles: list[str],
     cfg: dict[str, Any],
     *,
-    count: int = 16,
+    count: int = LLM_SEED_COUNT,
     transport: Optional[httpx.AsyncBaseTransport] = None,
     llm_caller: Optional[LLMCaller] = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Propose non-mainstream books via LLM and strictly verify every title externally (100% anti-hallucination)."""
     if llm_caller is None and not str(cfg.get("llm_api_key") or "").strip():
         return [], 0
+
+    dedup_excl: list[str] = []
+    seen_excl: set[str] = set()
+    for t in excluded_titles or []:
+        clean_t = str(t or "").strip()
+        if not clean_t:
+            continue
+        low_t = clean_t.lower()
+        if low_t not in seen_excl:
+            seen_excl.add(low_t)
+            dedup_excl.append(clean_t)
 
     system_prompt = (
         f"Foreslå {count} konkrete, virkelige, ikke-mainstream bøger (gerne en blanding af engelsk og dansk), "
@@ -270,11 +318,12 @@ async def generate_llm_seed_candidates(
             "hypotheses": [
                 h["statement"] for h in (taste_summary.get("hypotheses") or []) if h.get("status") != "rejected"
             ],
-            "exclude_titles": excluded_titles[:40],
+            "exclude_titles": dedup_excl[:120],
         },
         ensure_ascii=False,
     )
 
+    proposals: list[Any] = []
     try:
         raw = await call_json_llm(
             cfg,
@@ -283,39 +332,78 @@ async def generate_llm_seed_candidates(
             temperature=0.6,
             retries=1,
             timeout=60.0,
-            max_tokens=4096,
+            max_tokens=6144,
             transport=transport,
             llm_caller=llm_caller,
         )
+        proposals = raw.get("proposals") if isinstance(raw.get("proposals"), list) else []
     except LLMRateLimitError:
         raise
+    except JSONParseError as exc:
+        if exc.raw_content:
+            salvaged = extract_partial_json_array_objects(exc.raw_content, "proposals")
+            if salvaged:
+                logger.info("Salvaged %d LLM seed proposals from truncated JSON.", len(salvaged))
+                proposals = salvaged
+        if not proposals:
+            logger.warning("LLM seed candidate generation failed: %s", exc)
+            return [], 0
     except Exception as exc:
         logger.warning("LLM seed candidate generation failed: %s", exc)
         return [], 0
 
-    proposals = raw.get("proposals") if isinstance(raw.get("proposals"), list) else []
+    candidates_to_verify: list[dict[str, Any]] = []
+    for prop in proposals[:28]:
+        if not isinstance(prop, dict):
+            continue
+        title = str(prop.get("title") or "").strip()
+        author = str(prop.get("author") or "").strip()
+        if not title or not author:
+            continue
+        candidates_to_verify.append({
+            "title": title,
+            "author": author,
+            "language": str(prop.get("language") or "").strip().lower(),
+        })
+
+    if not candidates_to_verify:
+        return [], 0
+
     verified: list[dict[str, Any]] = []
     rejected_count = 0
+    sem = asyncio.Semaphore(5)
 
     kwargs: dict[str, Any] = {"timeout": httpx.Timeout(8.0, connect=5.0), "follow_redirects": True}
     if transport is not None:
         kwargs["transport"] = transport
     async with httpx.AsyncClient(**kwargs) as client:
-        for prop in proposals[:20]:
-            if not isinstance(prop, dict):
-                continue
-            title = str(prop.get("title") or "").strip()
-            author = str(prop.get("author") or "").strip()
-            if not title or not author:
-                continue
-            ver = await verify_book_candidate_externally(title, author, cfg, client=client)
-            if ver is None:
-                rejected_count += 1
-                continue
-            ver["source"] = "llm_seed"
-            if not ver.get("language") and prop.get("language"):
-                ver["language"] = str(prop["language"]).strip().lower()
-            verified.append(ver)
+        async def _verify_one(prop: dict[str, Any]) -> Optional[dict[str, Any]]:
+            async with sem:
+                ver = await verify_book_candidate_externally(
+                    prop["title"], prop["author"], cfg, client=client
+                )
+                if ver is None:
+                    return None
+                ver["source"] = "llm_seed"
+                if not ver.get("language") and prop["language"]:
+                    ver["language"] = prop["language"]
+                return ver
+
+        results = await asyncio.gather(*(_verify_one(p) for p in candidates_to_verify))
+
+    seen_verified: set[tuple[str, str]] = set()
+    for ver in results:
+        if ver is None:
+            rejected_count += 1
+            continue
+        dedup_key = (
+            str(ver.get("title") or "").strip().lower(),
+            str(ver.get("author") or "").strip().lower(),
+        )
+        if dedup_key in seen_verified:
+            continue
+        seen_verified.add(dedup_key)
+        verified.append(ver)
     return verified, rejected_count
 
 
@@ -349,14 +437,17 @@ async def gather_for_you_candidates(
     cfg: dict[str, Any],
     taste_summary: Optional[dict[str, Any]],
     *,
+    ranked_ids: Optional[set[int]] = None,
     transport: Optional[httpx.AsyncBaseTransport] = None,
     llm_caller: Optional[LLMCaller] = None,
     progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Gather safe CF/local candidates (up to 21) and verified LLM wildcards (up to 9)."""
+    """Gather diverse safe CF/local candidates (up to 21) and verified LLM wildcards (up to 9)."""
+    eff_ranked_ids = set(ranked_ids or ())
     excl_gr, excl_norm = get_excluded_book_keys(db)
     blocked_authors = {a.lower() for a in cfg.get("blocked_authors") or []}
     blocked_genres = {g.lower() for g in cfg.get("blocked_genres") or []}
+    hc_token = str(cfg.get("hardcover_api_token") or "").strip()
 
     def _eligible(cand: dict[str, Any]) -> bool:
         gid = cand.get("goodreads_id") or ""
@@ -367,53 +458,113 @@ async def gather_for_you_candidates(
             return False
         return True
 
-    # Pull similar books from user's top 4-5 star Goodreads books (best effort)
-    signals = list_signals(db, signal_types=["favorite", "like"], limit=10)
+    # Count existing CF candidates per author so underrepresented authors are fetched first
+    existing_cf_author_counts: dict[str, int] = {}
+    for c in list_book_candidates(db, source="cf", limit=150):
+        if _eligible(c):
+            ak = normalize_author_key(c.get("author") or "")
+            if ak:
+                existing_cf_author_counts[ak] = existing_cf_author_counts.get(ak, 0) + 1
+
+    # Pull similar books across up to 8 UNIQUE favorite/like authors (prefer numeric goodreads_id per author)
+    signals = list_signals(db, signal_types=["favorite", "like"], limit=30)
+    by_author: dict[str, dict[str, Any]] = {}
+    for sig in signals:
+        ak = normalize_author_key(sig.get("author") or "")
+        key = ak or f"gid:{sig.get('goodreads_id') or sig.get('title') or id(sig)}"
+        cur = by_author.get(key)
+        gid = str(sig.get("goodreads_id") or "")
+        if cur is None:
+            by_author[key] = sig
+        elif not str(cur.get("goodreads_id") or "").isdigit() and gid.isdigit():
+            by_author[key] = sig
+
+    selected_signals = sorted(
+        by_author.values(),
+        key=lambda s: existing_cf_author_counts.get(normalize_author_key(s.get("author") or ""), 0),
+    )[:8]
+
     kwargs: dict[str, Any] = {"timeout": httpx.Timeout(8.0, connect=5.0), "follow_redirects": True}
     if transport is not None:
         kwargs["transport"] = transport
+    sem_cf = asyncio.Semaphore(4)
+    collected_cf: list[dict[str, Any]] = []
     async with httpx.AsyncClient(**kwargs) as client:
-        for sig in signals[:4]:
-            gid = sig.get("goodreads_id") or ""
-            if gid and gid.isdigit():
-                gr_ctx = await fetch_goodreads_book_context(client, gid)
-                for sim in gr_ctx.get("similar_books") or []:
-                    upsert_book_candidate(
-                        db,
-                        {
+        async def _gather_one(sig: dict[str, Any]) -> list[dict[str, Any]]:
+            found: list[dict[str, Any]] = []
+            async with sem_cf:
+                gid = str(sig.get("goodreads_id") or "")
+                gr_added = 0
+                if gid and gid.isdigit():
+                    gr_ctx = await fetch_goodreads_book_context(client, gid)
+                    for sim in gr_ctx.get("similar_books") or []:
+                        found.append({
                             "goodreads_id": sim.get("goodreads_id", ""),
                             "title": sim.get("title", ""),
                             "author": sim.get("author", ""),
                             "source": "cf",
-                        },
-                    )
-            elif sig.get("author"):
-                ol_hits = await fetch_openlibrary_search(client, sig["author"], limit=4)
-                for hit in ol_hits:
-                    upsert_book_candidate(db, hit)
+                        })
+                        gr_added += 1
+                author_name = str(sig.get("author") or "").strip()
+                if gr_added < 3 and author_name:
+                    if hc_token:
+                        hc_hits = await fetch_hardcover_search(client, hc_token, author_name, limit=6)
+                        found.extend(hc_hits)
+                    ol_hits = await fetch_openlibrary_search(client, author_name, limit=6)
+                    found.extend(ol_hits)
+            return found
 
-    # Verified LLM wildcards (cadence-gated: skip seeding when enough fresh wildcards already exist)
-    existing_seeds = [c for c in list_book_candidates(db, source="llm_seed", limit=40) if _eligible(c)]
+        if selected_signals:
+            batches_cf = await asyncio.gather(*(_gather_one(s) for s in selected_signals))
+            for b in batches_cf:
+                collected_cf.extend(b)
+
+    for hit in collected_cf:
+        if hit.get("title"):
+            upsert_book_candidate(db, hit)
+
+    all_cf = [c for c in list_book_candidates(db, source="cf", limit=150) if _eligible(c)]
+    unranked_cf = [c for c in all_cf if int(c["id"]) not in eff_ranked_ids]
+    already_ranked_cf = [c for c in all_cf if int(c["id"]) in eff_ranked_ids]
+
+    def _seed_is_evaluated(cand: dict[str, Any]) -> bool:
+        if int(cand["id"]) in eff_ranked_ids:
+            return True
+        raw_ctx = cand.get("raw_context") or {}
+        return bool(raw_ctx.get("wildcard_rejected_at"))
+
+    all_seeds = [c for c in list_book_candidates(db, source="llm_seed", limit=120) if _eligible(c)]
+    unranked_seeds = [c for c in all_seeds if not _seed_is_evaluated(c)]
+    already_ranked_seeds = [c for c in all_seeds if _seed_is_evaluated(c)]
+
+    # Verified LLM wildcards: generate whenever unranked seeds are low OR total unranked pool cannot fill 3x10
     rejected_hallucinations = 0
     if (
         taste_summary
-        and len(existing_seeds) < WILDCARD_TARGET
+        and (len(unranked_seeds) < WILDCARD_TARGET or (len(unranked_cf) + len(unranked_seeds) < SAFE_TARGET + WILDCARD_TARGET))
         and (llm_caller is not None or str(cfg.get("llm_api_key") or "").strip())
     ):
         if progress_cb:
             progress_cb(25, "Genererer & verificerer wildcard-kandidater...")
-        excl_titles = [s["title"] for s in list_signals(db, limit=60) if s.get("title")]
+        excl_titles = (
+            [s["title"] for s in list_signals(db, limit=80) if s.get("title")]
+            + get_ranked_candidate_titles(db, "for_you", limit=80)
+            + [c["title"] for c in already_ranked_seeds if c.get("title")]
+            + [c["title"] for c in unranked_seeds if c.get("title")]
+        )
         verified_seeds, rejected_hallucinations = await generate_llm_seed_candidates(
             taste_summary, excl_titles, cfg, transport=transport, llm_caller=llm_caller
         )
         for ver in verified_seeds:
             upsert_book_candidate(db, ver)
+        if verified_seeds:
+            all_seeds = [c for c in list_book_candidates(db, source="llm_seed", limit=120) if _eligible(c)]
+            unranked_seeds = [c for c in all_seeds if not _seed_is_evaluated(c)]
+            already_ranked_seeds = [c for c in all_seeds if _seed_is_evaluated(c)]
 
-    all_cf = [c for c in list_book_candidates(db, source="cf", limit=80) if _eligible(c)]
-    all_seeds = [c for c in list_book_candidates(db, source="llm_seed", limit=40) if _eligible(c)]
-
-    # Trin 0: AuthorProfile filtering/priority ONLY when candidates exceed SAFE_TARGET (cap new LLM calls to 6)
-    if (llm_caller is not None or str(cfg.get("llm_api_key") or "").strip()) and len(all_cf) > SAFE_TARGET:
+    # Trin 0: AuthorProfile filtering/priority ONLY when CF candidates exceed SAFE_TARGET (cap new LLM calls to 6)
+    cf_work_pool = unranked_cf if unranked_cf else already_ranked_cf
+    if (llm_caller is not None or str(cfg.get("llm_api_key") or "").strip()) and len(cf_work_pool) > SAFE_TARGET:
         if progress_cb:
             progress_cb(40, "Filtrerer forfatterprofiler (Trin 0)...")
         author_scores: dict[str, float] = {}
@@ -422,7 +573,7 @@ async def gather_for_you_candidates(
         from ordpresse.services.discovery.store import get_author_profile
 
         async with httpx.AsyncClient(**kwargs) as client:
-            for c in all_cf[:40]:
+            for c in cf_work_pool[:40]:
                 author = c.get("author") or ""
                 if author and author.lower() not in seen_authors:
                     seen_authors.add(author.lower())
@@ -440,14 +591,47 @@ async def gather_for_you_candidates(
                     except LLMRateLimitError:
                         logger.warning("Trin-0 AuthorProfile afbrudt pga. HTTP 429; fortsætter med cached profiler.")
                         break
-        filtered_cf = [c for c in all_cf if author_scores.get((c.get("author") or "").lower(), 0.0) >= 0.0]
+        filtered_cf = [c for c in cf_work_pool if author_scores.get((c.get("author") or "").lower(), 0.0) >= 0.0]
         if len(filtered_cf) >= SAFE_TARGET:
-            all_cf = filtered_cf
-        all_cf.sort(key=lambda c: author_scores.get((c.get("author") or "").lower(), 0.0), reverse=True)
+            cf_work_pool = filtered_cf
+        cf_work_pool.sort(key=lambda c: author_scores.get((c.get("author") or "").lower(), 0.0), reverse=True)
+        if unranked_cf:
+            unranked_cf = cf_work_pool
+        else:
+            already_ranked_cf = cf_work_pool
 
-    safe_pool = all_cf[:SAFE_TARGET]
-    safe_ids = {c["id"] for c in safe_pool}
-    wildcard_pool = [c for c in all_seeds if c["id"] not in safe_ids][:WILDCARD_TARGET]
+    safe_pool = _select_diverse_pool(
+        unranked_cf, SAFE_TARGET, max_per_author=MAX_PER_AUTHOR_PER_RUN, allow_overflow=False
+    )
+    safe_ids = {int(c["id"]) for c in safe_pool}
+    avail_unranked_seeds = [c for c in unranked_seeds if int(c["id"]) not in safe_ids]
+    wildcard_pool = _select_diverse_pool(avail_unranked_seeds, WILDCARD_TARGET, max_per_author=MAX_PER_AUTHOR_PER_RUN)
+    wild_ids = {int(c["id"]) for c in wildcard_pool}
+
+    # Overflow fill: prefer diverse extra verified seeds before same-author CF overflow
+    if len(safe_pool) < SAFE_TARGET and len(avail_unranked_seeds) > len(wildcard_pool):
+        extra_seeds = [c for c in avail_unranked_seeds if int(c["id"]) not in wild_ids]
+        promoted = _select_diverse_pool(
+            extra_seeds, SAFE_TARGET - len(safe_pool), max_per_author=MAX_PER_AUTHOR_PER_RUN
+        )
+        safe_pool.extend(promoted)
+        safe_ids.update(int(c["id"]) for c in promoted)
+
+    # Final CF overflow fill only if safe_pool still has room after diverse CF + extra seeds
+    if len(safe_pool) < SAFE_TARGET:
+        cf_overflow = [c for c in unranked_cf if int(c["id"]) not in safe_ids]
+        if cf_overflow:
+            safe_pool.extend(cf_overflow[: SAFE_TARGET - len(safe_pool)])
+
+    # Fallback when every eligible candidate has already been ranked
+    if not safe_pool and not wildcard_pool:
+        safe_pool = _select_diverse_pool(already_ranked_cf, SAFE_TARGET, max_per_author=MAX_PER_AUTHOR_PER_RUN)
+        safe_ids = {int(c["id"]) for c in safe_pool}
+        wildcard_pool = _select_diverse_pool(
+            [c for c in already_ranked_seeds if int(c["id"]) not in safe_ids],
+            WILDCARD_TARGET,
+            max_per_author=MAX_PER_AUTHOR_PER_RUN,
+        )
 
     return safe_pool, wildcard_pool, rejected_hallucinations
 
@@ -483,20 +667,7 @@ async def run_discovery_pipeline(
     if feed_type == "tbr":
         all_tbr = [c for c in list_book_candidates(db, source="tbr", limit=150) if _eligible(c)]
         all_eligible_tbr_ids = {int(c["id"]) for c in all_tbr}
-        if llm_ready:
-            ranked_tbr_ids = {
-                int(r[0])
-                for r in db.cache_conn.execute(
-                    "SELECT candidate_id FROM book_recommendations WHERE feed_type = 'tbr' AND match_reason NOT LIKE 'Metadata-forslag%'"
-                ).fetchall()
-            }
-        else:
-            ranked_tbr_ids = {
-                int(r[0])
-                for r in db.cache_conn.execute(
-                    "SELECT candidate_id FROM book_recommendations WHERE feed_type = 'tbr'"
-                ).fetchall()
-            }
+        ranked_tbr_ids = get_ranked_candidate_ids(db, "tbr", llm_only=llm_ready)
         unranked_tbr = [c for c in all_tbr if int(c["id"]) not in ranked_tbr_ids]
         already_ranked_tbr = [c for c in all_tbr if int(c["id"]) in ranked_tbr_ids]
         # Prioritize unranked TBR books so >30 TBR lists progress cleanly over runs without wiping older ones
@@ -505,6 +676,7 @@ async def run_discovery_pipeline(
         rejected_hallucinations = 0
         delete_stale_tbr_recommendations(db, all_eligible_tbr_ids)
     else:
+        ranked_for_you_ids = get_ranked_candidate_ids(db, "for_you", llm_only=llm_ready)
         taste_summary = get_taste_summary(db)
         if llm_ready and is_taste_summary_stale(db):
             if progress_cb:
@@ -534,7 +706,13 @@ async def run_discovery_pipeline(
                 logger.warning("Taste synthesis during discovery run failed: %s", exc)
         try:
             safe_pool, wildcard_pool, rejected_hallucinations = await gather_for_you_candidates(
-                db, cfg, taste_summary, transport=transport, llm_caller=llm_caller, progress_cb=progress_cb
+                db,
+                cfg,
+                taste_summary,
+                ranked_ids=ranked_for_you_ids,
+                transport=transport,
+                llm_caller=llm_caller,
+                progress_cb=progress_cb,
             )
         except LLMRateLimitError as exc:
             logger.warning("Candidate generation stopped on HTTP 429: %s", exc)
@@ -676,6 +854,7 @@ async def run_discovery_pipeline(
         }
 
     rec_rows: list[dict[str, Any]] = []
+    rejected_wildcard_ids: list[int] = []
     wildcards_rescued = 0
     for batch, out_map in zip(batches, batch_outputs):
         safe_scores = [
@@ -694,6 +873,7 @@ async def run_discovery_pipeline(
             if is_wild:
                 rescued = (item.rerank_score >= safe_median) and (item.rerank_score >= WILDCARD_MIN_SCORE)
                 if not rescued:
+                    rejected_wildcard_ids.append(cid)
                     continue
                 wildcards_rescued += 1
                 rec_rows.append({
@@ -727,7 +907,14 @@ async def run_discovery_pipeline(
             "warnings": warnings[:10],
         }
 
-    replace_or_upsert_recommendations(db, feed_type, rec_rows, replace=(feed_type != "tbr"))
+    if rejected_wildcard_ids:
+        rejected_ts = utc_now_iso()
+        for r_cid in rejected_wildcard_ids:
+            update_candidate_context_and_profile(
+                db, r_cid, raw_context={"wildcard_rejected_at": rejected_ts}
+            )
+
+    replace_or_upsert_recommendations(db, feed_type, rec_rows, replace=False)
     if progress_cb:
         progress_cb(100, f"Færdig — {len(rec_rows)} anbefalinger rangeret!")
     return {
