@@ -1699,6 +1699,7 @@ class GoodreadsSyncService:
                             {"book_id": gr_id, "name": "read"},
                             csrf_token=csrf,
                         )
+                        partial_warnings: list[str] = []
                         if rating in (1, 2, 3, 4, 5):
                             try:
                                 await self._gr_post(
@@ -1711,6 +1712,7 @@ class GoodreadsSyncService:
                                 raise
                             except Exception as rate_exc:
                                 logger.warning(f"Goodreads rating fejl for {gr_id}: {rate_exc}")
+                                partial_warnings.append("bedømmelse ikke gemt på Goodreads")
                         if started_at or finished_at:
                             sess_id = ""
                             if user_id:
@@ -1720,7 +1722,7 @@ class GoodreadsSyncService:
                                     )
                                 except Exception:
                                     sess_id = ""
-                            await self._post_reading_session_date(
+                            date_ok = await self._post_reading_session_date(
                                 client,
                                 user_id,
                                 gr_id,
@@ -1729,9 +1731,13 @@ class GoodreadsSyncService:
                                 finished_at=finished_at,
                                 csrf_token=csrf,
                             )
+                            if not date_ok:
+                                partial_warnings.append("læsedato ikke gemt på Goodreads")
                         self._persist_client_cookies(client, cookie)
                         remote_synced = True
                         status = "synced"
+                        if partial_warnings:
+                            detail = f"Markeret som læst på Goodreads (bemærk: {', '.join(partial_warnings)})."
                     else:
                         detail = "Kunne ikke finde udgaven på Goodreads; gemt lokalt."
             except GoodreadsAuthError as exc:

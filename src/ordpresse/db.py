@@ -2761,6 +2761,17 @@ class Database:
         if not book_key:
             raise ValueError("hardcover_progress_sync requires book_key or title")
         with self._write_lock:
+            existing_direct = self.cache_conn.execute(
+                "SELECT book_key FROM hardcover_progress_sync WHERE book_key = ? LIMIT 1",
+                (book_key,),
+            ).fetchone()
+            if existing_direct is None and nk:
+                existing_norm = self.cache_conn.execute(
+                    "SELECT book_key FROM hardcover_progress_sync WHERE normalized_key = ? LIMIT 1",
+                    (nk,),
+                ).fetchone()
+                if existing_norm is not None:
+                    book_key = str(existing_norm["book_key"])
             with self.cache_conn as conn:
                 conn.execute(
                     """

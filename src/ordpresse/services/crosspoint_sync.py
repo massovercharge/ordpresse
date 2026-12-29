@@ -429,6 +429,7 @@ class CrossPointSyncService:
                     gr_synced_flag = 1
                 elif gr_enabled and eligible:
                     # Backoff guard: avoid hammering Goodreads every poll cycle for unchanged failing books
+                    gr_in_backoff = False
                     if not force_all and existing_snap is not None:
                         snap_unchanged = (
                             abs(pct - float(existing_snap.get("percentage") or 0.0)) < 0.5
@@ -441,36 +442,41 @@ class CrossPointSyncService:
                             q_created = int(q_entry.get("created_at") or 0)
                             backoff_sec = min(3600, 300 * (2 ** min(q_attempts, 4)))
                             if (current_ts - q_created) < backoff_sec:
-                                unchanged += 1
-                                continue
-                    event_date = format_utc_date_from_timestamp(remote_ts)
-                    gr_res = await goodreads_service.sync_reading_event(
-                        partial_md5=doc,
-                        title=title,
-                        author=author,
-                        percentage=100.0 if is_finished and pct < finish_thresh else pct,
-                        is_close=True,
-                        finished=is_finished,
-                        force=force_all,
-                        event_date=event_date,
-                    )
-                    st = gr_res.get("status")
-                    if st == "synced":
-                        if gr_res.get("action") != "debounced":
-                            synced_count += 1
-                        gr_synced_flag = 1
-                    elif st == "needs_review":
-                        needs_review += 1
-                    elif st == "needs_auth":
-                        needs_auth += 1
-                    elif st == "ignored":
-                        gr_synced_flag = 1
-                    elif st == "skipped":
-                        gr_synced_flag = 0
+                                gr_in_backoff = True
+                    if gr_in_backoff and not hc_needs_sync:
+                        unchanged += 1
+                        continue
+                    if gr_in_backoff:
+                        gr_synced_flag = int(existing_snap.get("synced_to_goodreads") or 0)
                     else:
-                        errors += 1
+                        event_date = format_utc_date_from_timestamp(remote_ts)
+                        gr_res = await goodreads_service.sync_reading_event(
+                            partial_md5=doc,
+                            title=title,
+                            author=author,
+                            percentage=100.0 if is_finished and pct < finish_thresh else pct,
+                            is_close=True,
+                            finished=is_finished,
+                            force=force_all,
+                            event_date=event_date,
+                        )
+                        st = gr_res.get("status")
+                        if st == "synced":
+                            if gr_res.get("action") != "debounced":
+                                synced_count += 1
+                            gr_synced_flag = 1
+                        elif st == "needs_review":
+                            needs_review += 1
+                        elif st == "needs_auth":
+                            needs_auth += 1
+                        elif st == "ignored":
+                            gr_synced_flag = 1
+                        elif st == "skipped":
+                            gr_synced_flag = 0
+                        else:
+                            errors += 1
 
-                if hc_enabled and not is_ignored and (eligible or pct >= 1.0) and not (existing_snap is None and is_old_finished):
+                if hc_enabled and not is_ignored and (eligible or pct >= 1.0) and (not is_old_finished or force_all):
                     try:
                         hc_res = await hardcover_service.sync_reading_event(
                             partial_md5=doc,

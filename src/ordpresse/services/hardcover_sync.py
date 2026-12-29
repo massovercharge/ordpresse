@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import logging
@@ -20,7 +21,9 @@ from ordpresse.services.discovery.enrichment import (
 )
 from ordpresse.services.discovery.store import (
     _author_tokens_match,
+    _extract_title_ordinals,
     _fold_text,
+    _has_distinct_subtitle,
     get_discovery_config,
 )
 
@@ -38,7 +41,9 @@ def _auth_header(token: str) -> str:
 
 def _norm_title_cmp(title: str) -> str:
     s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(title or ""))
-    s = re.sub(r"\s*:\s*.*$", "", s)
+    if ":" in s:
+        main, sub = s.split(":", 1)
+        s = f"{main.strip()} {sub.strip()}" if _has_distinct_subtitle(sub.strip()) else main.strip()
     return _fold_text(s)
 
 
@@ -52,6 +57,7 @@ def _match_in_user_library(
     target_core = _norm_title_cmp(title)
     if not target_core and not target_full:
         return None
+    target_ordinals = _extract_title_ordinals(title)
     target_author = (author or "").strip()
 
     best_score: tuple[float, int] = (0.0, 0)
@@ -70,6 +76,9 @@ def _match_in_user_library(
         best_t_sim = 0.0
         for ct in cand_titles:
             if not ct:
+                continue
+            cand_ordinals = _extract_title_ordinals(ct)
+            if (target_ordinals or cand_ordinals) and target_ordinals != cand_ordinals:
                 continue
             cf = _fold_text(ct)
             cc = _norm_title_cmp(ct)
@@ -282,6 +291,8 @@ async def mark_hardcover_book_read(
         if existing_ub is None:
             existing_ub = await _fetch_single_user_book(client, clean_tok, book_id_int)
 
+        was_already_read = bool(existing_ub and int(existing_ub.get("status_id") or 0) == 3)
+
         ub_obj: dict[str, Any] = {"status_id": 3}
         if rating is not None:
             ub_obj["rating"] = float(rating)
@@ -316,7 +327,12 @@ async def mark_hardcover_book_read(
                 return {"synced": False, "hardcover_id": str(book_id_int), "detail": str(mut_res["error"])[:200]}
             ub_id = int(mut_res.get("id") or 0)
 
+        date_error = ""
         if ub_id > 0 and (started_at or finished_at):
+            if not was_already_read:
+                refetched = await _fetch_single_user_book(client, clean_tok, book_id_int)
+                if refetched is not None:
+                    existing_ub = refetched
             read_obj: dict[str, Any] = {"progress": 100.0}
             if started_at:
                 read_obj["started_at"] = started_at
@@ -346,7 +362,8 @@ async def mark_hardcover_book_read(
                 r_data = await _gql_post(client, clean_tok, upd_r_q, {"id": int(open_read["id"]), "object": read_obj})
                 r_err = (r_data.get("update_user_book_read") or {}).get("error")
                 if r_err:
-                    logger.warning("Hardcover update_user_book_read fejl: %s", r_err)
+                    date_error = str(r_err)[:200]
+                    logger.warning("Hardcover update_user_book_read fejl: %s", date_error)
             else:
                 ins_r_q = """
                 mutation InsertReadDates($ubId: Int!, $read: DatesReadInput!) {
@@ -359,13 +376,15 @@ async def mark_hardcover_book_read(
                 r_data = await _gql_post(client, clean_tok, ins_r_q, {"ubId": ub_id, "read": read_obj})
                 r_err = (r_data.get("insert_user_book_read") or {}).get("error")
                 if r_err:
-                    logger.warning("Hardcover insert_user_book_read fejl: %s", r_err)
+                    date_error = str(r_err)[:200]
+                    logger.warning("Hardcover insert_user_book_read fejl: %s", date_error)
 
         return {
             "synced": True,
+            "date_synced": not bool(date_error),
             "hardcover_id": str(book_id_int),
             "user_book_id": ub_id,
-            "detail": "",
+            "detail": f"Markeret som læst, men læsedato kunne ikke gemmes på Hardcover: {date_error}" if date_error else "",
         }
     except Exception as exc:
         return {"synced": False, "hardcover_id": resolved_id, "detail": str(exc)[:200]}
@@ -385,6 +404,15 @@ class HardcoverProgressSyncService:
         self.transport = transport
         self._library_cache: Optional[list[dict[str, Any]]] = None
         self._library_cache_ts: float = 0.0
+        self._sync_lock: Optional[asyncio.Lock] = None
+        self._sync_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._sync_lock is None or self._sync_lock_loop is not loop:
+            self._sync_lock = asyncio.Lock()
+            self._sync_lock_loop = loop
+        return self._sync_lock
 
     @property
     def db(self) -> Database:
@@ -409,7 +437,7 @@ class HardcoverProgressSyncService:
 
     @staticmethod
     def _today_str() -> str:
-        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return datetime.now().astimezone().strftime("%Y-%m-%d")
 
     @staticmethod
     def _book_key(partial_md5: str, title: str, author: str) -> str:
@@ -463,7 +491,10 @@ class HardcoverProgressSyncService:
                 return False
             return True
         target_status = 3 if (finished or pct >= finish_thresh) else 2
-        if target_status != int(row.get("last_synced_status_id") or 0):
+        prev_status = int(row.get("last_synced_status_id") or 0)
+        if prev_status == 3 and target_status == 2:
+            return False
+        if target_status != prev_status:
             return True
         if target_status == 2 and abs(pct - float(row.get("last_synced_pct") or 0.0)) >= min_delta:
             return True
@@ -479,6 +510,36 @@ class HardcoverProgressSyncService:
         return items
 
     async def sync_reading_event(
+        self,
+        *,
+        partial_md5: str = "",
+        title: str = "",
+        author: str = "",
+        isbn: str = "",
+        percentage: float = 0.0,
+        session_seconds: int = 0,
+        is_close: bool = False,
+        finished: bool = False,
+        rating: Optional[int] = None,
+        force: bool = False,
+        event_date: Optional[str] = None,
+    ) -> dict[str, Any]:
+        async with self._get_lock():
+            return await self._sync_reading_event_locked(
+                partial_md5=partial_md5,
+                title=title,
+                author=author,
+                isbn=isbn,
+                percentage=percentage,
+                session_seconds=session_seconds,
+                is_close=is_close,
+                finished=finished,
+                rating=rating,
+                force=force,
+                event_date=event_date,
+            )
+
+    async def _sync_reading_event_locked(
         self,
         *,
         partial_md5: str = "",
@@ -578,6 +639,29 @@ class HardcoverProgressSyncService:
                 reads = (matched_ub or {}).get("user_book_reads") or []
                 open_read = next((r for r in reads if isinstance(r, dict) and not r.get("finished_at")), None)
                 remote_progress = float(open_read["progress"]) if (open_read and open_read.get("progress") is not None) else None
+
+                # Already finished remotely -> never downgrade to Currently Reading or duplicate read
+                if (
+                    matched_ub
+                    and int(matched_ub.get("status_id") or 0) == 3
+                    and target_status == 2
+                    and not force
+                ):
+                    total_pages = _extract_pages(matched_ub)
+                    self.db.upsert_hardcover_progress_sync({
+                        "book_key": book_key,
+                        "title": title,
+                        "author": author,
+                        "hardcover_book_id": str(book_id_int),
+                        "hardcover_user_book_id": str(matched_ub.get("id") or ""),
+                        "hardcover_edition_id": str(_extract_edition_id(matched_ub) or ""),
+                        "hardcover_pages": total_pages,
+                        "last_synced_status_id": 3,
+                        "last_synced_pct": 100.0,
+                        "last_synced_at": now_iso,
+                        "last_error": "",
+                    })
+                    return {"status": "synced", "action": "already_read", "hardcover_book_id": str(book_id_int)}
 
                 # Already finished remotely -> cache & skip (avoid duplicate read)
                 if (

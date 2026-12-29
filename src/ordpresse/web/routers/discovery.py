@@ -608,7 +608,7 @@ def _resolve_mark_read_dates(payload: CandidateMarkReadPayload, today_str: str) 
 
 @router.post("/candidates/{candidate_id}/mark-read")
 async def api_candidate_mark_read(candidate_id: int, payload: CandidateMarkReadPayload):
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_str = datetime.now().astimezone().strftime("%Y-%m-%d")
     dates = _resolve_mark_read_dates(payload, today_str)
 
     with Database() as db:
@@ -619,9 +619,11 @@ async def api_candidate_mark_read(candidate_id: int, payload: CandidateMarkReadP
         gr_cfg = db.get_goodreads_config()
 
     hc_token = str(disc_cfg.get("hardcover_api_token") or "").strip()
+    gr_enabled = bool(gr_cfg.get("enabled"))
     gr_cookie = str(gr_cfg.get("cookie_header") or "").strip()
 
     hc_ok = False
+    hc_date_ok = True
     hc_id = str(cand.get("hardcover_id") or "").strip()
     hc_detail = ""
     if hc_token:
@@ -638,6 +640,7 @@ async def api_candidate_mark_read(candidate_id: int, payload: CandidateMarkReadP
                 finished_at_precision=dates["hc_precision"],
             )
         hc_ok = bool(hc_res.get("synced"))
+        hc_date_ok = hc_res.get("date_synced") is not False
         if hc_ok:
             hardcover_sync_service.reset_cache()
         if hc_res.get("hardcover_id"):
@@ -647,7 +650,7 @@ async def api_candidate_mark_read(candidate_id: int, payload: CandidateMarkReadP
     gr_ok = False
     gr_id = str(cand.get("goodreads_id") or "").strip()
     gr_detail = ""
-    if gr_cookie:
+    if gr_enabled and gr_cookie:
         try:
             gr_res = await goodreads_service.mark_book_read(
                 goodreads_book_id=gr_id,
@@ -685,7 +688,15 @@ async def api_candidate_mark_read(candidate_id: int, payload: CandidateMarkReadP
             ).fetchone()
             if other is not None:
                 safe_gr = ""
-        sig_key = f"gr:{safe_gr}" if safe_gr else (f"hc:{hc_id}" if hc_id else f"norm:{norm_key}")
+        existing_sig = db.cache_conn.execute(
+            "SELECT signal_key FROM discovery_signals WHERE candidate_id = ? OR (normalized_key != '' AND normalized_key = ?) ORDER BY updated_at DESC LIMIT 1",
+            (int(cand["id"]), norm_key),
+        ).fetchone()
+        sig_key = (
+            str(existing_sig["signal_key"])
+            if existing_sig is not None
+            else (f"gr:{safe_gr}" if safe_gr else (f"hc:{hc_id}" if hc_id else f"norm:{norm_key}"))
+        )
         sig = upsert_signal(
             db,
             signal_key=sig_key,
@@ -699,7 +710,7 @@ async def api_candidate_mark_read(candidate_id: int, payload: CandidateMarkReadP
             signal_date=dates["signal_date"],
             candidate_id=cand["id"],
         )
-        # Keep external IDs and demote TBR entries out of the TBR pool
+        # Keep external IDs, demote TBR entries out of the TBR pool, and clear stale local WTR cache
         with db._write_lock:
             with db.cache_conn:
                 db.cache_conn.execute(
@@ -712,11 +723,27 @@ async def api_candidate_mark_read(candidate_id: int, payload: CandidateMarkReadP
                     """,
                     (hc_id, hc_id, safe_gr, int(cand["id"])),
                 )
+                if safe_gr:
+                    db.cache_conn.execute(
+                        "DELETE FROM goodreads_want_to_read WHERE goodreads_book_id = ?",
+                        (safe_gr,),
+                    )
+                if norm_key:
+                    db.cache_conn.execute(
+                        "DELETE FROM goodreads_want_to_read WHERE norm_key = ?",
+                        (norm_key,),
+                    )
         delete_recommendation_for_candidate(db, "for_you", int(cand["id"]))
         delete_recommendation_for_candidate(db, "tbr", int(cand["id"]))
         queued_job = _enqueue_taste_update_if_stale(db) if payload.rating is not None else None
 
     remote_synced = hc_ok or gr_ok
+    warnings_list: list[str] = []
+    if hc_ok and not hc_date_ok and hc_detail:
+        warnings_list.append(hc_detail)
+    if gr_ok and gr_detail:
+        warnings_list.append(gr_detail)
+
     if hc_ok and gr_ok:
         detail = "Markeret som læst på både Hardcover og Goodreads!"
     elif hc_ok:
@@ -725,6 +752,9 @@ async def api_candidate_mark_read(candidate_id: int, payload: CandidateMarkReadP
         detail = "Markeret som læst på Goodreads!"
     else:
         detail = hc_detail or gr_detail or "Markeret som læst lokalt i Ordpresse."
+
+    if warnings_list:
+        detail = f"{detail} ({' · '.join(warnings_list)})"
 
     return {
         "status": "synced" if remote_synced else "local_only",
@@ -736,6 +766,7 @@ async def api_candidate_mark_read(candidate_id: int, payload: CandidateMarkReadP
         "signal": sig,
         "signal_date": dates["signal_date"],
         "taste_queued": queued_job is not None,
+        "has_warning": bool(warnings_list),
         "job": queued_job,
         "detail": detail,
     }

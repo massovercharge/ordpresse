@@ -422,3 +422,380 @@ def test_goodreads_mark_book_read_supports_partial_dates(tmp_path):
     assert GoodreadsSyncService._split_ymd("2021-06") == ("2021", "6", "")
     assert GoodreadsSyncService._split_ymd("2019") == ("2019", "", "")
     assert GoodreadsSyncService._split_ymd("") is None
+
+
+def test_review_fixes_sequel_matching_no_downgrade_refetch_date_error_and_dedup(tmp_path, monkeypatch):
+    """Regression tests for H1, H2, H3, H4, M1, M3, M4 from adversarial review of 7c2a9b4."""
+    # M1: _match_in_user_library rejects sequel / distinct-subtitle mismatches
+    lib = [
+        {
+            "id": 1,
+            "status_id": 2,
+            "edition": {"id": 11, "title": "Mistborn 1", "pages": 500},
+            "book": {"id": 21, "title": "Mistborn 1", "pages": 500, "cached_contributors": [{"author": {"name": "Brandon Sanderson"}}]},
+        },
+        {
+            "id": 2,
+            "status_id": 3,
+            "edition": {"id": 12, "title": "Dune", "pages": 600},
+            "book": {"id": 22, "title": "Dune", "pages": 600, "cached_contributors": [{"author": {"name": "Frank Herbert"}}]},
+            "user_book_reads": [{"id": 32, "started_at": "2024-01-01", "finished_at": "2024-01-20", "progress": 100.0}],
+        },
+    ]
+    assert _match_in_user_library(lib, "Mistborn 2", "Brandon Sanderson") is None
+    assert _match_in_user_library(lib, "Dune: Messiah", "Frank Herbert") is None
+    assert _match_in_user_library(lib, "Mistborn 1", "Brandon Sanderson") is not None
+
+    # H1: already-finished Hardcover book (status_id=3) is NEVER downgraded to status_id=2 by low-progress duplicate file
+    db = Database()
+    save_discovery_config(db, hardcover_api_token="hc_tok_rev")
+    db.save_goodreads_config(enabled=False, start_threshold_pct=10.0, finish_threshold_pct=98.0, min_progress_delta=5.0)
+    mutations: list[tuple[str, dict]] = []
+
+    def hc_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        q = body.get("query") or ""
+        v = body.get("variables") or {}
+        if "MeUserBooksForSync" in q:
+            return httpx.Response(200, json={"data": {"me": [{"user_books": [lib[1]]}]}})
+        if "UpdateHardcoverUserBook" in q or "UpdateHardcoverReadProgress" in q or "InsertHardcoverReadProgress" in q:
+            mutations.append((q, v))
+            return httpx.Response(200, json={"data": {}})
+        return httpx.Response(200, json={"data": {}})
+
+    hc_svc = HardcoverProgressSyncService(db=db, transport=httpx.MockTransport(hc_handler))
+    res_dup = asyncio.run(
+        hc_svc.sync_reading_event(
+            partial_md5="dup15",
+            title="Dune",
+            author="Frank Herbert",
+            percentage=15.0,
+            finished=False,
+        )
+    )
+    assert res_dup["status"] == "synced" and res_dup["action"] == "already_read"
+    assert mutations == []
+    assert hc_svc.needs_sync(partial_md5="dup15", title="Dune", author="Frank Herbert", percentage=25.0, finished=False) is False
+
+    # H4: upsert_hardcover_progress_sync reuses existing book_key matched by normalized_key (no split rows)
+    db.upsert_hardcover_progress_sync({
+        "book_key": "empty_or_other_md5",
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "last_synced_status_id": 3,
+        "last_synced_pct": 100.0,
+        "last_synced_at": "2026-12-29T10:00:00+00:00",
+    })
+    rows = db.cache_conn.execute(
+        "SELECT book_key FROM hardcover_progress_sync WHERE title = 'Dune'"
+    ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["book_key"] == "dup15"
+
+    # H2: mark_hardcover_book_read re-fetches after insert_user_book and surfaces read-date errors
+    h2_ops: list[tuple[str, dict]] = []
+
+    def h2_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        q = body.get("query") or ""
+        v = body.get("variables") or {}
+        if "InsertHardcoverBookRead" in q:
+            h2_ops.append(("insert_ub", v))
+            return httpx.Response(200, json={"data": {"insert_user_book": {"id": 7777, "error": None}}})
+        if "MeUserBookById" in q:
+            if not h2_ops:
+                return httpx.Response(200, json={"data": {"me": [{"user_books": []}]}})
+            # Simulate Hardcover auto-creating an open user_book_read after insert_user_book
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "me": [{
+                            "user_books": [{
+                                "id": 7777,
+                                "status_id": 3,
+                                "edition_id": 88,
+                                "book": {"id": 888, "pages": 250, "default_physical_edition": {"id": 88, "pages": 250}},
+                                "user_book_reads": [{"id": 9999, "started_at": None, "finished_at": None, "edition_id": 88}],
+                            }]
+                        }]
+                    }
+                },
+            )
+        if "UpdateReadDates" in q:
+            h2_ops.append(("update_read", v))
+            return httpx.Response(200, json={"data": {"update_user_book_read": {"id": None, "error": "Invalid date format"}}})
+        if "InsertReadDates" in q:
+            h2_ops.append(("insert_read", v))
+            return httpx.Response(200, json={"data": {"insert_user_book_read": {"id": 1, "error": None}}})
+        return httpx.Response(200, json={"data": {}})
+
+    async def _run_h2():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(h2_handler)) as c:
+            return await mark_hardcover_book_read(c, "hc_tok_rev", hardcover_id="888", rating=4.0, finished_at="2025-05-01")
+
+    h2_res = asyncio.run(_run_h2())
+    assert h2_res["synced"] is True
+    assert h2_res["date_synced"] is False
+    assert "Invalid date format" in h2_res["detail"]
+    # Must update the auto-created open read (9999), NOT insert a duplicate read!
+    assert [o[0] for o in h2_ops] == ["insert_ub", "update_read"]
+    assert h2_ops[1][1]["object"]["edition_id"] == 88
+    assert h2_ops[1][1]["object"]["progress_pages"] == 250
+
+    # H3: CrossPoint old finished book (>7d) is NOT pushed to Hardcover on a second poll even when changed=True
+    old_ts = int(time.time()) - (10 * 86400)
+    db.upsert_crosspoint_snapshot({
+        "document": "oldfin1",
+        "title": "Old Finished Book",
+        "authors": "Old Author",
+        "percentage": 100.0,
+        "status": "finished",
+        "device": "CrossPoint",
+        "remote_timestamp": old_ts,
+        "synced_to_goodreads": 0,
+    })
+    hc_called: list[str] = []
+
+    class FakeHcSvc:
+        def needs_sync(self, **kwargs):
+            return True
+
+        async def sync_reading_event(self, **kwargs):
+            hc_called.append(kwargs.get("title", ""))
+            return {"status": "synced", "action": "finished"}
+
+    cp_svc = CrossPointSyncService(
+        db=db,
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                json={"items": [{"document": "oldfin1", "title": "Old Finished Book", "authors": "Old Author", "percentage": 100.0, "status": "finished", "timestamp": old_ts + 5}]},
+            )
+        ),
+    )
+    asyncio.run(cp_svc.poll_and_sync(GoodreadsSyncService(db=db), hardcover_service=FakeHcSvc()))
+    assert hc_called == []
+
+    # M3 & M4: mark-read updates existing dismissed signal in place AND skips Goodreads when enabled=0
+    db.save_goodreads_config(enabled=False, cookie_header="session_id=still_here", user_id="42", session_valid=1)
+    c_upd = upsert_book_candidate(db, {"hardcover_id": "303", "goodreads_id": "404", "title": "Reclaimed Book", "author": "Auth R", "language": "en", "source": "cf"})
+    token = create_session_token(db)
+    gr_called = {"n": 0}
+
+    async def fake_gr(**kwargs):
+        gr_called["n"] += 1
+        return {"status": "synced", "remote_synced": True, "goodreads_book_id": "404", "detail": ""}
+
+    async def fake_hc_ok(client, tok, **kwargs):
+        return {"synced": True, "date_synced": True, "hardcover_id": "303", "detail": ""}
+
+    import ordpresse.web.routers.discovery as disc_router
+
+    monkeypatch.setattr(disc_router, "mark_hardcover_book_read", fake_hc_ok)
+    monkeypatch.setattr(disc_router.goodreads_service, "mark_book_read", fake_gr)
+
+    client = TestClient(app)
+    client.cookies.set("ordpresse_session", token)
+    # First dismiss it -> creates norm:... or gr:404 dismissed signal
+    assert client.post(f"/api/discovery/candidates/{c_upd['id']}/dismiss").status_code == 200
+    # Then mark it read with 5 stars -> must update existing signal row in place, and skip Goodreads (enabled=False)!
+    r_mr = client.post(f"/api/discovery/candidates/{c_upd['id']}/mark-read", json={"rating": 5, "date_mode": "unknown"})
+    assert r_mr.status_code == 200
+    assert r_mr.json()["goodreads_synced"] is False
+    assert gr_called["n"] == 0
+    reclaimed_sigs = [s for s in list_signals(db, limit=50) if s["title"] == "Reclaimed Book"]
+    assert len(reclaimed_sigs) == 1
+    assert reclaimed_sigs[0]["signal_type"] == "favorite"
+
+
+def test_round2_fixes_backoff_isolation_lock_refetch_wtr_cleanup_and_warning_flag(monkeypatch):
+    """Regression tests for Round 2 M1, M2, M3a, and M3b."""
+    db = Database()
+
+    # M1: Goodreads backoff must NOT skip Hardcover sync when Hardcover needs sync
+    save_discovery_config(db, hardcover_api_token="hc_tok_r2")
+    db.save_goodreads_config(
+        enabled=True,
+        start_threshold_pct=10.0,
+        finish_threshold_pct=98.0,
+        min_progress_delta=5.0,
+        crosspoint_enabled=True,
+        crosspoint_username="u",
+        crosspoint_auth_key="k",
+    )
+    now_ts = int(time.time())
+    db.upsert_crosspoint_snapshot({
+        "document": "backoff_doc_1",
+        "title": "Backoff Book",
+        "authors": "Backoff Author",
+        "percentage": 42.0,
+        "status": "reading",
+        "device": "CrossPoint",
+        "remote_timestamp": now_ts - 60,
+        "synced_to_goodreads": 0,
+    })
+    db.enqueue_goodreads_sync(
+        "backoff_doc_1",
+        "sync_progress",
+        {"percentage": 42.0},
+        status="needs_auth",
+        last_error="expired",
+    )
+
+    gr_called = {"n": 0}
+    hc_called: list[dict] = []
+
+    class FakeGrSvc:
+        def is_book_in_want_to_read_cache(self, **kwargs):
+            return False
+
+        async def sync_reading_event(self, **kwargs):
+            gr_called["n"] += 1
+            return {"status": "needs_auth"}
+
+    class FakeHcSvc:
+        def needs_sync(self, **kwargs):
+            return True
+
+        async def sync_reading_event(self, **kwargs):
+            hc_called.append(kwargs)
+            return {"status": "synced", "action": "progress"}
+
+    cp_svc = CrossPointSyncService(
+        db=db,
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                json={
+                    "items": [{
+                        "document": "backoff_doc_1",
+                        "title": "Backoff Book",
+                        "authors": "Backoff Author",
+                        "percentage": 42.0,
+                        "status": "reading",
+                        "timestamp": now_ts - 60,
+                    }]
+                },
+            )
+        ),
+    )
+    poll_res = asyncio.run(cp_svc.poll_and_sync(FakeGrSvc(), hardcover_service=FakeHcSvc()))
+    assert gr_called["n"] == 0
+    assert len(hc_called) == 1
+    assert poll_res["synced_to_hardcover"] == 1
+    assert db.get_crosspoint_snapshot("backoff_doc_1")["synced_to_goodreads"] == 0
+
+    # M2: reset_cache() must NOT drop _sync_lock on the same running event loop
+    lock_svc = HardcoverProgressSyncService(db=db)
+
+    async def _check_lock():
+        lock_before = lock_svc._get_lock()
+        lock_svc.reset_cache()
+        lock_after = lock_svc._get_lock()
+        assert lock_after is lock_before
+
+    asyncio.run(_check_lock())
+
+    # M3a: mark_hardcover_book_read updating status_id=1 (WTR) -> 3 re-fetches and updates auto-created open read
+    m3a_ops: list[tuple[str, dict]] = []
+
+    def m3a_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        q = body.get("query") or ""
+        v = body.get("variables") or {}
+        if "MeUserBookById" in q:
+            if not m3a_ops:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "me": [{
+                                "user_books": [{
+                                    "id": 4444,
+                                    "status_id": 1,
+                                    "edition_id": 55,
+                                    "book": {"id": 999, "pages": 300, "default_physical_edition": {"id": 55, "pages": 300}},
+                                    "user_book_reads": [],
+                                }]
+                            }]
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "me": [{
+                            "user_books": [{
+                                "id": 4444,
+                                "status_id": 3,
+                                "edition_id": 55,
+                                "book": {"id": 999, "pages": 300, "default_physical_edition": {"id": 55, "pages": 300}},
+                                "user_book_reads": [{"id": 5555, "started_at": None, "finished_at": None, "edition_id": 55}],
+                            }]
+                        }]
+                    }
+                },
+            )
+        if "UpdateHardcoverBookRead" in q:
+            m3a_ops.append(("update_ub", v))
+            return httpx.Response(200, json={"data": {"update_user_book": {"id": 4444, "error": None}}})
+        if "UpdateReadDates" in q:
+            m3a_ops.append(("update_read", v))
+            return httpx.Response(200, json={"data": {"update_user_book_read": {"id": 5555, "error": None}}})
+        if "InsertReadDates" in q:
+            m3a_ops.append(("insert_read", v))
+            return httpx.Response(200, json={"data": {"insert_user_book_read": {"id": 6666, "error": None}}})
+        return httpx.Response(200, json={"data": {}})
+
+    async def _run_m3a():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(m3a_handler)) as c:
+            return await mark_hardcover_book_read(c, "hc_tok_r2", hardcover_id="999", rating=5.0, finished_at="2026-12-29")
+
+    m3a_res = asyncio.run(_run_m3a())
+    assert m3a_res["synced"] is True
+    assert m3a_res["date_synced"] is True
+    assert [op[0] for op in m3a_ops] == ["update_ub", "update_read"]
+    assert m3a_ops[1][1]["id"] == 5555
+    assert m3a_ops[1][1]["object"]["progress_pages"] == 300
+
+    # M3b: mark-read with Goodreads disabled still removes matching row from goodreads_want_to_read and exposes has_warning
+    db.save_goodreads_config(enabled=False, cookie_header="")
+    wtr_cand = upsert_book_candidate(db, {"hardcover_id": "505", "goodreads_id": "606", "title": "Stale WTR Book", "author": "Auth W", "language": "en", "source": "tbr"})
+    wtr_norm = db.normalize_book_key("Stale WTR Book", "Auth W")
+    with db._write_lock:
+        with db.cache_conn:
+            db.cache_conn.execute(
+                """
+                INSERT INTO goodreads_want_to_read (
+                    goodreads_book_id, work_id, title, author, norm_key, isbn13, isbn10,
+                    num_pages, pub_year, edition_format, cover_url, ratings_count, review_id, fetched_at
+                ) VALUES ('606', '', 'Stale WTR Book', 'Auth W', ?, '', '', 200, '2020', '', '', 0, '', ?)
+                """,
+                (wtr_norm, now_ts),
+            )
+    token = create_session_token(db)
+
+    async def fake_hc_warn(client, tok, **kwargs):
+        return {"synced": True, "date_synced": False, "hardcover_id": "505", "detail": "dato-fejl"}
+
+    import ordpresse.web.routers.discovery as disc_router
+
+    monkeypatch.setattr(disc_router, "mark_hardcover_book_read", fake_hc_warn)
+    client = TestClient(app)
+    client.cookies.set("ordpresse_session", token)
+    r_wtr = client.post(
+        f"/api/discovery/candidates/{wtr_cand['id']}/mark-read",
+        json={"rating": 4, "date_mode": "today"},
+    )
+    assert r_wtr.status_code == 200
+    body_wtr = r_wtr.json()
+    assert body_wtr["remote_synced"] is True
+    assert body_wtr["has_warning"] is True
+    assert "dato-fejl" in body_wtr["detail"]
+    leftover = db.cache_conn.execute(
+        "SELECT 1 FROM goodreads_want_to_read WHERE goodreads_book_id = '606' OR norm_key = ?",
+        (wtr_norm,),
+    ).fetchall()
+    assert leftover == []

@@ -567,6 +567,26 @@
         if (hintEl) hintEl.classList.toggle('hidden', state.markReadDateMode !== 'unknown');
     }
 
+    function _setMarkReadStatus(msg, tone = 'muted') {
+        const stEl = document.getElementById('mark-read-status');
+        if (!stEl) return;
+        const tones = {
+            muted: 'text-[11px] text-[#9E978D]',
+            warn: 'text-[11px] text-[#D4A359]',
+            err: 'text-[11px] text-red-400',
+        };
+        stEl.className = tones[tone] || tones.muted;
+        stEl.textContent = msg || '';
+    }
+
+    function _localTodayIso() {
+        try {
+            const formatted = new Date().toLocaleDateString('sv-SE');
+            if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) return formatted;
+        } catch (_) {}
+        return new Date().toISOString().slice(0, 10);
+    }
+
     function _openMarkReadModal(cid, title, author) {
         const modal = document.getElementById('discovery-mark-read-modal');
         if (!modal) return;
@@ -581,11 +601,10 @@
         const monthEl = document.getElementById('mark-read-month');
         if (monthEl) monthEl.value = '';
         const finEl = document.getElementById('mark-read-finished-at');
-        if (finEl) finEl.value = new Date().toISOString().slice(0, 10);
+        if (finEl) finEl.value = _localTodayIso();
         const startEl = document.getElementById('mark-read-started-at');
         if (startEl) startEl.value = '';
-        const stEl = document.getElementById('mark-read-status');
-        if (stEl) stEl.textContent = '';
+        _setMarkReadStatus('', 'muted');
         _syncMarkReadModalStyles();
         modal.classList.remove('hidden');
     }
@@ -1501,6 +1520,17 @@
         if (calCancel) calCancel.addEventListener('click', closeCal);
 
         // Mark-read modal wiring
+        const mrModal = document.getElementById('discovery-mark-read-modal');
+        if (mrModal) {
+            mrModal.addEventListener('click', (e) => {
+                if (e.target === mrModal) _closeMarkReadModal();
+            });
+        }
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && mrModal && !mrModal.classList.contains('hidden')) {
+                _closeMarkReadModal();
+            }
+        });
         const mrClose = document.getElementById('mark-read-close-btn');
         if (mrClose) mrClose.addEventListener('click', _closeMarkReadModal);
         const mrCancel = document.getElementById('mark-read-cancel-btn');
@@ -1515,8 +1545,7 @@
         document.querySelectorAll('.mark-read-date-btn').forEach(btn => {
             btn.addEventListener('click', () => {
                 state.markReadDateMode = btn.getAttribute('data-read-date-mode') || 'unknown';
-                const stEl = document.getElementById('mark-read-status');
-                if (stEl) stEl.textContent = '';
+                _setMarkReadStatus('', 'muted');
                 _syncMarkReadModalStyles();
             });
         });
@@ -1524,7 +1553,6 @@
         if (mrForm) mrForm.addEventListener('submit', async (e) => {
             e.preventDefault();
             const cid = (document.getElementById('mark-read-candidate-id') || {}).value;
-            const statusEl = document.getElementById('mark-read-status');
             const submitBtn = document.getElementById('mark-read-submit-btn');
             if (!cid) return;
 
@@ -1535,7 +1563,7 @@
                 const yr = Number((document.getElementById('mark-read-year') || {}).value || 0);
                 const mo = (document.getElementById('mark-read-month') || {}).value || '';
                 if (!yr || yr < 1900 || yr > 2100) {
-                    if (statusEl) statusEl.textContent = 'Angiv et gyldigt årstal (1900–2100).';
+                    _setMarkReadStatus('Angiv et gyldigt årstal (1900–2100).', 'warn');
                     return;
                 }
                 payload.year = yr;
@@ -1549,11 +1577,11 @@
                 const fin = ((document.getElementById('mark-read-finished-at') || {}).value || '').trim();
                 const start = ((document.getElementById('mark-read-started-at') || {}).value || '').trim();
                 if (!fin) {
-                    if (statusEl) statusEl.textContent = 'Vælg en slutdato.';
+                    _setMarkReadStatus('Vælg en slutdato.', 'warn');
                     return;
                 }
                 if (start && start > fin) {
-                    if (statusEl) statusEl.textContent = 'Startdato må ikke være efter slutdato.';
+                    _setMarkReadStatus('Startdato må ikke være efter slutdato.', 'warn');
                     return;
                 }
                 payload.finished_at = fin;
@@ -1570,7 +1598,7 @@
                 submitBtn.disabled = true;
                 submitBtn.textContent = 'Gemmer...';
             }
-            if (statusEl) statusEl.textContent = 'Registrerer bog som læst...';
+            _setMarkReadStatus('Registrerer bog som læst...', 'muted');
             try {
                 const r = await fetch(`/api/discovery/candidates/${cid}/mark-read`, {
                     method: 'POST',
@@ -1582,13 +1610,14 @@
                 _closeMarkReadModal();
                 _removeCandidateCard(cid);
                 const msg = data.detail || 'Markeret som læst!';
-                _setBanner(data.taste_queued ? `${msg} Opdaterer smagsprofil...` : msg, data.remote_synced ? 'ok' : 'warn');
+                _setBanner(data.taste_queued ? `${msg} Opdaterer smagsprofil...` : msg, (data.remote_synced && !data.has_warning) ? 'ok' : 'warn');
+                await loadDiscoveryTasteSection();
                 if (data.taste_queued && data.job) {
                     if (typeof pollBookJobs === 'function') pollBookJobs();
                     _pollUntilDiscoveryDone(data.job.id);
                 }
             } catch (err) {
-                if (statusEl) statusEl.textContent = `Fejl: ${err.message}`;
+                _setMarkReadStatus(`Fejl: ${err.message}`, 'err');
             } finally {
                 if (submitBtn) {
                     submitBtn.disabled = false;
