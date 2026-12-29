@@ -30,9 +30,9 @@
             </div>
 
             <!-- Single Clean Filter Row -->
-            <div class="flex flex-wrap items-center gap-2">
+            <div class="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
                 <select id="book-search-category"
-                    class="px-3 py-1.5 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#9C89C4]">
+                    class="w-full sm:w-auto min-w-0 px-3 py-2 sm:py-1.5 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#9C89C4]">
                     <option value="all_books" selected>Alle bøger</option>
                     <option value="fiction">Skønlitteratur</option>
                     <option value="nonfiction">Faglitteratur</option>
@@ -41,7 +41,7 @@
                     <option value="article">Videnskabelige artikler</option>
                 </select>
                 <select id="book-search-language"
-                    class="px-3 py-1.5 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#9C89C4]">
+                    class="w-full sm:w-auto min-w-0 px-3 py-2 sm:py-1.5 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#9C89C4]">
                     <option value="all" selected>Alle sprog</option>
                     <option value="danish">Dansk</option>
                     <option value="english">Engelsk</option>
@@ -58,7 +58,7 @@
                 </select>
                 <select id="book-search-format"
                     data-tip="Filtrér søgeresultater efter filformat."
-                    class="px-3 py-1.5 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#9C89C4]">
+                    class="w-full sm:w-auto min-w-0 px-3 py-2 sm:py-1.5 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#9C89C4]">
                     <option value="all" selected>Alle formater</option>
                     <option value="epub">EPUB</option>
                     <option value="pdf">PDF</option>
@@ -70,7 +70,7 @@
                 </select>
                 <select id="book-search-source"
                     data-tip="Vælg hvilke bogkilder der søges i."
-                    class="px-3 py-1.5 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#9C89C4]">
+                    class="w-full sm:w-auto min-w-0 px-3 py-2 sm:py-1.5 bg-[#1A1815] border border-[#2C2823] rounded-lg text-xs text-[#EFECE6] focus:outline-none focus:border-[#9C89C4]">
                     <option value="all" selected>Alle kilder</option>
                     <option value="libgen">LibGen</option>
                     <option value="welib">WeLib</option>
@@ -79,7 +79,7 @@
                     <option value="annas">Anna's Archive</option>
                 </select>
                 <button type="button" id="book-search-reset-filters-btn"
-                    class="hidden px-2.5 py-1.5 bg-[#221F1B] border border-[#9C89C4]/40 text-[#C4B5E0] rounded-lg text-[11px] font-medium cursor-pointer whitespace-nowrap tap-feedback">
+                    class="hidden col-span-2 sm:col-span-1 min-h-[36px] px-2.5 py-1.5 bg-[#221F1B] border border-[#9C89C4]/40 text-[#C4B5E0] rounded-lg text-[11px] font-medium cursor-pointer whitespace-nowrap tap-feedback">
                     Nulstil filtre
                 </button>
             </div>
@@ -89,13 +89,13 @@
                 <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
                     <span class="text-[#7D766D] mr-0.5">Hurtigsøg:</span>
                     <button type="button" onclick="runBookSearch('Astrid Lindgren')"
-                        class="px-2 py-0.5 bg-[#1A1815] border border-[#2C2823] text-[#C4B5E0] rounded-md cursor-pointer tap-feedback">Astrid Lindgren</button>
+                        class="px-2.5 py-1.5 min-h-[34px] bg-[#1A1815] border border-[#2C2823] text-[#C4B5E0] rounded-md cursor-pointer tap-feedback">Astrid Lindgren</button>
                     <button type="button" onclick="runBookSearch('Sebastian Klein')"
-                        class="px-2 py-0.5 bg-[#1A1815] border border-[#2C2823] text-[#C4B5E0] rounded-md cursor-pointer tap-feedback">Sebastian Klein</button>
+                        class="px-2.5 py-1.5 min-h-[34px] bg-[#1A1815] border border-[#2C2823] text-[#C4B5E0] rounded-md cursor-pointer tap-feedback">Sebastian Klein</button>
                     <button type="button" onclick="runBookSearch('Vilhelm Moberg')"
-                        class="px-2 py-0.5 bg-[#1A1815] border border-[#2C2823] text-[#C4B5E0] rounded-md cursor-pointer tap-feedback">Vilhelm Moberg</button>
+                        class="px-2.5 py-1.5 min-h-[34px] bg-[#1A1815] border border-[#2C2823] text-[#C4B5E0] rounded-md cursor-pointer tap-feedback">Vilhelm Moberg</button>
                     <button type="button" onclick="runBookSearch('Ken Follett')"
-                        class="px-2 py-0.5 bg-[#1A1815] border border-[#2C2823] text-[#C4B5E0] rounded-md cursor-pointer tap-feedback">Ken Follett</button>
+                        class="px-2.5 py-1.5 min-h-[34px] bg-[#1A1815] border border-[#2C2823] text-[#C4B5E0] rounded-md cursor-pointer tap-feedback">Ken Follett</button>
                 </div>
                 <div id="book-search-mirror-status" class="flex flex-wrap items-center gap-1.5 text-[10px] text-[#9E978D]"></div>
             </div>

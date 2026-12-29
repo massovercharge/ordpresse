@@ -45,6 +45,22 @@ async function loadAdminStats() {
     }
 }
 
+function _extractAdminError(data, fallback) {
+    if (!data || typeof data !== 'object') return fallback;
+    if (typeof data.detail === 'string' && data.detail.trim()) return data.detail;
+    if (Array.isArray(data.detail) && data.detail.length > 0) {
+        const parts = data.detail.map(item => {
+            if (typeof item === 'string') return item;
+            if (item && typeof item.msg === 'string') {
+                return item.msg.replace(/^Value error,\s*/i, '');
+            }
+            return '';
+        }).filter(Boolean);
+        if (parts.length > 0) return parts.join(' · ');
+    }
+    return fallback;
+}
+
 function initAdmin() {
     const changePwdModal = document.getElementById('change-pwd-modal');
     const changePwdForm = document.getElementById('change-pwd-form');
@@ -63,6 +79,14 @@ function initAdmin() {
             const confPwd = document.getElementById('confirm-pwd-input').value;
             const feedback = document.getElementById('change-pwd-feedback');
             const submitBtn = document.getElementById('save-change-pwd-btn');
+
+            if (newPwd.length < 8) {
+                if (feedback) {
+                    feedback.className = 'text-xs p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 block';
+                    feedback.textContent = 'Den nye adgangskode skal være på mindst 8 tegn.';
+                }
+                return;
+            }
 
             if (newPwd !== confPwd) {
                 if (feedback) {
@@ -88,9 +112,9 @@ function initAdmin() {
                     })
                 });
 
-                const data = await res.json();
+                const data = await res.json().catch(() => ({}));
                 if (!res.ok) {
-                    throw new Error(data.detail || 'Kunne ikke skifte adgangskode.');
+                    throw new Error(_extractAdminError(data, `Kunne ikke skifte adgangskode (HTTP ${res.status}).`));
                 }
 
                 if (feedback) {

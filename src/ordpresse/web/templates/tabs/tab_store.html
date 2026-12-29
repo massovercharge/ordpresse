@@ -1,5 +1,5 @@
 <!-- Settings Sub-panel: KOReader Plugins & Spejlstatus (formerly "Butik") -->
-<div id="plugin-store-section" class="surface-card rounded-2xl p-5 sm:p-6 space-y-6">
+<div id="plugin-store-section" class="surface-card rounded-2xl p-3.5 sm:p-6 space-y-6">
     <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-[#2C2823] pb-3.5 gap-3">
         <div>
             <h2 class="text-base font-semibold text-[#EFECE6]">KOReader plugins &amp; spejlstatus</h2>
@@ -8,7 +8,7 @@
             </p>
         </div>
         <a href="/api/v1/store/download/annas-fetch"
-            class="px-3.5 py-2 domain-pill-active border rounded-xl text-xs font-medium cursor-pointer tap-feedback shrink-0">
+            class="w-full sm:w-auto text-center min-h-[38px] inline-flex items-center justify-center px-3.5 py-2 domain-pill-active border rounded-xl text-xs font-medium cursor-pointer tap-feedback shrink-0">
             ⬇ Hent Anna Fetch (.zip)
         </a>
     </div>
@@ -16,7 +16,7 @@
     <div class="divide-y divide-[#2C2823] border-y border-[#2C2823]">
         {% for plugin in store_catalog %}
         <div class="py-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div class="space-y-1 max-w-2xl">
+            <div class="space-y-1 max-w-2xl min-w-0">
                 <div class="flex flex-wrap items-center gap-2">
                     <h3 class="text-sm font-semibold text-[#EFECE6]">{{ plugin.name }}</h3>
                     <span class="text-[11px] bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] px-2 py-0.5 rounded-full font-mono">v{{ plugin.version }}</span>
@@ -25,14 +25,14 @@
                 <p class="text-xs text-[#CFC9BF] leading-relaxed">{{ plugin.description }}</p>
                 <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#7D766D]">
                     <span>Af {{ plugin.author }}</span>
-                    <span>Mål: <code class="font-mono text-[#9E978D]">{{ plugin.target_dir or "plugins" }}/{{ plugin.koplugin_name }}</code></span>
+                    <span>Mål: <code class="font-mono text-[#9E978D] break-all">{{ plugin.target_dir or "plugins" }}/{{ plugin.koplugin_name }}</code></span>
                     {% if plugin.install_note %}
                     <span class="text-[#8DC3A5]">✓ {{ plugin.install_note }}</span>
                     {% endif %}
                 </div>
             </div>
             <a href="/api/v1/store/download/{{ plugin.id }}"
-                class="px-3 py-1.5 bg-[#221F1B] border border-[#2C2823] text-[#EFECE6] rounded-lg text-xs font-medium cursor-pointer tap-feedback self-start md:self-center shrink-0">
+                class="min-h-[36px] inline-flex items-center justify-center px-3 py-1.5 bg-[#221F1B] border border-[#2C2823] text-[#EFECE6] rounded-lg text-xs font-medium cursor-pointer tap-feedback self-start md:self-center shrink-0">
                 Hent v{{ plugin.version }}
             </a>
         </div>

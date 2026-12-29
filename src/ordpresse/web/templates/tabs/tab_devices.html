@@ -1,5 +1,5 @@
 <!-- Settings Sub-panel: Enheder & Nøgler (reuses all IDs expected by devices.js) -->
-<div id="koreader-plugin-section" class="surface-card rounded-2xl p-5 sm:p-6 space-y-6">
+<div id="koreader-plugin-section" class="surface-card rounded-2xl p-3.5 sm:p-6 space-y-6">
     <div class="flex flex-col sm:flex-row sm:items-center justify-between border-b border-[#2C2823] pb-3.5 gap-3">
         <div>
             <h2 class="text-base font-semibold text-[#EFECE6] flex flex-wrap items-center gap-2">
@@ -14,7 +14,7 @@
         </div>
     </div>
 
-    <form id="provision-form" class="space-y-4 hairline-box p-4 sm:p-5 rounded-xl">
+    <form id="provision-form" class="space-y-4 hairline-box p-3.5 sm:p-5 rounded-xl">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
                 <label for="device-name-input" class="block text-xs font-medium text-[#CFC9BF] mb-1">Enhedsnavn</label>
@@ -58,8 +58,8 @@
             </button>
         </div>
         <div class="overflow-x-auto border-y border-[#2C2823] bg-[#161411]">
-            <table class="w-full text-left text-xs border-collapse">
-                <thead class="border-b border-[#2C2823] text-[#9E978D] text-[11px] font-medium">
+            <table class="block sm:table w-full text-left text-xs border-collapse">
+                <thead class="hidden sm:table-header-group border-b border-[#2C2823] text-[#9E978D] text-[11px] font-medium">
                     <tr>
                         <th class="py-2.5 px-3">Enhed</th>
                         <th class="py-2.5 px-3">Nøgle-ID</th>
@@ -69,9 +69,9 @@
                         <th class="py-2.5 px-3 text-right">Handling</th>
                     </tr>
                 </thead>
-                <tbody id="api-keys-tbody" class="divide-y divide-[#2C2823] text-[#DFDAD0]">
-                    <tr>
-                        <td colspan="6" class="py-6 text-center text-[#7D766D] italic">Henter enhedsnøgler...</td>
+                <tbody id="api-keys-tbody" class="block sm:table-row-group divide-y divide-[#2C2823] text-[#DFDAD0]">
+                    <tr class="block sm:table-row">
+                        <td colspan="6" class="block sm:table-cell py-6 text-center text-[#7D766D] italic">Henter enhedsnøgler...</td>
                     </tr>
                 </tbody>
             </table>

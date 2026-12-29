@@ -377,12 +377,12 @@ window.renderBookSearchResults = function () {
         const inArchive = b.md5 && window._archivedBookMd5s && window._archivedBookMd5s.has(String(b.md5).toLowerCase());
         const isEpubHit = (b.format || 'epub').toLowerCase() === 'epub';
         const actionBtn = inArchive
-            ? `<button type="button" data-tab-switch="tab-archive" data-subtab="books" class="px-2.5 py-1 bg-[#6BA384]/20 text-[#8DC3A5] border border-[#6BA384]/40 rounded text-[11px] font-semibold cursor-pointer flex items-center gap-1" data-tip="Bogen ligger allerede i dit bogarkiv og OPDS"><span>✓</span><span>I arkivet</span></button>`
+            ? `<button type="button" data-tab-switch="tab-archive" data-subtab="books" class="px-2.5 py-1.5 min-h-[34px] bg-[#6BA384]/20 text-[#8DC3A5] border border-[#6BA384]/40 rounded text-[11px] font-semibold cursor-pointer flex items-center gap-1" data-tip="Bogen ligger allerede i dit bogarkiv og OPDS"><span>✓</span><span>I arkivet</span></button>`
             : (b.md5
-                ? `<button type="button" data-action="queue-download" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35 rounded text-[11px] font-medium cursor-pointer flex items-center gap-1" data-tip="Hent bogen i baggrunden til centralt arkiv og OPDS"><span>⬇</span><span>Hent til arkiv</span></button>`
+                ? `<button type="button" data-action="queue-download" data-book-idx="${origIdx}" class="px-2.5 py-1.5 min-h-[34px] bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35 rounded text-[11px] font-medium cursor-pointer flex items-center gap-1" data-tip="Hent bogen i baggrunden til centralt arkiv og OPDS"><span>⬇</span><span>Hent til arkiv</span></button>`
                 : '');
         const pdfBtn = (b.md5 && isEpubHit)
-            ? `<button type="button" data-action="queue-download-pdf" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/35 rounded text-[11px] font-medium cursor-pointer flex items-center gap-1" data-tip="Hent bogen og konvertér direkte til Kindle-optimeret PDF i baggrunden"><span>📄</span><span>Hent som PDF</span></button>`
+            ? `<button type="button" data-action="queue-download-pdf" data-book-idx="${origIdx}" class="px-2.5 py-1.5 min-h-[34px] bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/35 rounded text-[11px] font-medium cursor-pointer flex items-center gap-1" data-tip="Hent bogen og konvertér direkte til Kindle-optimeret PDF i baggrunden"><span>📄</span><span>Hent som PDF</span></button>`
             : '';
         const srcKey = String(b.source || '').toLowerCase();
         const srcMeta = _BOOK_SOURCE_BADGES[srcKey];
@@ -409,10 +409,10 @@ window.renderBookSearchResults = function () {
                 <div class="flex flex-wrap items-center gap-2 self-start sm:self-center shrink-0">
                     ${srcBadge}
                     <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${b.format === 'epub' ? 'bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35' : 'bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823]'}">${escapeHtml((b.format || 'epub').toUpperCase())}</span>
-                    <button type="button" data-action="book-details" data-book-idx="${origIdx}" class="px-2.5 py-1 bg-[#221F1B] text-[#EFECE6] border border-[#2C2823] rounded text-[11px] font-medium cursor-pointer">Detaljer</button>
+                    <button type="button" data-action="book-details" data-book-idx="${origIdx}" class="px-2.5 py-1.5 min-h-[34px] bg-[#221F1B] text-[#EFECE6] border border-[#2C2823] rounded text-[11px] font-medium cursor-pointer">Detaljer</button>
                     ${actionBtn}
                     ${pdfBtn}
-                    ${safeDlPage ? `<a href="${escapeHtml(safeDlPage)}" target="_blank" rel="noopener" class="px-2 py-1 bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/35 rounded text-[11px] font-medium" data-tip="Åbn spejlside">↗</a>` : ''}
+                    ${safeDlPage ? `<a href="${escapeHtml(safeDlPage)}" target="_blank" rel="noopener" class="px-2.5 py-1.5 min-h-[34px] inline-flex items-center bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/35 rounded text-[11px] font-medium" data-tip="Åbn spejlside">↗</a>` : ''}
                 </div>
             </div>
             <div id="book-details-panel-${origIdx}" class="hidden mt-3"></div>
@@ -558,7 +558,7 @@ window.renderBooksArchive = function () {
     if (booksStorageStat) booksStorageStat.textContent = allBooks.length ? `Samlet størrelse: ${totalMb} MB` : '';
 
     if (allBooks.length === 0) {
-        booksTbody.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-[#7D766D] italic">Ingen bøger i arkivet endnu. Hent en bog via Anna Fetch på din e-bogslæser eller under Søg!</td></tr>';
+        booksTbody.innerHTML = '<tr class="block sm:table-row"><td colspan="6" class="block sm:table-cell py-8 px-4 text-center text-[#7D766D] italic">Ingen bøger i arkivet endnu. Hent en bog via Anna Fetch på din e-bogslæser eller under Søg!</td></tr>';
         if (booksCountBadge) booksCountBadge.textContent = '0 bøger';
         if (paginationEl) paginationEl.classList.add('hidden');
         return;
@@ -600,7 +600,7 @@ window.renderBooksArchive = function () {
     }
 
     if (filtered.length === 0) {
-        booksTbody.innerHTML = '<tr><td colspan="6" class="py-8 text-center text-[#7D766D] italic">Ingen bøger matcher dit filter i arkivet.</td></tr>';
+        booksTbody.innerHTML = '<tr class="block sm:table-row"><td colspan="6" class="block sm:table-cell py-8 px-4 text-center text-[#7D766D] italic">Ingen bøger matcher dit filter i arkivet.</td></tr>';
         if (paginationEl) paginationEl.classList.add('hidden');
         return;
     }
@@ -633,38 +633,53 @@ window.renderBooksArchive = function () {
         }
 
         const coverSrc = `/api/books/${encodeURIComponent(String(b.md5 || ''))}/cover`;
+        const fmtBadgeClass = fmt === 'EPUB'
+            ? 'bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35'
+            : (fmt === 'PDF'
+                ? 'bg-[#6E9BC0]/15 text-[#9AC0DE] border border-[#6E9BC0]/35'
+                : (fmt === 'CBZ'
+                    ? 'bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/35'
+                    : 'bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823]'));
+        const fxlBadge = b.is_fixed_layout
+            ? '<span class="ml-1 px-1.5 py-0.5 rounded font-mono text-[9px] font-bold bg-[#D4A359]/20 text-[#D4A359] border border-[#D4A359]/40" data-tip="Fixed-Layout EPUB">FXL</span>'
+            : '';
         return `
-            <tr class="transition-colors">
-                <td class="py-3 px-4">
-                    <div class="flex items-center gap-3">
+            <tr class="block sm:table-row p-3.5 sm:p-0 space-y-2.5 sm:space-y-0 transition-colors">
+                <td class="block sm:table-cell sm:py-3 sm:px-4">
+                    <div class="flex items-center gap-3 min-w-0">
                         <div class="w-9 h-12 rounded-md border border-[#2C2823] bg-[#12110F] overflow-hidden shrink-0 flex items-center justify-center">
                             <img src="${escapeHtml(coverSrc)}" alt="" loading="lazy"
                                 onerror="this.style.display='none'; if(this.nextElementSibling) this.nextElementSibling.classList.remove('hidden');"
                                 class="w-full h-full object-cover">
                             <span class="hidden text-[#504940] text-sm select-none">📖</span>
                         </div>
-                        <div class="min-w-0">
-                            <div class="font-semibold text-[#EFECE6]">${escapeHtml(b.title)}</div>
-                            <div class="text-[11px] text-[#9E978D]">${escapeHtml(b.author)}</div>
+                        <div class="min-w-0 flex-1 space-y-0.5">
+                            <div class="font-semibold text-[#EFECE6] break-words leading-snug">${escapeHtml(b.title)}</div>
+                            <div class="text-[11px] text-[#9E978D] break-words">${escapeHtml(b.author)}</div>
+                            <div class="flex flex-wrap items-center gap-1.5 pt-0.5 sm:hidden">
+                                <span class="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold ${fmtBadgeClass}">${escapeHtml(fmt)}</span>${fxlBadge}
+                                <span class="text-[10px] font-mono text-[#9E978D]">${escapeHtml(sizeStr)}</span>
+                                ${dateStr !== '-' ? `<span class="text-[10px] text-[#7D766D]">· ${escapeHtml(dateStr)}</span>` : ''}
+                            </div>
                         </div>
                     </div>
                 </td>
-                <td class="py-3 px-4 font-mono text-[11px] text-[#D4A359] break-all max-w-xs hidden lg:table-cell">
+                <td class="sm:py-3 sm:px-4 font-mono text-[11px] text-[#D4A359] break-all max-w-xs hidden lg:table-cell">
                     ${escapeHtml(b.filename)}
                 </td>
-                <td class="py-3 px-4">
-                    <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${fmt === 'EPUB' ? 'bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35' : (fmt === 'PDF' ? 'bg-[#6E9BC0]/15 text-[#9AC0DE] border border-[#6E9BC0]/35' : (fmt === 'CBZ' ? 'bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/35' : 'bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823]'))}">${escapeHtml(fmt)}</span>${b.is_fixed_layout ? '<span class="ml-1 px-1.5 py-0.5 rounded font-mono text-[9px] font-bold bg-[#D4A359]/20 text-[#D4A359] border border-[#D4A359]/40" data-tip="Fixed-Layout EPUB">FXL</span>' : ''}
+                <td class="sm:py-3 sm:px-4 hidden sm:table-cell">
+                    <span class="px-2 py-0.5 rounded font-mono text-[10px] font-semibold ${fmtBadgeClass}">${escapeHtml(fmt)}</span>${fxlBadge}
                 </td>
-                <td class="py-3 px-4 text-[#CFC9BF] font-mono text-[11px] hidden sm:table-cell">${escapeHtml(sizeStr)}</td>
-                <td class="py-3 px-4 text-[#9E978D] text-[11px] hidden md:table-cell">${escapeHtml(dateStr)}</td>
-                <td class="py-3 px-4 text-right">
-                    <div class="flex items-center justify-end gap-2">
-                        ${fmt === 'EPUB' ? `<button type="button" data-action="convert" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" data-fxl="${b.is_fixed_layout ? '1' : '0'}" class="px-2.5 py-1 ${b.is_fixed_layout ? 'bg-[#D4A359]/20 text-[#D4A359] border border-[#D4A359]/40' : 'bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823]'} rounded-lg text-[11px] font-medium flex items-center gap-1 cursor-pointer" data-tip="Konvertér til PDF eller CBZ"><span>🖼️</span><span>Konvertér</span></button>` : ''}
-                        ${fmt === 'EPUB' ? `<button type="button" data-action="librarian" data-md5="${escapeHtml(b.md5)}" class="px-2.5 py-1 bg-[#6E9BC0]/15 text-[#9AC0DE] border border-[#6E9BC0]/35 rounded-lg text-[11px] font-medium flex items-center gap-1 cursor-pointer" data-tip="Udtræk EPUB-metadata til Goodreads Librarian"><span>📚</span><span>Librarian</span></button>` : ''}
-                        <a href="/opds/download/${encodeURIComponent(String(b.md5 || ''))}" class="px-2.5 py-1 bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35 rounded-lg text-[11px] font-medium flex items-center gap-1" data-tip="Hent fil">
+                <td class="sm:py-3 sm:px-4 text-[#CFC9BF] font-mono text-[11px] hidden sm:table-cell">${escapeHtml(sizeStr)}</td>
+                <td class="sm:py-3 sm:px-4 text-[#9E978D] text-[11px] hidden md:table-cell">${escapeHtml(dateStr)}</td>
+                <td class="block sm:table-cell sm:py-3 sm:px-4 sm:text-right">
+                    <div class="flex flex-wrap items-center sm:justify-end gap-2">
+                        ${fmt === 'EPUB' ? `<button type="button" data-action="convert" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" data-fxl="${b.is_fixed_layout ? '1' : '0'}" class="px-2.5 py-1.5 min-h-[36px] ${b.is_fixed_layout ? 'bg-[#D4A359]/20 text-[#D4A359] border border-[#D4A359]/40' : 'bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823]'} rounded-lg text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer" data-tip="Konvertér til PDF eller CBZ"><span>🖼️</span><span>Konvertér</span></button>` : ''}
+                        ${fmt === 'EPUB' ? `<button type="button" data-action="librarian" data-md5="${escapeHtml(b.md5)}" class="px-2.5 py-1.5 min-h-[36px] bg-[#6E9BC0]/15 text-[#9AC0DE] border border-[#6E9BC0]/35 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer" data-tip="Udtræk EPUB-metadata til Goodreads Librarian"><span>📚</span><span>Librarian</span></button>` : ''}
+                        <a href="/opds/download/${encodeURIComponent(String(b.md5 || ''))}" class="px-2.5 py-1.5 min-h-[36px] bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/35 rounded-lg text-[11px] font-medium inline-flex items-center gap-1" data-tip="Hent fil">
                             <span>⬇</span> <span>Hent</span>
                         </a>
-                        <button type="button" data-action="delete-book" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" class="px-2.5 py-1 bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded-lg text-[11px] font-medium cursor-pointer" data-tip="Slet fra arkiv" aria-label="Slet fra arkiv">
+                        <button type="button" data-action="delete-book" data-md5="${escapeHtml(b.md5)}" data-title="${escapeHtml(b.title)}" class="px-2.5 py-1.5 min-h-[36px] min-w-[36px] inline-flex items-center justify-center bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded-lg text-[11px] font-medium cursor-pointer" data-tip="Slet fra arkiv" aria-label="Slet fra arkiv">
                             <span>🗑️</span>
                         </button>
                     </div>
@@ -701,7 +716,7 @@ async function loadBooksArchive() {
     try {
         const res = await fetch('/api/books');
         if (res.status === 401) {
-            booksTbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-amber-400">Log ind påkrævet for at se bogarkivet.</td></tr>';
+            booksTbody.innerHTML = '<tr class="block sm:table-row"><td colspan="6" class="block sm:table-cell py-6 px-4 text-center text-amber-400">Log ind påkrævet for at se bogarkivet.</td></tr>';
             if (booksCountBadge) booksCountBadge.textContent = 'Låst';
             return;
         }
@@ -719,7 +734,7 @@ async function loadBooksArchive() {
         window.renderBooksArchive();
     } catch (err) {
         console.error("Fejl ved hentning af bøger:", err);
-        booksTbody.innerHTML = `<tr><td colspan="6" class="py-6 text-center text-red-400">Kunne ikke hente bogarkiv: ${escapeHtml(err.message)}</td></tr>`;
+        booksTbody.innerHTML = `<tr class="block sm:table-row"><td colspan="6" class="block sm:table-cell py-6 px-4 text-center text-red-400">Kunne ikke hente bogarkiv: ${escapeHtml(err.message)}</td></tr>`;
         if (booksCountBadge) booksCountBadge.textContent = 'Fejl';
     }
 }
@@ -1410,21 +1425,21 @@ function renderGoodreadsPendingReviews(pending) {
         const candHtml = cands.map(c => {
             const safeCover = safeHttpUrl(c.cover_url);
             return `
-            <div class="p-3 rounded-lg bg-[#1A1815] border border-[#2C2823] flex items-center justify-between gap-3">
+            <div class="p-3 rounded-lg bg-[#1A1815] border border-[#2C2823] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                 <div class="flex items-center gap-3 min-w-0">
                     ${safeCover ? `<img src="${escapeHtml(safeCover)}" alt="" class="w-9 h-12 object-cover rounded border border-[#2C2823] shrink-0">` : ''}
                     <div class="min-w-0">
-                        <div class="font-semibold text-[#EFECE6] truncate">
+                        <div class="font-semibold text-[#EFECE6] break-words leading-snug">
                             ${escapeHtml(c.title || m.title)}
                             ${c.in_want_to_read ? '<span class="ml-1 text-[10px] bg-[#D4A359]/20 text-[#D4A359] border border-[#D4A359]/35 px-1.5 py-0.5 rounded">Want to Read</span>' : ''}
                         </div>
-                        <div class="text-[11px] text-[#9E978D]">
+                        <div class="text-[11px] text-[#9E978D] break-words">
                             ${escapeHtml(c.author || m.author)} · ${escapeHtml(c.edition_format || 'Udgave')} · ${escapeHtml(c.num_pages || '?')} s.${c.pub_year ? ' · ' + escapeHtml(c.pub_year) : ''}${c.ratings_count ? ' · ' + Number(c.ratings_count).toLocaleString('da-DK') + ' ratings' : ''}
                         </div>
                     </div>
                 </div>
                 <button type="button" data-action="gr-resolve" data-book-key="${escapeHtml(m.book_key)}" data-book-id="${escapeHtml(String(c.goodreads_book_id || ''))}"
-                    class="px-3 py-1.5 bg-[#6BA384]/20 text-[#8DC3A5] border border-[#6BA384]/40 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer">
+                    class="w-full sm:w-auto min-h-[36px] px-3 py-1.5 bg-[#6BA384]/20 text-[#8DC3A5] border border-[#6BA384]/40 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer">
                     Vælg udgave
                 </button>
             </div>
@@ -1432,26 +1447,26 @@ function renderGoodreadsPendingReviews(pending) {
         }).join('');
 
         return `
-            <div class="p-4 rounded-xl hairline-box space-y-3" data-gr-pending-card="1">
-                <div class="flex items-center justify-between gap-2">
-                    <div>
-                        <div class="text-sm font-semibold text-[#EFECE6]">${escapeHtml(m.title || m.book_key)}</div>
-                        <div class="text-[11px] text-[#9E978D]">${escapeHtml(m.author || 'Ukendt forfatter')}</div>
+            <div class="p-3.5 sm:p-4 rounded-xl hairline-box space-y-3" data-gr-pending-card="1">
+                <div class="flex flex-wrap items-start justify-between gap-2">
+                    <div class="min-w-0">
+                        <div class="text-sm font-semibold text-[#EFECE6] break-words">${escapeHtml(m.title || m.book_key)}</div>
+                        <div class="text-[11px] text-[#9E978D] break-words">${escapeHtml(m.author || 'Ukendt forfatter')}</div>
                     </div>
-                    <div class="flex items-center gap-1.5 shrink-0">
-                        ${m.has_bound_edition ? `<button type="button" data-action="gr-restore-key" data-book-key="${escapeHtml(m.book_key)}" class="px-2.5 py-1 bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] rounded text-[11px] cursor-pointer">Annuller</button>` : ''}
+                    <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+                        ${m.has_bound_edition ? `<button type="button" data-action="gr-restore-key" data-book-key="${escapeHtml(m.book_key)}" class="px-2.5 py-1.5 min-h-[34px] bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] rounded text-[11px] cursor-pointer">Annuller</button>` : ''}
                         <button type="button" data-action="gr-ignore" data-book-key="${escapeHtml(m.book_key)}"
-                            class="px-2.5 py-1 bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded text-[11px] cursor-pointer">
+                            class="px-2.5 py-1.5 min-h-[34px] bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded text-[11px] cursor-pointer">
                             Ignorer
                         </button>
                     </div>
                 </div>
                 <div class="space-y-2">${candHtml || '<div class="text-xs text-[#7D766D] italic">Ingen automatiske kandidater fundet.</div>'}</div>
-                <div class="flex items-center gap-2 pt-1">
+                <div class="flex items-center gap-2 pt-1 min-w-0">
                     <input type="text" placeholder="Eller indsæt Goodreads URL / book ID..."
-                        class="gr-manual-id-input flex-1 px-2.5 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs text-[#EFECE6]">
+                        class="gr-manual-id-input flex-1 min-w-0 px-2.5 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs text-[#EFECE6]">
                     <button type="button" data-action="gr-manual" data-book-key="${escapeHtml(m.book_key)}"
-                        class="px-3 py-1.5 bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/35 rounded-lg text-xs font-semibold cursor-pointer">
+                        class="px-3 py-1.5 min-h-[36px] shrink-0 bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/35 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap">
                         Bind ID
                     </button>
                 </div>
@@ -1838,12 +1853,46 @@ window.copyLibrarianText = async function (text, label) {
     }
 };
 
+window.closeLibrarianModal = function () {
+    const modal = document.getElementById('librarian-meta-modal');
+    if (modal) modal.classList.add('hidden');
+};
+
+function _bindModalDismiss(modal, closeFn) {
+    if (!modal || modal.dataset.backdropBound) return;
+    modal.dataset.backdropBound = '1';
+    modal.addEventListener('click', (ev) => {
+        if (ev.target === modal) closeFn();
+    });
+    if (!window._ordModalEscBound) {
+        window._ordModalEscBound = true;
+        document.addEventListener('keydown', (ev) => {
+            if (ev.key !== 'Escape') return;
+            const libModal = document.getElementById('librarian-meta-modal');
+            if (libModal && !libModal.classList.contains('hidden')) {
+                window.closeLibrarianModal();
+                return;
+            }
+            const convModal = document.getElementById('book-convert-modal');
+            if (convModal && !convModal.classList.contains('hidden')) {
+                window.closeBookConvertModal();
+                return;
+            }
+            const pwdModal = document.getElementById('change-pwd-modal');
+            if (pwdModal && !pwdModal.classList.contains('hidden') && typeof window.togglePasswordModal === 'function') {
+                window.togglePasswordModal(false);
+            }
+        });
+    }
+}
+
 window.showLibrarianMetadata = async function (md5) {
     const modal = document.getElementById('librarian-meta-modal');
     const body = document.getElementById('librarian-meta-body');
     const statusEl = document.getElementById('librarian-copy-status');
     const copyAllBtn = document.getElementById('librarian-copy-all-btn');
     if (!modal || !body) return;
+    _bindModalDismiss(modal, window.closeLibrarianModal);
     if (statusEl) statusEl.textContent = '';
     body.innerHTML = '<div class="py-4 text-[#9E978D]">Henter EPUB-metadata...</div>';
     modal.classList.remove('hidden');
@@ -1886,7 +1935,7 @@ window.showLibrarianMetadata = async function (md5) {
                     <div class="text-[10px] text-[#9E978D]">${escapeHtml(label)}</div>
                     <div class="text-[#EFECE6] mt-0.5 break-words">${val ? escapeHtml(String(val)) : '<span class="text-[#7D766D] italic">-</span>'}</div>
                 </div>
-                ${val ? `<button type="button" data-copy-idx="${idx}" class="librarian-row-copy px-2 py-1 bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] rounded text-[10px] shrink-0 cursor-pointer">Kopiér</button>` : ''}
+                ${val ? `<button type="button" data-copy-idx="${idx}" class="librarian-row-copy px-3 py-1.5 min-h-[34px] bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] rounded text-[11px] shrink-0 cursor-pointer">Kopiér</button>` : ''}
             </div>
         `).join('');
         body.querySelectorAll('.librarian-row-copy').forEach(btn => {
@@ -1914,6 +1963,7 @@ window.openBookConvertModal = function (md5, title, isFxl) {
     const statusEl = document.getElementById('convert-modal-status');
     const submitBtn = document.getElementById('convert-submit-btn');
     if (!modal) return;
+    _bindModalDismiss(modal, window.closeBookConvertModal);
     if (titleEl) titleEl.textContent = title || md5;
     if (hintEl) hintEl.classList.toggle('hidden', !isFxl);
     if (refetchEl) refetchEl.checked = false;

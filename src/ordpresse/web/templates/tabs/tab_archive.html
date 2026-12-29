@@ -30,17 +30,17 @@
     <!-- Bibliotek Sub-tabs -->
     <div class="flex items-center gap-5 border-b border-[#2C2823] overflow-x-auto no-scrollbar">
         <button type="button" data-subtab-group="archive" data-subtab="books" aria-selected="true"
-            class="subtab-btn active pb-2.5 text-xs font-semibold whitespace-nowrap cursor-pointer flex items-center gap-1.5">
+            class="subtab-btn active min-h-[40px] py-2.5 text-xs font-semibold whitespace-nowrap cursor-pointer flex items-center gap-1.5">
             <span>Mine bøger</span>
             <span id="archive-books-tab-badge" class="hidden text-[10px] px-1.5 py-0.5 rounded-full bg-[#221F1B] text-[#9E978D] font-medium"></span>
         </button>
         <button type="button" data-subtab-group="archive" data-subtab="sync" aria-selected="false"
-            class="subtab-btn pb-2.5 text-xs font-semibold whitespace-nowrap cursor-pointer flex items-center gap-1.5">
+            class="subtab-btn min-h-[40px] py-2.5 text-xs font-semibold whitespace-nowrap cursor-pointer flex items-center gap-1.5">
             <span>Læser nu &amp; Sync</span>
             <span id="archive-sync-pending-badge" class="hidden text-[10px] px-1.5 py-0.5 rounded-full bg-[#D4A359]/20 text-[#D4A359] border border-[#D4A359]/40 font-semibold"></span>
         </button>
         <button type="button" data-subtab-group="archive" data-subtab="articles" aria-selected="false"
-            class="subtab-btn pb-2.5 text-xs font-semibold whitespace-nowrap cursor-pointer">
+            class="subtab-btn min-h-[40px] py-2.5 text-xs font-semibold whitespace-nowrap cursor-pointer flex items-center">
             Læs senere &amp; Udklip
         </button>
     </div>
@@ -121,19 +121,21 @@
                     <input type="text" id="opds-api-key-input" placeholder="ord_..."
                         class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-xl text-xs font-mono text-[#EFECE6] focus:outline-none focus:border-[#6BA384]">
                 </div>
-                <div class="md:col-span-8 space-y-1">
+                <div class="md:col-span-8 space-y-1 min-w-0">
                     <label for="opds-feed-url-input" class="block text-xs text-[#9E978D]">OPDS Katalog-URL</label>
-                    <div class="flex flex-wrap sm:flex-nowrap gap-2">
+                    <div class="flex flex-col sm:flex-row gap-2">
                         <input type="text" id="opds-feed-url-input" readonly value="{{ public_url }}/opds"
-                            class="flex-1 px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-xl text-xs font-mono text-[#8DC3A5] select-all focus:outline-none">
-                        <button type="button" id="copy-opds-url-btn"
-                            class="px-3 py-2 domain-pill-active border font-medium text-xs rounded-xl cursor-pointer tap-feedback shrink-0">
-                            <span id="copy-opds-label">Kopiér URL</span>
-                        </button>
-                        <button type="button" id="download-opds-json-btn"
-                            class="px-3 py-2 bg-[#221F1B] border border-[#2C2823] text-[#CFC9BF] font-medium text-xs rounded-xl cursor-pointer tap-feedback shrink-0">
-                            Hent opds.json
-                        </button>
+                            class="flex-1 min-w-0 w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-xl text-xs font-mono text-[#8DC3A5] select-all focus:outline-none">
+                        <div class="flex items-center gap-2 shrink-0">
+                            <button type="button" id="copy-opds-url-btn"
+                                class="flex-1 sm:flex-none min-h-[38px] px-3 py-2 domain-pill-active border font-medium text-xs rounded-xl cursor-pointer tap-feedback shrink-0">
+                                <span id="copy-opds-label">Kopiér URL</span>
+                            </button>
+                            <button type="button" id="download-opds-json-btn"
+                                class="flex-1 sm:flex-none min-h-[38px] px-3 py-2 bg-[#221F1B] border border-[#2C2823] text-[#CFC9BF] font-medium text-xs rounded-xl cursor-pointer tap-feedback shrink-0">
+                                Hent opds.json
+                            </button>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -179,30 +181,32 @@
             </div>
         </div>
 
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex flex-col sm:flex-row sm:items-center gap-2">
             <input type="search" id="archive-filter-input" enterkeyhint="search"
                 placeholder="Filtrér titel, forfatter eller filnavn..."
-                class="flex-1 min-w-[200px] px-3.5 py-2 bg-[#1A1815] border border-[#2C2823] rounded-xl text-xs text-[#EFECE6] placeholder-[#7D766D] focus:outline-none focus:border-[#6BA384]">
-            <select id="archive-format-filter"
-                class="px-3 py-2 bg-[#1A1815] border border-[#2C2823] rounded-xl text-xs text-[#EFECE6] focus:outline-none focus:border-[#6BA384]">
-                <option value="all" selected>Alle formater</option>
-                <option value="epub">EPUB</option>
-                <option value="pdf">PDF</option>
-                <option value="cbz">CBZ</option>
-                <option value="cbr">CBR</option>
-            </select>
-            <select id="archive-sort-select"
-                class="px-3 py-2 bg-[#1A1815] border border-[#2C2823] rounded-xl text-xs text-[#EFECE6] focus:outline-none focus:border-[#6BA384]">
-                <option value="newest" selected>Nyeste først</option>
-                <option value="title">Titel (A–Å)</option>
-                <option value="author">Forfatter (A–Å)</option>
-                <option value="size_desc">Største først</option>
-            </select>
+                class="w-full sm:flex-1 min-w-0 px-3.5 py-2 bg-[#1A1815] border border-[#2C2823] rounded-xl text-xs text-[#EFECE6] placeholder-[#7D766D] focus:outline-none focus:border-[#6BA384]">
+            <div class="grid grid-cols-2 sm:flex items-center gap-2 shrink-0">
+                <select id="archive-format-filter"
+                    class="w-full sm:w-auto min-w-0 px-3 py-2 bg-[#1A1815] border border-[#2C2823] rounded-xl text-xs text-[#EFECE6] focus:outline-none focus:border-[#6BA384]">
+                    <option value="all" selected>Alle formater</option>
+                    <option value="epub">EPUB</option>
+                    <option value="pdf">PDF</option>
+                    <option value="cbz">CBZ</option>
+                    <option value="cbr">CBR</option>
+                </select>
+                <select id="archive-sort-select"
+                    class="w-full sm:w-auto min-w-0 px-3 py-2 bg-[#1A1815] border border-[#2C2823] rounded-xl text-xs text-[#EFECE6] focus:outline-none focus:border-[#6BA384]">
+                    <option value="newest" selected>Nyeste først</option>
+                    <option value="title">Titel (A–Å)</option>
+                    <option value="author">Forfatter (A–Å)</option>
+                    <option value="size_desc">Største først</option>
+                </select>
+            </div>
         </div>
 
         <div class="border-y border-[#2C2823] bg-[#161411] overflow-x-auto">
-            <table class="w-full text-left text-xs">
-                <thead class="border-b border-[#2C2823] text-[#9E978D] text-[11px] font-medium">
+            <table class="block sm:table w-full text-left text-xs">
+                <thead class="hidden sm:table-header-group border-b border-[#2C2823] text-[#9E978D] text-[11px] font-medium">
                     <tr>
                         <th class="py-2.5 px-3">Titel &amp; forfatter</th>
                         <th class="py-2.5 px-3 hidden lg:table-cell">Filnavn</th>
@@ -212,9 +216,9 @@
                         <th class="py-2.5 px-3 text-right">Handlinger</th>
                     </tr>
                 </thead>
-                <tbody id="books-tbody" class="divide-y divide-[#2C2823] text-[#DFDAD0]">
-                    <tr>
-                        <td colspan="6" class="py-8 text-center text-[#7D766D] italic">Indlæser bøger...</td>
+                <tbody id="books-tbody" class="block sm:table-row-group divide-y divide-[#2C2823] text-[#DFDAD0]">
+                    <tr class="block sm:table-row">
+                        <td colspan="6" class="block sm:table-cell py-8 text-center text-[#7D766D] italic">Indlæser bøger...</td>
                     </tr>
                 </tbody>
             </table>
@@ -440,7 +444,7 @@
                     <p class="text-[11px] text-[#9E978D] mt-0.5">Kopiér felter direkte til ny udgave på Goodreads.</p>
                 </div>
                 <button type="button" onclick="closeLibrarianModal()"
-                    class="px-2.5 py-1 bg-[#221F1B] text-[#CFC9BF] rounded-lg text-xs cursor-pointer" aria-label="Luk">&times;</button>
+                    class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] text-[#CFC9BF] rounded-lg text-base leading-none cursor-pointer shrink-0" aria-label="Luk">&times;</button>
             </div>
             <div id="librarian-meta-body" class="space-y-2 max-h-[55dvh] overflow-y-auto overscroll-contain text-xs"></div>
             <div class="flex items-center justify-between pt-2 border-t border-[#2C2823]">
@@ -464,7 +468,7 @@
         <div class="modal-sheet max-w-md w-full overflow-hidden">
             <div class="px-5 py-4 border-b border-[#2C2823] flex items-center justify-between">
                 <h3 class="text-sm font-semibold text-[#EFECE6]">Konvertér EPUB til PDF / CBZ</h3>
-                <button type="button" onclick="closeBookConvertModal()" class="text-[#9E978D] text-lg leading-none cursor-pointer px-1" aria-label="Luk">&times;</button>
+                <button type="button" onclick="closeBookConvertModal()" class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] text-[#9E978D] rounded-lg text-base leading-none cursor-pointer shrink-0" aria-label="Luk">&times;</button>
             </div>
             <div class="p-5 space-y-4 text-xs">
                 <div class="p-3 rounded-xl hairline-box">

@@ -273,8 +273,10 @@ def test_index_html_contains_updated_batch_chip_timings():
     assert "(~2½m)" in html
     assert "(~7m)" in html
     assert "(~20m)" in html
-    # Bookmarklet is a tiny loader of /static/worker.js (429 backoff is tested against worker.js itself)
-    assert "/static/worker.js" in html
+    # Bookmarklet is a tiny loader of /static/worker.js (wired in /static/js/build.js)
+    build_js = client.get("/static/js/build.js")
+    assert build_js.status_code == 200
+    assert "/static/worker.js" in build_js.text
 
 def test_missing_words_endpoint_all_exceeds_1000():
     """Verify that choosing 'all' (limit=None) returns all words even when exceeding 1000."""

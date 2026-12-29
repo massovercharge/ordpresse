@@ -252,3 +252,72 @@ def test_api_stats_endpoint(auth_client):
     data = resp.json()
     assert "datasets_sqlite_exists" in data
     assert "cache_sqlite_exists" in data
+
+
+def test_review4_ios_mobile_ux_regressions(auth_client):
+    """Verify Review #4 iOS/mobile UX fixes across Søg, Bibliotek, Ordbog, Opsætning, and password modal."""
+    resp = auth_client.get("/")
+    assert resp.status_code == 200
+    html = resp.text
+
+    # Password modal enforces >= 8 chars matching backend ChangePasswordPayload
+    assert 'minlength="8"' in html
+    assert "(min. 8 tegn)" in html
+    assert "(min. 4 tegn)" not in html
+    admin_js = auth_client.get("/static/js/admin.js").text
+    assert "_extractAdminError" in admin_js
+    assert "newPwd.length < 8" in admin_js
+
+    # Responsive OPDS URL input & archive filters + card-row table
+    assert re.search(r'id="opds-feed-url-input"[^>]*min-w-0', html)
+    assert 'id="archive-format-filter"' in html
+    assert "block sm:table w-full text-left text-xs" in html
+    assert "hidden sm:table-header-group" in html
+
+    # Søg uses 2-column grid filters on mobile
+    assert 'grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2' in html
+
+    # Opsætning stacks Goodreads threshold inputs cleanly on iPhone
+    assert 'grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end' in html
+
+    # Store plugin target path wraps cleanly on mobile
+    assert 'font-mono text-[#9E978D] break-all' in html
+
+    # Build tab shows mobile server-queue guidance and has no duplicate inline bookmarklet script
+    assert "På mobil/iPad kan bogmærker ikke trækkes" in html
+    assert "<!-- Bookmarklet Script Setup -->" not in html
+
+    # store.js: mobile card rows, stacked edition picker, min-w-0 manual input, backdrop & Escape dismiss
+    store_js = auth_client.get("/static/js/store.js").text
+    assert "block sm:table-row p-3.5 sm:p-0" in store_js
+    assert "flex-col sm:flex-row sm:items-center justify-between gap-2.5" in store_js
+    assert "gr-manual-id-input flex-1 min-w-0" in store_js
+    assert "_bindModalDismiss" in store_js
+    assert "ev.key !== 'Escape'" in store_js
+
+    # devices.js: responsive key list rows
+    devices_js = auth_client.get("/static/js/devices.js").text
+    assert "block sm:table-row p-3 sm:p-0" in devices_js
+
+    # tabs.js: active sub-tab pill scrolls into view safely
+    tabs_js = auth_client.get("/static/js/tabs.js").text
+    assert "btn.scrollIntoView" in tabs_js
+
+    if shutil.which("node"):
+        # Verify _extractAdminError in Node never produces [object Object]
+        script = r"""
+const fs = require('fs');
+const src = fs.readFileSync('src/ordpresse/web/static/js/admin.js', 'utf8');
+global.window = {};
+global.document = { addEventListener: () => {} };
+eval(src);
+const msg422 = _extractAdminError({ detail: [{ msg: 'String should have at least 8 characters' }] }, 'fallback');
+if (!msg422.includes('at least 8 characters') || msg422.includes('[object Object]')) {
+    throw new Error('Unexpected 422 message: ' + msg422);
+}
+const msgStr = _extractAdminError({ detail: 'Forkert kode' }, 'fallback');
+if (msgStr !== 'Forkert kode') throw new Error('Unexpected string detail: ' + msgStr);
+console.log('ADMIN_ERR_OK');
+"""
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        assert "ADMIN_ERR_OK" in proc.stdout

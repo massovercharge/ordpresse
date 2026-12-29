@@ -9,12 +9,12 @@ async function loadApiKeys() {
     try {
         const res = await fetch('/api/v1/keys');
         if (res.status === 401) {
-            apiKeysTbody.innerHTML = '<tr><td colspan="6" class="py-4 text-center text-amber-400">Log ind påkrævet for at se enhedsnøgler.</td></tr>';
+            apiKeysTbody.innerHTML = '<tr class="block sm:table-row"><td colspan="6" class="block sm:table-cell py-4 px-3 text-center text-amber-400">Log ind påkrævet for at se enhedsnøgler.</td></tr>';
             return;
         }
         const keys = await res.json();
         if (!Array.isArray(keys) || keys.length === 0) {
-            apiKeysTbody.innerHTML = '<tr><td colspan="6" class="py-6 text-center text-[#7D766D] italic">Ingen enhedsnøgler oprettet endnu. Generer en ovenfor!</td></tr>';
+            apiKeysTbody.innerHTML = '<tr class="block sm:table-row"><td colspan="6" class="block sm:table-cell py-6 px-3 text-center text-[#7D766D] italic">Ingen enhedsnøgler oprettet endnu. Generer en ovenfor!</td></tr>';
             return;
         }
 
@@ -35,25 +35,40 @@ async function loadApiKeys() {
             }
 
             const actionBtn = isActive
-                ? `<button type="button" onclick="revokeApiKey(${k.id})" class="px-2.5 py-1 bg-red-500/15 text-red-300 border border-red-500/30 rounded-lg text-[11px] font-medium cursor-pointer">Tilbagekald</button>`
-                : `<button type="button" onclick="deleteApiKey(${k.id})" class="px-2.5 py-1 bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded-lg text-[11px] font-medium cursor-pointer">Slet</button>`;
+                ? `<button type="button" onclick="revokeApiKey(${k.id})" class="px-3 py-1.5 min-h-[36px] bg-red-500/15 text-red-300 border border-red-500/30 rounded-lg text-[11px] font-medium cursor-pointer">Tilbagekald</button>`
+                : `<button type="button" onclick="deleteApiKey(${k.id})" class="px-3 py-1.5 min-h-[36px] bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded-lg text-[11px] font-medium cursor-pointer">Slet</button>`;
 
             const lookups = (typeof k.lookup_count === 'number') ? k.lookup_count.toLocaleString('da-DK') : (k.lookup_count || 0);
 
             return `
-                <tr>
-                    <td class="py-2.5 px-3 font-medium text-[#EFECE6]">${escapeHtml(k.device_name)}</td>
-                    <td class="py-2.5 px-3"><span class="font-mono text-[11px] bg-[#12110F] text-[#D4A359] px-2 py-0.5 rounded border border-[#2C2823]">${escapeHtml(k.key_prefix)}...</span></td>
-                    <td class="py-2.5 px-3">${statusBadge}</td>
-                    <td class="py-2.5 px-3 text-[#CFC9BF] font-mono hidden sm:table-cell">${lookups}</td>
-                    <td class="py-2.5 px-3 text-[#9E978D] text-[11px] hidden md:table-cell">${lastUsedStr}</td>
-                    <td class="py-2.5 px-3 text-right">${actionBtn}</td>
+                <tr class="block sm:table-row p-3 sm:p-0 space-y-2 sm:space-y-0">
+                    <td class="block sm:table-cell sm:py-2.5 sm:px-3 font-medium text-[#EFECE6]">
+                        <div class="flex items-center justify-between gap-2 sm:block">
+                            <span class="break-words">${escapeHtml(k.device_name)}</span>
+                            <span class="sm:hidden shrink-0">${statusBadge}</span>
+                        </div>
+                    </td>
+                    <td class="block sm:table-cell sm:py-2.5 sm:px-3">
+                        <div class="flex items-center justify-between gap-2 sm:block">
+                            <span class="font-mono text-[11px] bg-[#12110F] text-[#D4A359] px-2 py-0.5 rounded border border-[#2C2823]">${escapeHtml(k.key_prefix)}...</span>
+                            <span class="sm:hidden text-[11px] text-[#9E978D]">${lookups} opslag</span>
+                        </div>
+                    </td>
+                    <td class="sm:py-2.5 sm:px-3 hidden sm:table-cell">${statusBadge}</td>
+                    <td class="sm:py-2.5 sm:px-3 text-[#CFC9BF] font-mono hidden sm:table-cell">${lookups}</td>
+                    <td class="sm:py-2.5 sm:px-3 text-[#9E978D] text-[11px] hidden md:table-cell">${lastUsedStr}</td>
+                    <td class="block sm:table-cell sm:py-2.5 sm:px-3 sm:text-right">
+                        <div class="flex items-center justify-between gap-2 sm:justify-end">
+                            <span class="sm:hidden text-[10px] text-[#7D766D]">${lastUsedStr}</span>
+                            ${actionBtn}
+                        </div>
+                    </td>
                 </tr>
             `;
         }).join('');
     } catch (err) {
         console.error("Fejl ved hentning af API-nøgler:", err);
-        apiKeysTbody.innerHTML = `<tr><td colspan="6" class="py-4 text-center text-red-400">Kunne ikke hente enhedsnøgler: ${escapeHtml(err.message)}</td></tr>`;
+        apiKeysTbody.innerHTML = `<tr class="block sm:table-row"><td colspan="6" class="block sm:table-cell py-4 px-3 text-center text-red-400">Kunne ikke hente enhedsnøgler: ${escapeHtml(err.message)}</td></tr>`;
     }
 }
 

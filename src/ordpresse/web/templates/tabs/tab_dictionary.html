@@ -13,7 +13,7 @@
         </div>
         <a href="/api/download/latest"
             data-tip="Hent den færdigbyggede komplette StarDict-ordbog (ordpresse.zip) til KOReader."
-            class="inline-flex items-center justify-center gap-2 px-4 py-2 domain-primary-btn font-semibold text-xs rounded-xl cursor-pointer shrink-0">
+            class="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2 min-h-[38px] domain-primary-btn font-semibold text-xs rounded-xl cursor-pointer shrink-0">
             <span>⬇</span>
             <span>Hent komplet ordbog (.zip)</span>
         </a>
@@ -22,11 +22,11 @@
     <!-- Ordbog Sub-tabs -->
     <div class="flex items-center gap-5 border-b border-[#2C2823]">
         <button type="button" data-subtab-group="dictionary" data-subtab="lookup" aria-selected="true"
-            class="subtab-btn active pb-2.5 text-xs font-semibold whitespace-nowrap cursor-pointer">
+            class="subtab-btn active min-h-[40px] py-2.5 text-xs font-semibold whitespace-nowrap cursor-pointer">
             Slå op (E-Ink preview)
         </button>
         <button type="button" data-subtab-group="dictionary" data-subtab="build" aria-selected="false"
-            class="subtab-btn pb-2.5 text-xs font-semibold whitespace-nowrap cursor-pointer">
+            class="subtab-btn min-h-[40px] py-2.5 text-xs font-semibold whitespace-nowrap cursor-pointer">
             Byg ordbog
         </button>
     </div>
@@ -50,18 +50,18 @@
                 <div class="space-y-2">
                     <span class="text-xs font-medium text-[#9E978D] block">Prøv klassiske 1800-tals ord</span>
                     <div class="flex flex-wrap gap-1.5" id="preview-chips">
-                        <button type="button" class="preview-chip px-2.5 py-1 rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="lægdslemmer">lægdslemmer</button>
-                        <button type="button" class="preview-chip px-2.5 py-1 rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="jordebog">jordebog</button>
-                        <button type="button" class="preview-chip px-2.5 py-1 rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="bissekræmmer">bissekræmmer</button>
-                        <button type="button" class="preview-chip px-2.5 py-1 rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="værkbrudne">værkbrudne</button>
-                        <button type="button" class="preview-chip px-2.5 py-1 rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="banco">banco</button>
-                        <button type="button" class="preview-chip px-2.5 py-1 rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="husforhør">husforhør</button>
-                        <button type="button" class="preview-chip px-2.5 py-1 rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="rustholder">rustholder</button>
-                        <button type="button" class="preview-chip px-2.5 py-1 rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="lægd">lægd</button>
-                        <button type="button" class="preview-chip px-2.5 py-1 rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="baad">baad</button>
-                        <button type="button" class="preview-chip px-2.5 py-1 rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="daabskjole">daabskjole</button>
-                        <button type="button" class="preview-chip px-2.5 py-1 rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="overstrøet">overstrøet</button>
-                        <button type="button" class="preview-chip px-2.5 py-1 rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="efteraarsferie">efteraarsferie</button>
+                        <button type="button" class="preview-chip px-2.5 py-1.5 min-h-[34px] rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="lægdslemmer">lægdslemmer</button>
+                        <button type="button" class="preview-chip px-2.5 py-1.5 min-h-[34px] rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="jordebog">jordebog</button>
+                        <button type="button" class="preview-chip px-2.5 py-1.5 min-h-[34px] rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="bissekræmmer">bissekræmmer</button>
+                        <button type="button" class="preview-chip px-2.5 py-1.5 min-h-[34px] rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="værkbrudne">værkbrudne</button>
+                        <button type="button" class="preview-chip px-2.5 py-1.5 min-h-[34px] rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="banco">banco</button>
+                        <button type="button" class="preview-chip px-2.5 py-1.5 min-h-[34px] rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="husforhør">husforhør</button>
+                        <button type="button" class="preview-chip px-2.5 py-1.5 min-h-[34px] rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="rustholder">rustholder</button>
+                        <button type="button" class="preview-chip px-2.5 py-1.5 min-h-[34px] rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="lægd">lægd</button>
+                        <button type="button" class="preview-chip px-2.5 py-1.5 min-h-[34px] rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="baad">baad</button>
+                        <button type="button" class="preview-chip px-2.5 py-1.5 min-h-[34px] rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="daabskjole">daabskjole</button>
+                        <button type="button" class="preview-chip px-2.5 py-1.5 min-h-[34px] rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="overstrøet">overstrøet</button>
+                        <button type="button" class="preview-chip px-2.5 py-1.5 min-h-[34px] rounded-lg text-xs bg-[#1A1815] text-[#E0AA84] border border-[#2C2823] cursor-pointer tap-feedback" data-word="efteraarsferie">efteraarsferie</button>
                     </div>
                 </div>
 

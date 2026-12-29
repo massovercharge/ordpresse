@@ -238,6 +238,9 @@
                         <span><strong class="text-[#E0AA84]">3.</strong> Klik på linket til <em>ordnet.dk</em> og
                             tryk på bogmærket.</span>
                     </div>
+                    <p class="sm:hidden text-[11px] text-[#D4A359] bg-[#12110F]/60 border border-[#D4A359]/30 rounded-lg px-3 py-2 leading-snug">
+                        📱 På mobil/iPad kan bogmærker ikke trækkes — vælg i stedet <strong>Automatisk server-kø</strong> ovenfor.
+                    </p>
                 </div>
             </div>
 
@@ -328,15 +331,15 @@
 
             <div class="flex flex-wrap items-center gap-2.5 pt-1">
                 <a id="open-ordnet-link" target="_blank" href="#"
-                    class="px-4 py-2.5 domain-primary-btn font-semibold text-xs rounded-xl flex items-center gap-1.5">
+                    class="w-full sm:w-auto justify-center px-4 py-2.5 domain-primary-btn font-semibold text-xs rounded-xl flex items-center gap-1.5">
                     <span id="open-ordnet-btn-label">⚡ 1. Åbn ordnet.dk (Lyn-Henter) ↗</span>
                 </a>
                 <button id="start-server-scrape-btn" type="button"
-                    class="px-3.5 py-2.5 bg-[#221F1B] text-[#EFECE6] border border-[#2C2823] rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer">
+                    class="w-full sm:w-auto justify-center px-3.5 py-2.5 bg-[#221F1B] text-[#EFECE6] border border-[#2C2823] rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer">
                     <span>🐢 Start server-kø (200 ord/t)</span>
                 </button>
                 <button id="skip-queue-btn" type="button"
-                    class="px-3.5 py-2.5 bg-[#1A1815] text-[#CFC9BF] border border-[#2C2823] rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer">
+                    class="w-full sm:w-auto justify-center px-3.5 py-2.5 bg-[#1A1815] text-[#CFC9BF] border border-[#2C2823] rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer">
                     <span>⏩ Afslut byg med lokale ord nu</span>
                 </button>
             </div>
@@ -457,14 +460,4 @@
             </div>
         </div>
     </div>
-
-    <!-- Bookmarklet Script Setup -->
-    <script>
-        (function() {
-            const bBtn = document.getElementById('bookmarklet-btn');
-            if (bBtn) {
-                bBtn.href = "javascript:(function(){var o=location.hash.match(/ordpresse_origin=([^&]+)/);var h=o?decodeURIComponent(o[1]):location.origin;var s=document.createElement('script');s.src=h+'/static/worker.js?t='+Date.now();document.body.appendChild(s);})();";
-            }
-        })();
-    </script>
 </div>

@@ -95,6 +95,9 @@ function switchSubTab(group, subId, triggerLoaders = true) {
         const isAct = btn.getAttribute('data-subtab') === subId;
         btn.classList.toggle('active', isAct);
         btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+        if (isAct && typeof btn.scrollIntoView === 'function') {
+            btn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+        }
     });
 
     if (triggerLoaders) {
