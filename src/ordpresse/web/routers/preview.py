@@ -120,80 +120,80 @@ def preview_lookup(request: Request, q: str, format: Optional[str] = None):
         }
 
     # 3. Fallback to Modern COR-SEM in Database
-    db = Database()
-    if db.datasets_path.exists():
-        cor_defs = db.lookup_cor_lemma_definitions(word)
-        if cor_defs:
-            lemma = cor_defs[0]["lemma"].lower()
-            poses = []
-            for d in cor_defs:
-                p = normalize_pos(d.get("pos", ""))
-                if p and p not in poses:
-                    poses.append(p)
-            pos_display = " / ".join(poses) if poses else normalize_pos(cor_defs[0].get("pos", ""))
+    with Database() as db:
+        if db.datasets_path.exists():
+            cor_defs = db.lookup_cor_lemma_definitions(word)
+            if cor_defs:
+                lemma = cor_defs[0]["lemma"].lower()
+                poses = []
+                for d in cor_defs:
+                    p = normalize_pos(d.get("pos", ""))
+                    if p and p not in poses:
+                        poses.append(p)
+                pos_display = " / ".join(poses) if poses else normalize_pos(cor_defs[0].get("pos", ""))
 
-            modern_senses = [
-                SenseItem(
-                    definition=f"({normalize_pos(d.get('pos', ''))}) {d['definition']}" if len(poses) > 1 and d.get("pos") else d["definition"],
-                    quote=d.get("examples").split("|")[0].strip() if d.get("examples") else None,
-                    source_tag="COR-SEM",
+                modern_senses = [
+                    SenseItem(
+                        definition=f"({normalize_pos(d.get('pos', ''))}) {d['definition']}" if len(poses) > 1 and d.get("pos") else d["definition"],
+                        quote=d.get("examples").split("|")[0].strip() if d.get("examples") else None,
+                        source_tag="COR-SEM",
+                    )
+                    for d in cor_defs[:4]
+                ]
+                cor_infs = db.lookup_cor_inflections(lemma, poses[0] if len(poses) == 1 else None)
+                canonical = CanonicalEntry(
+                    headword=lemma,
+                    pos=pos_display,
+                    inflections=set(cor_infs + [word]),
+                    summary_hook="",
+                    modern_senses=modern_senses,
+                    sources_used=["COR-SEM"],
                 )
-                for d in cor_defs[:4]
-            ]
-            cor_infs = db.lookup_cor_inflections(lemma, poses[0] if len(poses) == 1 else None)
-            canonical = CanonicalEntry(
-                headword=lemma,
-                pos=pos_display,
-                inflections=set(cor_infs + [word]),
-                summary_hook="",
-                modern_senses=modern_senses,
-                sources_used=["COR-SEM"],
-            )
-            html = sanitize_dictionary_html(render_canonical_html(canonical))
+                html = sanitize_dictionary_html(render_canonical_html(canonical))
+                if format == "html":
+                    return HTMLResponse(content=html)
+                resolution = f"Bøjningsopslag: {q} → {lemma}" if q.strip().lower() != lemma.strip().lower() else f"Direkte opslag: {lemma}"
+                return {
+                    "word": q,
+                    "headword": lemma,
+                    "found": True,
+                    "html": html,
+                    "source": "cor_sem",
+                    "resolution": resolution,
+                }
+
+        # 4. Fallback to morphological compound synthesis (dernedefra, uefterrettelig)
+        synth = synthesize_compound_entry(word, db)
+        if synth:
+            html = sanitize_dictionary_html(render_canonical_html(synth))
             if format == "html":
                 return HTMLResponse(content=html)
-            resolution = f"Bøjningsopslag: {q} → {lemma}" if q.strip().lower() != lemma.strip().lower() else f"Direkte opslag: {lemma}"
+            resolution = f"Morfologisk opslag: {q} → {synth.headword}" if q.strip().lower() != synth.headword.strip().lower() else f"Direkte opslag: {synth.headword}"
             return {
                 "word": q,
-                "headword": lemma,
+                "headword": synth.headword,
                 "found": True,
                 "html": html,
-                "source": "cor_sem",
+                "source": "morphology",
                 "resolution": resolution,
             }
 
-    # 4. Fallback to morphological compound synthesis (dernedefra, uefterrettelig)
-    synth = synthesize_compound_entry(word, db)
-    if synth:
-        html = sanitize_dictionary_html(render_canonical_html(synth))
-        if format == "html":
-            return HTMLResponse(content=html)
-        resolution = f"Morfologisk opslag: {q} → {synth.headword}" if q.strip().lower() != synth.headword.strip().lower() else f"Direkte opslag: {synth.headword}"
-        return {
-            "word": q,
-            "headword": synth.headword,
-            "found": True,
-            "html": html,
-            "source": "morphology",
-            "resolution": resolution,
-        }
-
-    # 5. Fallback to Scraper
-    scraper = HistoricalScraper(db)
-    res = scraper.fetch_word_definition(word, allow_remote=True)
-    if res:
-        html = sanitize_dictionary_html(res["html_content"])
-        if format == "html":
-            return HTMLResponse(content=html)
-        resolution = f"Opslag ({res.get('source', 'ODS')}): {res['headword']}"
-        return {
-            "word": q,
-            "headword": res["headword"],
-            "found": True,
-            "html": html,
-            "source": res.get("source", "scraper"),
-            "resolution": resolution,
-        }
+        # 5. Fallback to Scraper
+        scraper = HistoricalScraper(db)
+        res = scraper.fetch_word_definition(word, allow_remote=True)
+        if res:
+            html = sanitize_dictionary_html(res["html_content"])
+            if format == "html":
+                return HTMLResponse(content=html)
+            resolution = f"Opslag ({res.get('source', 'ODS')}): {res['headword']}"
+            return {
+                "word": q,
+                "headword": res["headword"],
+                "found": True,
+                "html": html,
+                "source": res.get("source", "scraper"),
+                "resolution": resolution,
+            }
 
     safe_q = html_lib.escape(q, quote=True)
     fallback_html = f"<div style='color:#666;font-style:italic;'>Ingen definition fundet for »{safe_q}«.</div>"

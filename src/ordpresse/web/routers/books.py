@@ -21,7 +21,12 @@ import httpx
 from pydantic import BaseModel
 
 from ordpresse.db import Database
-from ordpresse.net_security import SSRFError, validate_outbound_url
+from ordpresse.net_security import (
+    SSRFError,
+    safe_httpx_open_stream,
+    safe_resolve_under,
+    validate_outbound_url,
+)
 from ordpresse.services.epub_laundry import LaundryOptions
 from ordpresse.services.fxl_converter import is_fixed_layout_epub_file
 from ordpresse.services.goodreads_sync import normalize_isbn
@@ -38,6 +43,7 @@ from ordpresse.services.opds_service import (
 from ordpresse.web.auth import (
     extract_request_api_key,
     get_client_ip,
+    is_external_request,
     is_lan_auth_bypassed,
     verify_api_key,
     verify_session_token,
@@ -302,9 +308,10 @@ def extract_epub_cover_bytes(epub_bytes: bytes) -> Optional[bytes]:
 def _authorize_books_request(request: Request, db: Database, missing_detail: str) -> None:
     if is_lan_auth_bypassed(request):
         return
-    token = request.cookies.get("ordpresse_session")
-    if token and verify_session_token(token, db):
-        return
+    if not is_external_request(request):
+        token = request.cookies.get("ordpresse_session")
+        if token and verify_session_token(token, db):
+            return
     raw_key = extract_request_api_key(request)
     if raw_key:
         verify_api_key(raw_key, db, client_ip=get_client_ip(request))
@@ -312,22 +319,32 @@ def _authorize_books_request(request: Request, db: Database, missing_detail: str
     raise HTTPException(status_code=401, detail=missing_detail)
 
 
+def _require_books_session(request: Request, db: Database, missing_detail: str) -> None:
+    """Require LAN admin session cookie (API keys are read-only on /api/books/*)."""
+    if is_lan_auth_bypassed(request):
+        return
+    if not is_external_request(request):
+        token = request.cookies.get("ordpresse_session")
+        if token and verify_session_token(token, db):
+            return
+    raise HTTPException(status_code=401, detail=missing_detail)
+
+
 @router.get("/api/books/{md5}/librarian-metadata")
 def api_get_book_librarian_metadata(md5: str, request: Request):
     """Return structured Goodreads Librarian metadata extracted from an archived EPUB."""
-    db = Database()
-    _authorize_books_request(request, db, "Log venligst ind for at se bogmetadata.")
-
-    match = db.get_downloaded_book(md5.strip().lower())
+    with Database() as db:
+        _authorize_books_request(request, db, "Log venligst ind for at se bogmetadata.")
+        match = db.get_downloaded_book(md5.strip().lower())
     if not match:
         raise HTTPException(status_code=404, detail="Bog ikke fundet i arkivet.")
 
     books_dir = get_books_dir().resolve()
-    book_path = (books_dir / Path(str(match["filename"]).replace("\\", "/")).name).resolve()
-    if not book_path.is_relative_to(books_dir) or not book_path.exists():
+    book_path = safe_resolve_under(books_dir, str(match["filename"]))
+    if book_path is None or not book_path.exists():
         raise HTTPException(status_code=404, detail="EPUB-filen blev ikke fundet på disken.")
 
-    return extract_full_epub_librarian_metadata(book_path.read_bytes(), fallback_filename=match["filename"])
+    return extract_full_epub_librarian_metadata(book_path.read_bytes(), fallback_filename=book_path.name)
 
 
 async def load_or_fetch_book_cover_jpeg(md5: str, db: Database) -> Optional[bytes]:
@@ -413,17 +430,17 @@ async def load_or_fetch_book_cover_jpeg(md5: str, db: Database) -> Optional[byte
 @router.get("/api/books/{md5}/cover")
 async def api_get_book_cover(md5: str, request: Request):
     """Serve normalized JPEG cover for an archived book (EPUB embedded first, then ISBN/metadata fallback)."""
-    db = Database()
-    _authorize_books_request(request, db, "Log venligst ind for at se bogforsider.")
+    with Database() as db:
+        _authorize_books_request(request, db, "Log venligst ind for at se bogforsider.")
 
-    clean_md5 = md5.strip().lower()
-    if not re.match(r"^[0-9a-f]{32}$", clean_md5):
-        raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
+        clean_md5 = md5.strip().lower()
+        if not re.match(r"^[0-9a-f]{32}$", clean_md5):
+            raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
 
-    if not db.get_downloaded_book(clean_md5):
-        raise HTTPException(status_code=404, detail="Bog ikke fundet i arkivet.")
+        if not db.get_downloaded_book(clean_md5):
+            raise HTTPException(status_code=404, detail="Bog ikke fundet i arkivet.")
 
-    jpeg = await load_or_fetch_book_cover_jpeg(clean_md5, db)
+        jpeg = await load_or_fetch_book_cover_jpeg(clean_md5, db)
     if not jpeg:
         raise HTTPException(status_code=404, detail="Ingen forside fundet for bogen.")
     return Response(
@@ -436,9 +453,9 @@ async def api_get_book_cover(md5: str, request: Request):
 @router.get("/api/books")
 def api_list_books(request: Request):
     """List all downloaded books in the local archive (session or API key protected)."""
-    db = Database()
-    _authorize_books_request(request, db, "Log venligst ind for at se bogarkivet.")
-    books = db.list_downloaded_books()
+    with Database() as db:
+        _authorize_books_request(request, db, "Log venligst ind for at se bogarkivet.")
+        books = db.list_downloaded_books()
     books_dir = get_books_dir()
     books_root = books_dir.resolve()
     enriched = []
@@ -467,18 +484,18 @@ class ConvertBookPayload(BaseModel):
 @router.post("/api/books/{md5}/convert")
 async def api_convert_book(md5: str, payload: ConvertBookPayload, request: Request):
     """Convert an archived EPUB (e.g. Fixed-Layout/comic) into PDF or CBZ via Headless Chromium."""
-    db = Database()
-    _authorize_books_request(request, db, "Log venligst ind for at konvertere bøger.")
+    with Database() as db:
+        _require_books_session(request, db, "Log venligst ind for at konvertere bøger.")
 
-    cleaned_md5 = md5.strip().lower()
-    if not re.match(r"^[0-9a-fA-F]{32}$", cleaned_md5):
-        raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
+        cleaned_md5 = md5.strip().lower()
+        if not re.match(r"^[0-9a-fA-F]{32}$", cleaned_md5):
+            raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
 
-    fmt = (payload.output_format or "pdf").strip().lower()
-    if fmt not in ("pdf", "cbz"):
-        raise HTTPException(status_code=400, detail="Formatet skal være 'pdf' eller 'cbz'.")
+        fmt = (payload.output_format or "pdf").strip().lower()
+        if fmt not in ("pdf", "cbz"):
+            raise HTTPException(status_code=400, detail="Formatet skal være 'pdf' eller 'cbz'.")
 
-    book = db.get_downloaded_book(cleaned_md5)
+        book = db.get_downloaded_book(cleaned_md5)
     if not book:
         raise HTTPException(status_code=404, detail="Bogen blev ikke fundet i arkivet.")
 
@@ -522,37 +539,62 @@ async def api_convert_book(md5: str, payload: ConvertBookPayload, request: Reque
                 status_code=502,
                 detail=ticket.get("message") or "Kunne ikke finde spejl-kilde til at genhente rå EPUB.",
             )
-        try:
-            safe_dl_url = validate_outbound_url(ticket["download_url"], resolve_dns=False)
-        except SSRFError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail="Spejlets download-URL blev afvist af sikkerhedspolitik.",
-            ) from exc
-
         from ordpresse.services.mirror_prober import BROWSER_UA
 
+        tmp_src = books_dir / f".{safe_fn}.{uuid.uuid4().hex[:8]}.tmp"
         async with httpx.AsyncClient(
             verify=True,
             headers={"User-Agent": BROWSER_UA},
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=httpx.Timeout(300.0, connect=20.0),
         ) as client:
-            resp = await client.get(safe_dl_url)
-
-        if resp.status_code != 200 or len(resp.content) < 100 or not resp.content.startswith(b"PK\x03\x04"):
-            raise HTTPException(
-                status_code=502,
-                detail=f"Genhentning fra spejl gav ingen gyldig EPUB (HTTP {resp.status_code}).",
-            )
-        raw_bytes = resp.content
-        tmp_src = books_dir / f".{safe_fn}.{uuid.uuid4().hex[:8]}.tmp"
-        try:
-            tmp_src.write_bytes(raw_bytes)
-            os.replace(tmp_src, src_path)
-        except Exception:
-            tmp_src.unlink(missing_ok=True)
-            raise
+            stream_cm = None
+            stream_exc: tuple[object, object, object] = (None, None, None)
+            try:
+                try:
+                    stream_cm, resp = await safe_httpx_open_stream(client, ticket["download_url"])
+                except SSRFError as exc:
+                    raise HTTPException(
+                        status_code=502,
+                        detail="Spejlets download-URL blev afvist af sikkerhedspolitik.",
+                    ) from exc
+                if resp.status_code != 200:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Genhentning fra spejl gav ingen gyldig EPUB (HTTP {resp.status_code}).",
+                    )
+                raw_cl = str((getattr(resp, "headers", None) or {}).get("content-length") or "").strip()
+                expected_cl = int(raw_cl) if raw_cl.isdigit() and int(raw_cl) > 0 else 0
+                if expected_cl > MAX_UPLOAD_EPUB_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="EPUB-filen overstiger den maksimale størrelse (100 MB).",
+                    )
+                chunks: list[bytes] = []
+                total_len = 0
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                    total_len += len(chunk)
+                    if total_len > MAX_UPLOAD_EPUB_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="EPUB-filen overstiger den maksimale størrelse (100 MB).",
+                        )
+                    chunks.append(chunk)
+                raw_bytes = b"".join(chunks)
+                if len(raw_bytes) < 100 or not raw_bytes.startswith(b"PK\x03\x04"):
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Genhentning fra spejl gav ingen gyldig EPUB (HTTP {resp.status_code}).",
+                    )
+                tmp_src.write_bytes(raw_bytes)
+                os.replace(tmp_src, src_path)
+            except BaseException as exc:
+                stream_exc = (type(exc), exc, exc.__traceback__)
+                tmp_src.unlink(missing_ok=True)
+                raise
+            finally:
+                if stream_cm is not None:
+                    await stream_cm.__aexit__(*stream_exc)
     else:
         if not src_path.is_file():
             raise HTTPException(status_code=404, detail="EPUB-filen mangler på disken.")
@@ -563,15 +605,16 @@ async def api_convert_book(md5: str, payload: ConvertBookPayload, request: Reque
     author = opf_author if opf_author != "Ukendt forfatter" else normalize_author_name(author)
 
     if payload.refetch_source:
-        db.save_downloaded_book(
-            md5=cleaned_md5,
-            title=title,
-            author=author,
-            filename=safe_fn,
-            size_bytes=len(raw_bytes),
-            format="epub",
-            download_source=str(book.get("download_source") or "mirror_refetch"),
-        )
+        with Database() as db:
+            db.save_downloaded_book(
+                md5=cleaned_md5,
+                title=title,
+                author=author,
+                filename=safe_fn,
+                size_bytes=len(raw_bytes),
+                format="epub",
+                download_source=str(book.get("download_source") or "mirror_refetch"),
+            )
 
     try:
         conv = await fxl_converter.convert_epub(raw_bytes, output_format=fmt)
@@ -588,32 +631,33 @@ async def api_convert_book(md5: str, payload: ConvertBookPayload, request: Reque
     if not out_target.is_relative_to(books_root):
         raise HTTPException(status_code=400, detail="Ugyldigt output-filnavn.")
 
-    if out_target.exists():
-        existing_conflict = any(
-            str(b.get("filename") or "") == out_fn and str(b.get("md5") or "").lower() != out_md5
-            for b in db.list_downloaded_books()
+    with Database() as db:
+        if out_target.exists():
+            existing_conflict = any(
+                str(b.get("filename") or "") == out_fn and str(b.get("md5") or "").lower() != out_md5
+                for b in db.list_downloaded_books()
+            )
+            if existing_conflict:
+                out_fn = f"{Path(out_fn).stem}_{out_md5[:8]}.{fmt}"
+                out_target = (books_dir / out_fn).resolve()
+
+        tmp_out = books_dir / f".{out_fn}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp_out.write_bytes(conv.output_bytes)
+            os.replace(tmp_out, out_target)
+        except Exception:
+            tmp_out.unlink(missing_ok=True)
+            raise
+
+        db.save_downloaded_book(
+            md5=out_md5,
+            title=title,
+            author=author,
+            filename=out_fn,
+            size_bytes=len(conv.output_bytes),
+            format=fmt,
+            download_source=f"fxl_convert:{cleaned_md5}",
         )
-        if existing_conflict:
-            out_fn = f"{Path(out_fn).stem}_{out_md5[:8]}.{fmt}"
-            out_target = (books_dir / out_fn).resolve()
-
-    tmp_out = books_dir / f".{out_fn}.{uuid.uuid4().hex[:8]}.tmp"
-    try:
-        tmp_out.write_bytes(conv.output_bytes)
-        os.replace(tmp_out, out_target)
-    except Exception:
-        tmp_out.unlink(missing_ok=True)
-        raise
-
-    db.save_downloaded_book(
-        md5=out_md5,
-        title=title,
-        author=author,
-        filename=out_fn,
-        size_bytes=len(conv.output_bytes),
-        format=fmt,
-        download_source=f"fxl_convert:{cleaned_md5}",
-    )
 
     try:
         cover_dir = _get_cover_cache_dir()
@@ -787,9 +831,9 @@ def normalize_archive_books(db: Database, books_dir: Optional[Path] = None) -> d
 @router.post("/api/books/normalize")
 def api_normalize_books(request: Request):
     """Normalize metadata and canonical filenames across all archived books."""
-    db = Database()
-    _authorize_books_request(request, db, "Log venligst ind for at normalisere bogarkivet.")
-    return normalize_archive_books(db)
+    with Database() as db:
+        _require_books_session(request, db, "Log venligst ind for at normalisere bogarkivet.")
+        return normalize_archive_books(db)
 
 
 class QueueDownloadPayload(BaseModel):
@@ -805,102 +849,102 @@ class QueueDownloadPayload(BaseModel):
 @router.post("/api/books/jobs/download")
 async def api_queue_book_download(payload: QueueDownloadPayload, request: Request):
     """Queue a book download from mirrors into the background worker (returns HTTP 202)."""
-    db = Database()
-    _authorize_books_request(request, db, "Log venligst ind for at sætte bøger i download-kø.")
+    with Database() as db:
+        _require_books_session(request, db, "Log venligst ind for at sætte bøger i download-kø.")
 
-    cleaned_md5 = payload.md5.strip().lower()
-    if not re.match(r"^[0-9a-fA-F]{32}$", cleaned_md5):
-        raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
+        cleaned_md5 = payload.md5.strip().lower()
+        if not re.match(r"^[0-9a-fA-F]{32}$", cleaned_md5):
+            raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
 
-    conv = (payload.convert_to or "").strip().lstrip(".").lower()
-    if conv and conv not in ("pdf", "cbz"):
-        raise HTTPException(status_code=400, detail="Konvertering skal være 'pdf' eller 'cbz'.")
+        conv = (payload.convert_to or "").strip().lstrip(".").lower()
+        if conv and conv not in ("pdf", "cbz"):
+            raise HTTPException(status_code=400, detail="Konvertering skal være 'pdf' eller 'cbz'.")
 
-    books_dir = get_books_dir()
-    if conv:
-        target_src = f"fxl_convert:{cleaned_md5}"
-        for b in db.list_downloaded_books():
+        books_dir = get_books_dir()
+        if conv:
+            target_src = f"fxl_convert:{cleaned_md5}"
+            for b in db.list_downloaded_books():
+                if (
+                    str(b.get("download_source") or "").strip().lower() == target_src
+                    and str(b.get("format") or "").strip().lower() == conv
+                    and (books_dir / Path(str(b["filename"]).replace("\\", "/")).name).is_file()
+                ):
+                    return {
+                        "status": "already_exists",
+                        "message": f"'{b['title']}' ({conv.upper()}) findes allerede i bogarkivet og OPDS.",
+                        "book": b,
+                    }
+
+            existing = db.get_downloaded_book(cleaned_md5)
             if (
-                str(b.get("download_source") or "").strip().lower() == target_src
-                and str(b.get("format") or "").strip().lower() == conv
-                and (books_dir / Path(str(b["filename"]).replace("\\", "/")).name).is_file()
+                existing
+                and str(existing.get("format") or "epub").strip().lower() == "epub"
+                and (books_dir / Path(str(existing["filename"]).replace("\\", "/")).name).is_file()
             ):
-                return {
-                    "status": "already_exists",
-                    "message": f"'{b['title']}' ({conv.upper()}) findes allerede i bogarkivet og OPDS.",
-                    "book": b,
-                }
+                job = book_job_queue.enqueue_convert(
+                    md5=cleaned_md5,
+                    output_format=conv,
+                    refetch_source=False,
+                    title=str(existing.get("title") or payload.title or ""),
+                    author=str(existing.get("author") or payload.author or ""),
+                )
+                return JSONResponse(
+                    status_code=202,
+                    content={
+                        "status": "queued",
+                        "message": f"'{job.title}' konverteres fra arkivet til {conv.upper()} i baggrunden.",
+                        "job": job.to_dict(),
+                    },
+                )
 
-        existing = db.get_downloaded_book(cleaned_md5)
-        if (
-            existing
-            and str(existing.get("format") or "epub").strip().lower() == "epub"
-            and (books_dir / Path(str(existing["filename"]).replace("\\", "/")).name).is_file()
-        ):
-            job = book_job_queue.enqueue_convert(
-                md5=cleaned_md5,
-                output_format=conv,
-                refetch_source=False,
-                title=str(existing.get("title") or payload.title or ""),
-                author=str(existing.get("author") or payload.author or ""),
-            )
+            try:
+                job = book_job_queue.enqueue_download(
+                    md5=cleaned_md5,
+                    title=payload.title,
+                    author=payload.author,
+                    target_format=payload.format,
+                    convert_to=conv,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             return JSONResponse(
                 status_code=202,
                 content={
                     "status": "queued",
-                    "message": f"'{job.title}' konverteres fra arkivet til {conv.upper()} i baggrunden.",
+                    "message": f"'{job.title}' er sat i kø til download og {conv.upper()}-konvertering.",
                     "job": job.to_dict(),
                 },
             )
 
-        try:
-            job = book_job_queue.enqueue_download(
-                md5=cleaned_md5,
-                title=payload.title,
-                author=payload.author,
-                target_format=payload.format,
-                convert_to=conv,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        existing = db.get_downloaded_book(cleaned_md5)
+        if existing and (books_dir / Path(str(existing["filename"]).replace("\\", "/")).name).is_file():
+            return {
+                "status": "already_exists",
+                "message": f"'{existing['title']}' findes allerede i bogarkivet og OPDS.",
+                "book": existing,
+            }
+
+        job = book_job_queue.enqueue_download(
+            md5=cleaned_md5,
+            title=payload.title,
+            author=payload.author,
+            target_format=payload.format,
+        )
         return JSONResponse(
             status_code=202,
             content={
                 "status": "queued",
-                "message": f"'{job.title}' er sat i kø til download og {conv.upper()}-konvertering.",
+                "message": f"'{job.title}' er sat i baggrunds-downloadkøen.",
                 "job": job.to_dict(),
             },
         )
-
-    existing = db.get_downloaded_book(cleaned_md5)
-    if existing and (books_dir / Path(str(existing["filename"]).replace("\\", "/")).name).is_file():
-        return {
-            "status": "already_exists",
-            "message": f"'{existing['title']}' findes allerede i bogarkivet og OPDS.",
-            "book": existing,
-        }
-
-    job = book_job_queue.enqueue_download(
-        md5=cleaned_md5,
-        title=payload.title,
-        author=payload.author,
-        target_format=payload.format,
-    )
-    return JSONResponse(
-        status_code=202,
-        content={
-            "status": "queued",
-            "message": f"'{job.title}' er sat i baggrunds-downloadkøen.",
-            "job": job.to_dict(),
-        },
-    )
 
 
 @router.get("/api/books/jobs")
 def api_list_book_jobs(request: Request):
     """List background download and conversion jobs."""
-    db = Database()
-    _authorize_books_request(request, db, "Log venligst ind for at se baggrundsjobs.")
+    with Database() as db:
+        _authorize_books_request(request, db, "Log venligst ind for at se baggrundsjobs.")
     return {
         "status": "ok",
         "active_count": book_job_queue.active_count(),
@@ -911,8 +955,8 @@ def api_list_book_jobs(request: Request):
 @router.delete("/api/books/jobs/{job_id}")
 def api_delete_book_job(job_id: str, request: Request):
     """Dismiss a finished/failed job or cancel a queued job."""
-    db = Database()
-    _authorize_books_request(request, db, "Log venligst ind for at håndtere baggrundsjobs.")
+    with Database() as db:
+        _require_books_session(request, db, "Log venligst ind for at håndtere baggrundsjobs.")
     removed = book_job_queue.remove_or_cancel_job(job_id.strip())
     return {"status": "ok", "removed": removed}
 
@@ -930,8 +974,8 @@ async def api_upload_book(
     e-ink image downsampling, and pre-warmed lexical dictionary cache).
     Saves to data/books/<canonical_filename> and registers in OPDS downloaded_books.
     """
-    db = Database()
-    _authorize_books_request(request, db, "Log venligst ind for at uploade bøger.")
+    with Database() as db:
+        _require_books_session(request, db, "Log venligst ind for at uploade bøger.")
 
     filename = file.filename or "book.epub"
     if not filename.lower().endswith(".epub"):
@@ -987,31 +1031,32 @@ async def api_upload_book(
     if not target_path.is_relative_to(books_dir.resolve()):
         raise HTTPException(status_code=400, detail="Ugyldigt filnavn.")
 
-    if target_path.exists():
-        existing_same_fn = any(
-            str(b.get("filename") or "") == clean_fn and str(b.get("md5") or "").lower() != final_md5
-            for b in db.list_downloaded_books()
+    with Database() as db:
+        if target_path.exists():
+            existing_same_fn = any(
+                str(b.get("filename") or "") == clean_fn and str(b.get("md5") or "").lower() != final_md5
+                for b in db.list_downloaded_books()
+            )
+            if existing_same_fn:
+                clean_fn = f"{Path(clean_fn).stem}_{final_md5[:8]}.epub"
+                target_path = (books_dir / clean_fn).resolve()
+
+        tmp_path = books_dir / f".{clean_fn}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            tmp_path.write_bytes(final_bytes)
+            os.replace(tmp_path, target_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        db.save_downloaded_book(
+            md5=final_md5,
+            title=title,
+            author=author,
+            filename=clean_fn,
+            size_bytes=len(final_bytes),
+            download_source="web_upload",
         )
-        if existing_same_fn:
-            clean_fn = f"{Path(clean_fn).stem}_{final_md5[:8]}.epub"
-            target_path = (books_dir / clean_fn).resolve()
-
-    tmp_path = books_dir / f".{clean_fn}.{uuid.uuid4().hex[:8]}.tmp"
-    try:
-        tmp_path.write_bytes(final_bytes)
-        os.replace(tmp_path, target_path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-    db.save_downloaded_book(
-        md5=final_md5,
-        title=title,
-        author=author,
-        filename=clean_fn,
-        size_bytes=len(final_bytes),
-        download_source="web_upload",
-    )
 
     return {
         "status": "ok",
@@ -1031,29 +1076,26 @@ async def api_upload_book(
 @router.delete("/api/books/{md5}")
 def api_delete_book(md5: str, request: Request):
     """Delete a book from database and physical disk (admin session required)."""
-    if not is_lan_auth_bypassed(request):
-        token = request.cookies.get("ordpresse_session")
-        if not token or not verify_session_token(token):
-            raise HTTPException(status_code=401, detail="Kræver administrator-adgang.")
+    with Database() as db:
+        _require_books_session(request, db, "Kræver administrator-adgang.")
 
-    cleaned_md5 = md5.strip().lower()
-    db = Database()
-    book = db.get_downloaded_book(cleaned_md5)
-    if book:
-        books_dir = get_books_dir()
-        safe_fn = Path(str(book["filename"]).replace("\\", "/")).name
-        target_file = (books_dir / safe_fn).resolve()
-        still_referenced = any(
-            str(b.get("filename") or "") == book["filename"]
-            and str(b.get("md5") or "").lower() != cleaned_md5
-            for b in db.list_downloaded_books()
-        )
-        db.delete_downloaded_book(cleaned_md5)
-        if not still_referenced and target_file.is_relative_to(books_dir.resolve()):
-            target_file.unlink(missing_ok=True)
-        try:
-            (_get_cover_cache_dir() / f"book_{cleaned_md5}.jpg").unlink(missing_ok=True)
-        except Exception:
-            pass
-        return {"status": "ok", "message": f"Bogen '{book['title']}' blev slettet fra arkivet."}
+        cleaned_md5 = md5.strip().lower()
+        book = db.get_downloaded_book(cleaned_md5)
+        if book:
+            books_dir = get_books_dir()
+            safe_fn = Path(str(book["filename"]).replace("\\", "/")).name
+            target_file = (books_dir / safe_fn).resolve()
+            still_referenced = any(
+                str(b.get("filename") or "") == book["filename"]
+                and str(b.get("md5") or "").lower() != cleaned_md5
+                for b in db.list_downloaded_books()
+            )
+            db.delete_downloaded_book(cleaned_md5)
+            if not still_referenced and target_file.is_relative_to(books_dir.resolve()):
+                target_file.unlink(missing_ok=True)
+            try:
+                (_get_cover_cache_dir() / f"book_{cleaned_md5}.jpg").unlink(missing_ok=True)
+            except Exception:
+                pass
+            return {"status": "ok", "message": f"Bogen '{book['title']}' blev slettet fra arkivet."}
     return {"status": "ok", "message": "Bogen fandtes ikke i arkivet."}

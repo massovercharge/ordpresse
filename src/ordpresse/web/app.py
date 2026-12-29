@@ -146,10 +146,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["https://ordnet.dk", "https://www.ordnet.dk"],
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Ordpresse-Token"],
 )
 
 static_path = Path(__file__).parent / "static"
@@ -214,7 +214,8 @@ async def enforce_two_zone_boundary_and_auth(request: Request, call_next):
         resp.headers["Cache-Control"] = "no-cache"
     elif (
         path in ("/login", "/logout", "/health")
-        or path.startswith("/api/books")
+        or clean_path == "/api/books"
+        or path.startswith("/api/books/")
         or is_opds_or_lookup
     ):
         resp = await call_next(request)
@@ -230,6 +231,7 @@ async def enforce_two_zone_boundary_and_auth(request: Request, call_next):
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("X-Frame-Options", "DENY")
     resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    resp.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
     return resp
 
 

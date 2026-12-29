@@ -159,22 +159,62 @@ def is_https_request(request: Request) -> bool:
     return first_proto == "https"
 
 
+_TRUSTED_PROXY_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("172.16.0.0/12"),
+)
+
+
+def _get_extra_trusted_proxies() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    raw = os.getenv("ORDPRESSE_TRUSTED_PROXIES", "").strip()
+    if not raw:
+        return []
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            logger.warning("Ignorerer ugyldig ORDPRESSE_TRUSTED_PROXIES-værdi: %r", token)
+    return nets
+
+
+def _is_trusted_proxy_peer(host: str) -> bool:
+    clean = host.strip()
+    if not clean:
+        return False
+    if clean in ("testclient", "localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(clean)
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        return any(ip in net for net in _TRUSTED_PROXY_NETWORKS) or any(
+            ip in net for net in _get_extra_trusted_proxies()
+        )
+    except ValueError:
+        return False
+
+
 def get_client_ip(request: Request) -> str:
-    """Extract best-effort client IP from Cloudflare/proxy headers or socket peer."""
-    cf_ip = request.headers.get("cf-connecting-ip", "").strip()
-    if cf_ip:
-        return cf_ip
-    xff = request.headers.get("x-forwarded-for", "").strip()
-    if xff:
-        first_ip = xff.split(",")[0].strip()
-        if first_ip:
-            return first_ip
-    x_real_ip = request.headers.get("x-real-ip", "").strip()
-    if x_real_ip:
-        return x_real_ip
-    if request.client and request.client.host:
-        return request.client.host.strip()
-    return "unknown"
+    """Extract client IP, trusting proxy headers only when the immediate peer is a trusted proxy."""
+    peer = request.client.host.strip() if request.client and request.client.host else ""
+    if peer and _is_trusted_proxy_peer(peer):
+        cf_ip = request.headers.get("cf-connecting-ip", "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
+        x_real_ip = request.headers.get("x-real-ip", "").strip()
+        if x_real_ip:
+            return x_real_ip
+    return peer or "unknown"
 
 
 _LAN_NETWORKS = (
@@ -208,8 +248,9 @@ def is_external_request(request: Request) -> bool:
 
     A request is External if:
     1. CF-Connecting-IP or Cf-Ray header is present, OR
-    2. X-Forwarded-For / X-Real-IP header is present and its client IP is unparseable or NOT private/loopback, OR
-    3. request.client.host is NOT a private/local IP (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, ::1, or testclient).
+    2. X-Forwarded-For header is present and ANY hop is empty, unparseable, or NOT private/loopback, OR
+    3. X-Real-IP header is present and its client IP is unparseable or NOT private/loopback, OR
+    4. request.client.host is NOT a private/local IP (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, ::1, or testclient).
     """
     headers = request.headers
     if "cf-connecting-ip" in headers or "cf-ray" in headers:
@@ -217,9 +258,9 @@ def is_external_request(request: Request) -> bool:
 
     xff = headers.get("x-forwarded-for", "").strip()
     if xff:
-        first_ip = xff.split(",")[0].strip()
-        if not _is_private_or_loopback_ip(first_ip):
-            return True
+        for hop in xff.split(","):
+            if not _is_private_or_loopback_ip(hop.strip()):
+                return True
 
     x_real_ip = headers.get("x-real-ip", "").strip()
     if x_real_ip:

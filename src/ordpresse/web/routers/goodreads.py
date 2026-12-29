@@ -27,6 +27,7 @@ from ordpresse.services.goodreads_sync import (
     WTR_START_THRESHOLD_PCT,
     evaluate_auto_sync_eligibility,
 )
+from ordpresse.web.routers.opds import _resolve_safe_base_url
 from ordpresse.web.state import crosspoint_service, goodreads_service
 
 logger = logging.getLogger(__name__)
@@ -540,13 +541,14 @@ def _build_unified_books(
 @router.get("/api/v1/goodreads/status")
 def get_goodreads_status_admin():
     """Return Goodreads sync configuration (cookie masked), unified books, mappings, queue, and Want-to-Read summary."""
-    db = Database()
-    cfg = db.get_goodreads_config()
-    wtr = db.list_goodreads_want_to_read(limit=500)
-    mappings = db.list_goodreads_mappings(limit=200)
-    queue = db.list_goodreads_queue(limit=100)
-    cp_snapshots = db.list_crosspoint_snapshots(limit=100)
-    reading_progress = db.list_reading_progress(limit=200)
+    with Database() as db:
+        cfg = db.get_goodreads_config()
+        wtr = db.list_goodreads_want_to_read(limit=500)
+        mappings = db.list_goodreads_mappings(limit=200)
+        queue = db.list_goodreads_queue(limit=100)
+        cp_snapshots = db.list_crosspoint_snapshots(limit=100)
+        reading_progress = db.list_reading_progress(limit=200)
+        unified_books = _build_unified_books(db, cfg, mappings, cp_snapshots, reading_progress, wtr)
 
     gr_configured = bool(cfg.get("cookie_header"))
     if cfg["enabled"] and cfg.get("session_valid"):
@@ -568,7 +570,6 @@ def get_goodreads_status_admin():
     else:
         cp_status = "unconfigured"
 
-    unified_books = _build_unified_books(db, cfg, mappings, cp_snapshots, reading_progress, wtr)
     start_thresh = float(cfg.get("start_threshold_pct", 10.0))
 
     return {
@@ -623,19 +624,26 @@ def get_goodreads_status_admin():
 @router.post("/api/v1/goodreads/config")
 async def save_goodreads_config_admin(payload: GoodreadsConfigPayload):
     """Save Goodreads settings/cookie, optionally verify session, refresh Want-to-Read, and flush queue."""
-    db = Database()
+    if payload.notify_webhook_url is not None and payload.notify_webhook_url.strip():
+        is_real_client = httpx.AsyncClient is _REAL_HTTPX_ASYNC_CLIENT
+        try:
+            validate_outbound_url(payload.notify_webhook_url.strip(), resolve_dns=is_real_client)
+        except SSRFError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     cleaned_cookie: Optional[str] = None
     if payload.cookie_header is not None and payload.cookie_header.strip() != "":
         cleaned_cookie = extract_cookie_header_from_input(payload.cookie_header)
 
-    saved = db.save_goodreads_config(
-        enabled=payload.enabled,
-        cookie_header=cleaned_cookie,
-        notify_webhook_url=payload.notify_webhook_url,
-        min_progress_delta=payload.min_progress_delta,
-        start_threshold_pct=payload.start_threshold_pct,
-        finish_threshold_pct=payload.finish_threshold_pct,
-    )
+    with Database() as db:
+        saved = db.save_goodreads_config(
+            enabled=payload.enabled,
+            cookie_header=cleaned_cookie,
+            notify_webhook_url=payload.notify_webhook_url,
+            min_progress_delta=payload.min_progress_delta,
+            start_threshold_pct=payload.start_threshold_pct,
+            finish_threshold_pct=payload.finish_threshold_pct,
+        )
 
     verification = None
     flushed = None
@@ -674,8 +682,8 @@ async def verify_goodreads_session_admin():
 @router.get("/api/v1/goodreads/want-to-read")
 def list_want_to_read_admin():
     """List cached Goodreads Want-to-Read shelf books."""
-    db = Database()
-    return {"items": db.list_goodreads_want_to_read(limit=500)}
+    with Database() as db:
+        return {"items": db.list_goodreads_want_to_read(limit=500)}
 
 
 @router.post("/api/v1/goodreads/want-to-read/refresh")
@@ -720,7 +728,8 @@ async def search_goodreads_mapping_editions_admin(book_key: str, payload: Option
 async def test_goodreads_webhook_admin(payload: Optional[GoodreadsWebhookTestPayload] = None):
     """Send a test notification to the configured (or unsaved input) Goodreads webhook URL."""
     opts = payload or GoodreadsWebhookTestPayload()
-    cfg = Database().get_goodreads_config()
+    with Database() as db:
+        cfg = db.get_goodreads_config()
     url = (opts.notify_webhook_url or cfg.get("notify_webhook_url") or "").strip()
     if not url:
         raise HTTPException(status_code=400, detail="Indtast en webhook-URL først.")
@@ -749,35 +758,36 @@ async def test_goodreads_webhook_admin(payload: Optional[GoodreadsWebhookTestPay
 @router.post("/api/v1/goodreads/mappings/{book_key}/ignore")
 def ignore_goodreads_mapping_admin(book_key: str):
     """Mark a book mapping as ignored so Ordpresse will not sync it to Goodreads."""
-    db = Database()
-    existing = db.get_goodreads_mapping(book_key=book_key)
-    if not existing:
-        raise HTTPException(status_code=404, detail="Bog-mapping ikke fundet.")
-    updated = db.upsert_goodreads_mapping({"book_key": book_key, "status": "ignored"})
-    db.clear_goodreads_queue_for_book(book_key)
+    with Database() as db:
+        existing = db.get_goodreads_mapping(book_key=book_key)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Bog-mapping ikke fundet.")
+        updated = db.upsert_goodreads_mapping({"book_key": book_key, "status": "ignored"})
+        db.clear_goodreads_queue_for_book(book_key)
     return {"status": "ok", "mapping": updated}
 
 
 @router.post("/api/v1/goodreads/books/sync")
 async def sync_unified_book_admin(payload: GoodreadsBookActionPayload):
     """Force-sync any book from the unified overview (CrossPoint, KOReader, or mapping) to Goodreads."""
-    db = Database()
-    existing = db.get_goodreads_mapping(
-        book_key=payload.book_key,
-        partial_md5=payload.partial_md5,
-        title=payload.title,
-        author=payload.author,
-    )
-    if existing and existing.get("status") == "ignored":
-        if str(existing.get("goodreads_book_id") or "").strip():
-            db.upsert_goodreads_mapping({"book_key": existing["book_key"], "status": "matched"})
-        else:
-            db.delete_goodreads_mapping(existing["book_key"])
-        existing = db.get_goodreads_mapping(book_key=existing["book_key"])
+    with Database() as db:
+        existing = db.get_goodreads_mapping(
+            book_key=payload.book_key,
+            partial_md5=payload.partial_md5,
+            title=payload.title,
+            author=payload.author,
+        )
+        if existing and existing.get("status") == "ignored":
+            if str(existing.get("goodreads_book_id") or "").strip():
+                db.upsert_goodreads_mapping({"book_key": existing["book_key"], "status": "matched"})
+            else:
+                db.delete_goodreads_mapping(existing["book_key"])
+            existing = db.get_goodreads_mapping(book_key=existing["book_key"])
 
-    md5 = (payload.partial_md5 or (existing or {}).get("partial_md5") or "").strip().lower()
-    snap = db.get_crosspoint_snapshot(md5 or payload.book_key) if (md5 or payload.book_key) else None
-    prog = db.find_reading_progress(partial_md5=md5, title=payload.title, author=payload.author)
+        md5 = (payload.partial_md5 or (existing or {}).get("partial_md5") or "").strip().lower()
+        snap = db.get_crosspoint_snapshot(md5 or payload.book_key) if (md5 or payload.book_key) else None
+        prog = db.find_reading_progress(partial_md5=md5, title=payload.title, author=payload.author)
+        finish_thresh = float(db.get_goodreads_config().get("finish_threshold_pct", 98.0))
 
     title = payload.title or (existing or {}).get("title") or (snap or {}).get("title") or (prog or {}).get("title") or ""
     author = payload.author or (existing or {}).get("author") or (snap or {}).get("authors") or (prog or {}).get("author") or ""
@@ -793,7 +803,6 @@ async def sync_unified_book_admin(payload: GoodreadsBookActionPayload):
     else:
         pct = float((existing or {}).get("last_synced_pct") or 0.0)
 
-    finish_thresh = float(db.get_goodreads_config().get("finish_threshold_pct", 98.0))
     cp_status = str((snap or {}).get("status") or "").lower()
     is_finished = (
         bool(payload.finished)
@@ -814,65 +823,66 @@ async def sync_unified_book_admin(payload: GoodreadsBookActionPayload):
         event_date=event_date,
     )
     if res.get("status") == "synced" and snap:
-        db.upsert_crosspoint_snapshot({**snap, "synced_to_goodreads": 1})
+        with Database() as db:
+            db.upsert_crosspoint_snapshot({**snap, "synced_to_goodreads": 1})
     return res
 
 
 @router.post("/api/v1/goodreads/books/ignore")
 def ignore_unified_book_admin(payload: GoodreadsBookActionPayload):
     """Ignore any book (already mapped or local-only) so it never auto-syncs to Goodreads."""
-    db = Database()
-    existing = db.get_goodreads_mapping(
-        book_key=payload.book_key,
-        partial_md5=payload.partial_md5,
-        title=payload.title,
-        author=payload.author,
-    )
-    if not existing and not payload.book_key.strip() and not payload.partial_md5.strip() and not payload.title.strip():
-        raise HTTPException(status_code=400, detail="Mangler bog-identifikator.")
-    upsert_data = {
-        "book_key": (existing or {}).get("book_key") or payload.book_key,
-        "partial_md5": payload.partial_md5 or (existing or {}).get("partial_md5", ""),
-        "title": payload.title or (existing or {}).get("title", ""),
-        "author": payload.author or (existing or {}).get("author", ""),
-        "status": "ignored",
-    }
-    updated = db.upsert_goodreads_mapping(upsert_data)
-    db.clear_goodreads_queue_for_book(updated["book_key"])
+    with Database() as db:
+        existing = db.get_goodreads_mapping(
+            book_key=payload.book_key,
+            partial_md5=payload.partial_md5,
+            title=payload.title,
+            author=payload.author,
+        )
+        if not existing and not payload.book_key.strip() and not payload.partial_md5.strip() and not payload.title.strip():
+            raise HTTPException(status_code=400, detail="Mangler bog-identifikator.")
+        upsert_data = {
+            "book_key": (existing or {}).get("book_key") or payload.book_key,
+            "partial_md5": payload.partial_md5 or (existing or {}).get("partial_md5", ""),
+            "title": payload.title or (existing or {}).get("title", ""),
+            "author": payload.author or (existing or {}).get("author", ""),
+            "status": "ignored",
+        }
+        updated = db.upsert_goodreads_mapping(upsert_data)
+        db.clear_goodreads_queue_for_book(updated["book_key"])
     return {"status": "ok", "mapping": updated}
 
 
 @router.post("/api/v1/goodreads/books/restore")
 def restore_unified_book_admin(payload: GoodreadsBookActionPayload):
     """Restore an ignored book or cancel an edition switch back to its previous state."""
-    db = Database()
-    existing = db.get_goodreads_mapping(
-        book_key=payload.book_key,
-        partial_md5=payload.partial_md5,
-        title=payload.title,
-        author=payload.author,
-    )
-    if not existing:
-        raise HTTPException(status_code=404, detail="Bog-mapping ikke fundet.")
-    if str(existing.get("goodreads_book_id") or "").strip():
-        updated = db.upsert_goodreads_mapping({"book_key": existing["book_key"], "status": "matched"})
-        return {"status": "ok", "restored_to": "matched", "mapping": updated}
-    deleted = db.delete_goodreads_mapping(existing["book_key"])
+    with Database() as db:
+        existing = db.get_goodreads_mapping(
+            book_key=payload.book_key,
+            partial_md5=payload.partial_md5,
+            title=payload.title,
+            author=payload.author,
+        )
+        if not existing:
+            raise HTTPException(status_code=404, detail="Bog-mapping ikke fundet.")
+        if str(existing.get("goodreads_book_id") or "").strip():
+            updated = db.upsert_goodreads_mapping({"book_key": existing["book_key"], "status": "matched"})
+            return {"status": "ok", "restored_to": "matched", "mapping": updated}
+        deleted = db.delete_goodreads_mapping(existing["book_key"])
     return {"status": "ok", "restored_to": "local", "deleted": deleted}
 
 
 @router.delete("/api/v1/goodreads/mappings/{book_key}")
 def delete_goodreads_mapping_admin(book_key: str):
     """Remove a Goodreads book mapping so it can be re-matched on next sync."""
-    db = Database()
-    deleted = db.delete_goodreads_mapping(book_key)
+    with Database() as db:
+        deleted = db.delete_goodreads_mapping(book_key)
     return {"status": "ok", "deleted": deleted}
 
 
 @router.get("/api/v1/goodreads/extension.zip")
 def download_goodreads_extension_zip(request: Request):
     """Download a Manifest V3 browser extension ZIP for 1-click extraction of Goodreads HttpOnly cookies."""
-    origin = str(request.base_url).rstrip("/")
+    origin = _resolve_safe_base_url(request)
     zip_bytes = build_goodreads_extension_zip(origin)
     return Response(
         content=zip_bytes,
@@ -902,48 +912,48 @@ async def save_crosspoint_config_admin(payload: CrossPointConfigPayload):
             )
         except SSRFError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    db = Database()
-    auth_key: Optional[str] = None
-    if payload.crosspoint_auth_key is not None and payload.crosspoint_auth_key.strip():
-        auth_key = payload.crosspoint_auth_key.strip().lower()
-    elif payload.crosspoint_password is not None and payload.crosspoint_password.strip():
-        auth_key = hash_kosync_password(payload.crosspoint_password)
+    with Database() as db:
+        auth_key: Optional[str] = None
+        if payload.crosspoint_auth_key is not None and payload.crosspoint_auth_key.strip():
+            auth_key = payload.crosspoint_auth_key.strip().lower()
+        elif payload.crosspoint_password is not None and payload.crosspoint_password.strip():
+            auth_key = hash_kosync_password(payload.crosspoint_password)
 
-    username_to_save: Optional[str] = None
-    if payload.crosspoint_username is not None and payload.crosspoint_username.strip():
-        username_to_save = payload.crosspoint_username.strip()
+        username_to_save: Optional[str] = None
+        if payload.crosspoint_username is not None and payload.crosspoint_username.strip():
+            username_to_save = payload.crosspoint_username.strip()
 
-    saved = db.save_goodreads_config(
-        crosspoint_enabled=payload.crosspoint_enabled,
-        crosspoint_url=payload.crosspoint_url,
-        crosspoint_username=username_to_save,
-        crosspoint_auth_key=auth_key,
-        crosspoint_poll_seconds=payload.crosspoint_poll_seconds,
-    )
+        saved = db.save_goodreads_config(
+            crosspoint_enabled=payload.crosspoint_enabled,
+            crosspoint_url=payload.crosspoint_url,
+            crosspoint_username=username_to_save,
+            crosspoint_auth_key=auth_key,
+            crosspoint_poll_seconds=payload.crosspoint_poll_seconds,
+        )
 
-    verification = None
-    poll_result = None
-    if payload.verify:
-        if not saved.get("crosspoint_username"):
-            err = "Indtast dit CrossPoint-brugernavn (x-auth-user)."
-            db.save_goodreads_config(crosspoint_last_error=err)
-            verification = {"valid": False, "error": err}
-        elif not saved.get("crosspoint_auth_key"):
-            err = "Indtast din CrossPoint-adgangskode."
-            db.save_goodreads_config(crosspoint_last_error=err)
-            verification = {"valid": False, "error": err}
-        else:
-            verification = await crosspoint_service.verify_connection(
-                base_url=saved.get("crosspoint_url", DEFAULT_CROSSPOINT_SYNC_URL),
-                username=saved["crosspoint_username"],
-                auth_key=saved["crosspoint_auth_key"],
-            )
-            if not verification.get("valid"):
-                db.save_goodreads_config(crosspoint_last_error=verification.get("error", ""))
+        verification = None
+        poll_result = None
+        if payload.verify:
+            if not saved.get("crosspoint_username"):
+                err = "Indtast dit CrossPoint-brugernavn (x-auth-user)."
+                db.save_goodreads_config(crosspoint_last_error=err)
+                verification = {"valid": False, "error": err}
+            elif not saved.get("crosspoint_auth_key"):
+                err = "Indtast din CrossPoint-adgangskode."
+                db.save_goodreads_config(crosspoint_last_error=err)
+                verification = {"valid": False, "error": err}
             else:
-                db.save_goodreads_config(crosspoint_last_error="")
-                if payload.sync_now and saved.get("crosspoint_enabled"):
-                    poll_result = await crosspoint_service.poll_and_sync(goodreads_service)
+                verification = await crosspoint_service.verify_connection(
+                    base_url=saved.get("crosspoint_url", DEFAULT_CROSSPOINT_SYNC_URL),
+                    username=saved["crosspoint_username"],
+                    auth_key=saved["crosspoint_auth_key"],
+                )
+                if not verification.get("valid"):
+                    db.save_goodreads_config(crosspoint_last_error=verification.get("error", ""))
+                else:
+                    db.save_goodreads_config(crosspoint_last_error="")
+                    if payload.sync_now and saved.get("crosspoint_enabled"):
+                        poll_result = await crosspoint_service.poll_and_sync(goodreads_service)
 
     return {
         "status": "ok",

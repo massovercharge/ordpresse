@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from ordpresse.config import DEFAULT_BOOKNAME, OUTPUT_DIR
 from ordpresse.db import Database
+from ordpresse.net_security import safe_resolve_under
 from ordpresse.pipeline import Pipeline
 from ordpresse.services.opds_service import get_books_dir
 from ordpresse.sources.ods_scraper import parse_ods_html
@@ -171,15 +172,15 @@ async def start_build(
     # Include selected books from the local archive without copying/deleting originals
     md5_list = [m.strip().lower() for m in archive_book_md5s.replace("\n", ",").split(",") if m.strip()]
     if md5_list:
-        db = _get_database()
-        archived = {str(b.get("md5") or "").lower(): b for b in db.list_downloaded_books()}
+        with _get_database() as db:
+            archived = {str(b.get("md5") or "").lower(): b for b in db.list_downloaded_books()}
         books_dir = get_books_dir()
         for md5 in md5_list:
             book_rec = archived.get(md5)
             if not book_rec:
                 continue
-            arch_path = books_dir / str(book_rec.get("filename") or "")
-            if arch_path.is_file() and str(arch_path.resolve()) not in seen_paths:
+            arch_path = safe_resolve_under(books_dir, str(book_rec.get("filename") or ""))
+            if arch_path is not None and arch_path.is_file() and str(arch_path.resolve()) not in seen_paths:
                 saved_paths.append(arch_path)
                 seen_paths.add(str(arch_path.resolve()))
 
@@ -292,6 +293,7 @@ async def cancel_build(build_id: str):
 
 @router.api_route("/api/download/{build_id}", methods=["GET", "HEAD"])
 async def download_dict(build_id: str):
+    out_root = OUTPUT_DIR.resolve()
     if build_id == "latest":
         candidates = sorted(
             list(OUTPUT_DIR.glob("build_*/ordpresse.zip")),
@@ -299,21 +301,32 @@ async def download_dict(build_id: str):
             reverse=True,
         )
         if candidates:
-            return FileResponse(
-                path=str(candidates[0]),
-                filename="ordpresse.zip",
-                media_type="application/zip",
-            )
+            cand = candidates[0].resolve()
+            if cand.is_relative_to(out_root):
+                return FileResponse(
+                    path=str(cand),
+                    filename="ordpresse.zip",
+                    media_type="application/zip",
+                )
         raise HTTPException(status_code=404, detail="Ingen ordbogsbyg fundet")
 
-    target_dir = OUTPUT_DIR / f"build_{build_id}"
-    zip_path = target_dir / "ordpresse.zip"
+    if not re.fullmatch(r"[0-9a-f]{8}", build_id):
+        raise HTTPException(status_code=400, detail="Ugyldigt build-ID.")
+
+    target_dir = (out_root / f"build_{build_id}").resolve()
+    zip_path = (target_dir / "ordpresse.zip").resolve()
+    if not zip_path.is_relative_to(out_root):
+        raise HTTPException(status_code=400, detail="Ugyldigt build-ID.")
     if not zip_path.exists():
         # Check active builds
         if build_id in ACTIVE_BUILDS and ACTIVE_BUILDS[build_id].result:
-            zip_path = ACTIVE_BUILDS[build_id].result.zip_path
+            active_zip = ACTIVE_BUILDS[build_id].result.zip_path
+            if active_zip is not None:
+                resolved_active = Path(active_zip).resolve()
+                if resolved_active.is_relative_to(out_root):
+                    zip_path = resolved_active
 
-    if not zip_path or not zip_path.exists():
+    if not zip_path or not zip_path.exists() or not zip_path.is_relative_to(out_root):
         raise HTTPException(status_code=404, detail="Ordbogsarkiv ikke fundet")
 
     return FileResponse(
@@ -326,15 +339,15 @@ async def download_dict(build_id: str):
 @router.get("/api/build/lookup-misses")
 def get_lookup_misses(limit: int = 50):
     """Return unresolved KOReader live lookup queries for prioritized inclusion in next build."""
-    db = _get_database()
-    return {"items": db.list_lookup_misses(limit=limit)}
+    with _get_database() as db:
+        return {"items": db.list_lookup_misses(limit=limit)}
 
 
 @router.delete("/api/build/lookup-misses/{word}")
 def delete_lookup_miss(word: str):
     """Dismiss a word from lookup_misses."""
-    db = _get_database()
-    deleted = db.clear_lookup_miss(word)
+    with _get_database() as db:
+        deleted = db.clear_lookup_miss(word)
     return {"status": "ok", "deleted": deleted}
 
 
@@ -377,60 +390,27 @@ async def submit_cache(payload: CacheSubmitPayload):
     if not html or len(html) > 500_000:
         raise HTTPException(status_code=400, detail="Ugyldigt 'html'")
 
-    db = _get_database()
-    fb_word = payload.fallback_word.strip().lower() if payload.fallback_word else None
-    is_ddo_meta = (
-        'content="ddo"' in html
-        or "ordnet.dk/ddo/ordbog" in html
-        or "/css/ddo_scheme" in html
-    )
-    is_ods_meta = (
-        'content="ods"' in html
-        or "ordnet.dk/ods/ordbog" in html
-        or "/css/ods_scheme" in html
-    )
-    is_ods = is_ods_meta or ("ods/ordbog" in html and not is_ddo_meta)
-    is_ddo = (
-        is_ddo_meta
-        or "ddo/ordbog" in html
-        or "modern-definition" in html
-        or "class=\"definitionBox\"" in html
-    ) and not is_ods
-    parsed = None
-    if is_ddo:
-        try:
-            from ordpresse.sources.ddo_scraper import parse_ddo_html
-            parsed = parse_ddo_html(word, html)
-            if parsed:
-                syns = list(parsed.get("synonyms", []))
-                if fb_word and fb_word not in syns:
-                    syns.append(fb_word)
-                db.set_cached(
-                    word=word.lower(),
-                    source="ddo",
-                    headword=parsed["headword"],
-                    html_content=parsed["html_content"],
-                    synonyms=syns,
-                )
-                if parsed.get("definitions"):
-                    db.update_cor_definition(word, parsed["definitions"][0])
-        except Exception as e:
-            logger.debug(f"parse_ddo_html failed: {e}")
-
-    if not parsed:
-        parsed = parse_ods_html(word, html)
-        if parsed:
-            syns = list(parsed.get("synonyms", []))
-            if fb_word and fb_word not in syns:
-                syns.append(fb_word)
-            db.set_cached(
-                word=word.lower(),
-                source="ods",
-                headword=parsed["headword"],
-                html_content=parsed["html_content"],
-                synonyms=syns,
-            )
-        elif not is_ddo:
+    with _get_database() as db:
+        fb_word = payload.fallback_word.strip().lower() if payload.fallback_word else None
+        is_ddo_meta = (
+            'content="ddo"' in html
+            or "ordnet.dk/ddo/ordbog" in html
+            or "/css/ddo_scheme" in html
+        )
+        is_ods_meta = (
+            'content="ods"' in html
+            or "ordnet.dk/ods/ordbog" in html
+            or "/css/ods_scheme" in html
+        )
+        is_ods = is_ods_meta or ("ods/ordbog" in html and not is_ddo_meta)
+        is_ddo = (
+            is_ddo_meta
+            or "ddo/ordbog" in html
+            or "modern-definition" in html
+            or "class=\"definitionBox\"" in html
+        ) and not is_ods
+        parsed = None
+        if is_ddo:
             try:
                 from ordpresse.sources.ddo_scraper import parse_ddo_html
                 parsed = parse_ddo_html(word, html)
@@ -448,19 +428,52 @@ async def submit_cache(payload: CacheSubmitPayload):
                     if parsed.get("definitions"):
                         db.update_cor_definition(word, parsed["definitions"][0])
             except Exception as e:
-                logger.debug(f"parse_ddo_html fallback failed: {e}")
+                logger.debug(f"parse_ddo_html failed: {e}")
 
-    if parsed:
-        coordinator.mark_word_resolved(word, build_id)
-    elif payload.final:
-        # Negative cache: word was checked across primary/fallback and has no article
-        w_low = word.lower().strip()
-        db.set_not_found(word=w_low)
-        if "aa" in w_low:
-            db.set_not_found(word=w_low.replace("aa", "å"))
-        elif "å" in w_low:
-            db.set_not_found(word=w_low.replace("å", "aa"))
-        coordinator.mark_word_resolved(word, build_id)
+        if not parsed:
+            parsed = parse_ods_html(word, html)
+            if parsed:
+                syns = list(parsed.get("synonyms", []))
+                if fb_word and fb_word not in syns:
+                    syns.append(fb_word)
+                db.set_cached(
+                    word=word.lower(),
+                    source="ods",
+                    headword=parsed["headword"],
+                    html_content=parsed["html_content"],
+                    synonyms=syns,
+                )
+            elif not is_ddo:
+                try:
+                    from ordpresse.sources.ddo_scraper import parse_ddo_html
+                    parsed = parse_ddo_html(word, html)
+                    if parsed:
+                        syns = list(parsed.get("synonyms", []))
+                        if fb_word and fb_word not in syns:
+                            syns.append(fb_word)
+                        db.set_cached(
+                            word=word.lower(),
+                            source="ddo",
+                            headword=parsed["headword"],
+                            html_content=parsed["html_content"],
+                            synonyms=syns,
+                        )
+                        if parsed.get("definitions"):
+                            db.update_cor_definition(word, parsed["definitions"][0])
+                except Exception as e:
+                    logger.debug(f"parse_ddo_html fallback failed: {e}")
+
+        if parsed:
+            coordinator.mark_word_resolved(word, build_id)
+        elif payload.final:
+            # Negative cache: word was checked across primary/fallback and has no article
+            w_low = word.lower().strip()
+            db.set_not_found(word=w_low)
+            if "aa" in w_low:
+                db.set_not_found(word=w_low.replace("aa", "å"))
+            elif "å" in w_low:
+                db.set_not_found(word=w_low.replace("å", "aa"))
+            coordinator.mark_word_resolved(word, build_id)
 
     remaining = len(coordinator.get_pending_words(build_id)) if build_id else 0
     return {

@@ -261,13 +261,26 @@ def test_convert_endpoint_with_refetch_source():
         processing_ms=90,
     )
 
+    from contextlib import asynccontextmanager
+
     mock_http_resp = MagicMock()
     mock_http_resp.status_code = 200
     mock_http_resp.content = intact_fxl
+    mock_http_resp.headers = {"content-length": str(len(intact_fxl))}
+
+    async def _fake_aiter_bytes(chunk_size=65536):
+        yield intact_fxl
+
+    mock_http_resp.aiter_bytes = _fake_aiter_bytes
+
+    @asynccontextmanager
+    async def _fake_stream(method, url, **kwargs):
+        yield mock_http_resp
 
     mock_client_instance = AsyncMock()
     mock_client_instance.__aenter__.return_value = mock_client_instance
     mock_client_instance.get.return_value = mock_http_resp
+    mock_client_instance.stream = _fake_stream
 
     client = TestClient(app)
     client.cookies.set("ordpresse_session", create_session_token(db))

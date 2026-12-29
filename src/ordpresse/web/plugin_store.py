@@ -13,12 +13,16 @@ import zipfile
 
 import httpx
 
+from ordpresse.net_security import safe_httpx_get
+
 logger = logging.getLogger(__name__)
 
 _PLUGIN_DOWNLOAD_LOCKS: dict[str, asyncio.Lock] = {}
 MAX_PLUGIN_ZIP_ENTRIES = 500
 MAX_PLUGIN_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
 MAX_EXTERNAL_DOWNLOAD_BYTES = 25 * 1024 * 1024
+_ALLOWED_PLUGIN_HOSTS = {"github.com", "api.github.com", "codeload.github.com"}
+_ALLOWED_PLUGIN_SUFFIXES = (".githubusercontent.com",)
 
 
 def _get_vendor_root() -> Path:
@@ -427,9 +431,16 @@ async def fetch_and_flatten_external_plugin(plugin: StorePlugin) -> bytes:
         }
         download_url = plugin.zipball_url
 
-        async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+        async with httpx.AsyncClient(follow_redirects=False, timeout=60.0) as client:
             if "/releases/latest" in download_url:
-                rel_resp = await client.get(download_url, headers=headers)
+                rel_resp = await safe_httpx_get(
+                    client,
+                    download_url,
+                    headers=headers,
+                    require_https=True,
+                    allowed_hosts=_ALLOWED_PLUGIN_HOSTS,
+                    allowed_host_suffixes=_ALLOWED_PLUGIN_SUFFIXES,
+                )
                 rel_resp.raise_for_status()
                 rel_data = rel_resp.json()
                 assets = rel_data.get("assets") or []
@@ -441,7 +452,14 @@ async def fetch_and_flatten_external_plugin(plugin: StorePlugin) -> bytes:
                 if not download_url:
                     raise ValueError(f"Ingen ZIP-release fundet for {plugin.id}.")
 
-            pkg_resp = await client.get(download_url, headers=headers)
+            pkg_resp = await safe_httpx_get(
+                client,
+                download_url,
+                headers=headers,
+                require_https=True,
+                allowed_hosts=_ALLOWED_PLUGIN_HOSTS,
+                allowed_host_suffixes=_ALLOWED_PLUGIN_SUFFIXES,
+            )
             pkg_resp.raise_for_status()
             raw_content = pkg_resp.content
             if len(raw_content) > MAX_EXTERNAL_DOWNLOAD_BYTES:

@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
 from ordpresse.db import Database
+from ordpresse.net_security import safe_resolve_under
 from ordpresse.services.opds_service import get_articles_dir
 from ordpresse.services.web_to_epub import create_washed_article_epub
 from ordpresse.web.plugin_store import (
@@ -231,21 +232,21 @@ def guard_core_plugin_uninstall(plugin_id: str):
 @router.post("/api/v1/articles")
 async def save_web_article_admin(payload: SaveArticlePayload):
     """Konverter en artikel-URL eller indsat tekst/HTML til en vasket E-Ink EPUB til 'Læs Senere'."""
-    db = Database()
-    try:
-        record = await create_washed_article_epub(
-            db=db,
-            laundry_service=laundry_service,
-            url=payload.url,
-            raw_content=payload.raw_content,
-            title=payload.title,
-            author=payload.author,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.error(f"Fejl ved Web-til-EPUB konvertering: {exc}")
-        raise HTTPException(status_code=502, detail=f"Kunne ikke hente eller vaske artiklen: {exc}") from exc
+    with Database() as db:
+        try:
+            record = await create_washed_article_epub(
+                db=db,
+                laundry_service=laundry_service,
+                url=payload.url,
+                raw_content=payload.raw_content,
+                title=payload.title,
+                author=payload.author,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.error(f"Fejl ved Web-til-EPUB konvertering: {exc}")
+            raise HTTPException(status_code=502, detail=f"Kunne ikke hente eller vaske artiklen: {exc}") from exc
 
     return {"status": "ok", "article": record}
 
@@ -253,34 +254,35 @@ async def save_web_article_admin(payload: SaveArticlePayload):
 @router.get("/api/v1/articles")
 def list_web_articles_admin(unread_only: bool = False):
     """List alle gemte Web-til-EPUB artikler."""
-    db = Database()
-    return {"articles": db.list_articles(unread_only=unread_only)}
+    with Database() as db:
+        return {"articles": db.list_articles(unread_only=unread_only)}
 
 
 @router.delete("/api/v1/articles/{md5}")
 def delete_web_article_admin(md5: str):
     """Slet en gemt Web-til-EPUB artikel fra disk og database."""
-    db = Database()
-    article = db.get_article(md5)
-    if article:
-        target = get_articles_dir() / article["filename"]
-        target.unlink(missing_ok=True)
-        db.delete_article(md5)
+    with Database() as db:
+        article = db.get_article(md5)
+        if article:
+            target = safe_resolve_under(get_articles_dir(), str(article.get("filename") or ""))
+            if target is not None:
+                target.unlink(missing_ok=True)
+            db.delete_article(md5)
     return {"status": "ok", "md5": md5.strip().lower()}
 
 
 @router.get("/api/v1/udklip")
 def list_udklip_admin():
     """Returner synkroniserede højdepunkter/noter og glosebog-ord til Web UI."""
-    db = Database()
-    return {
-        "highlights": db.list_reader_highlights(),
-        "vocab_words": db.list_reader_vocab(),
-    }
+    with Database() as db:
+        return {
+            "highlights": db.list_reader_highlights(),
+            "vocab_words": db.list_reader_vocab(),
+        }
 
 
 @router.get("/api/v1/sync/progress")
 def list_reading_progress_admin():
     """Returner seneste synkroniserede læsepositioner på tværs af enheder."""
-    db = Database()
-    return {"progress": db.list_reading_progress()}
+    with Database() as db:
+        return {"progress": db.list_reading_progress()}

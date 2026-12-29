@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel, Field
 
 from ordpresse.db import Database
-from ordpresse.net_security import SSRFError, validate_outbound_url
+from ordpresse.net_security import SSRFError, safe_httpx_open_stream, safe_resolve_under
 from ordpresse.services.epub_laundry import LaundryOptions
 from ordpresse.services.opds_service import (
     canonical_filename,
@@ -58,9 +58,9 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
     Strictly authenticated via X-API-Key header.
     Supports in-app plugin updates via action=check_update and action=download_update.
     """
-    api_key = request.headers.get("X-API-Key") or request.query_params.get("api_key")
-    db = Database()
-    verify_api_key(api_key, db, client_ip=get_client_ip(request))
+    api_key = extract_request_api_key(request)
+    with Database() as db:
+        verify_api_key(api_key, db, client_ip=get_client_ip(request))
 
     if action == "check_update":
         from ordpresse.web.plugin_builder import PLUGIN_RELEASE_NOTES, PLUGIN_VERSION
@@ -121,19 +121,20 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
         pages = request.query_params.get("pages", "").strip()
         series = request.query_params.get("series", "").strip()
         refresh = request.query_params.get("refresh", "false").lower() in ("true", "1", "yes")
-        payload = await metadata_enricher.enrich_book(
-            md5=md5,
-            title=title,
-            author=author,
-            isbn=isbn,
-            year=year,
-            language=lang,
-            publisher=publisher,
-            pages=pages,
-            series=series,
-            force_refresh=refresh,
-            db=db,
-        )
+        with Database() as enrich_db:
+            payload = await metadata_enricher.enrich_book(
+                md5=md5,
+                title=title,
+                author=author,
+                isbn=isbn,
+                year=year,
+                language=lang,
+                publisher=publisher,
+                pages=pages,
+                series=series,
+                force_refresh=refresh,
+                db=enrich_db,
+            )
         return JSONResponse(content=payload)
     elif action == "annas_cover":
         md5 = request.query_params.get("md5", "").strip()
@@ -141,14 +142,15 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
         cover_url = request.query_params.get("url", "").strip()
         title = request.query_params.get("title", "").strip()
         author = request.query_params.get("author", "").strip()
-        jpeg = await metadata_enricher.fetch_cover_jpeg(
-            md5=md5,
-            isbn=isbn,
-            cover_url=cover_url,
-            title=title,
-            author=author,
-            db=db,
-        )
+        with Database() as cover_db:
+            jpeg = await metadata_enricher.fetch_cover_jpeg(
+                md5=md5,
+                isbn=isbn,
+                cover_url=cover_url,
+                title=title,
+                author=author,
+                db=cover_db,
+            )
         if not jpeg:
             raise HTTPException(status_code=404, detail="Ingen forside fundet.")
         return Response(
@@ -174,7 +176,10 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
         books_dir = get_books_dir()
         if conv:
             target_src = f"fxl_convert:{md5}"
-            for b in db.list_downloaded_books():
+            with Database() as q_db:
+                all_books_q = q_db.list_downloaded_books()
+                existing = q_db.get_downloaded_book(md5)
+            for b in all_books_q:
                 if (
                     str(b.get("download_source") or "").strip().lower() == target_src
                     and str(b.get("format") or "").strip().lower() == conv
@@ -187,7 +192,6 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
                             "book": b,
                         }
                     )
-            existing = db.get_downloaded_book(md5)
             if (
                 existing
                 and str(existing.get("format") or "epub").strip().lower() == "epub"
@@ -225,7 +229,8 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
                 }
             )
 
-        existing = db.get_downloaded_book(md5)
+        with Database() as q_db:
+            existing = q_db.get_downloaded_book(md5)
         if existing and (books_dir / Path(str(existing["filename"]).replace("\\", "/")).name).is_file():
             return JSONResponse(
                 content={
@@ -267,19 +272,21 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
         books_dir = get_books_dir()
 
         # 1. Check if already cached in database and on disk
-        existing = db.get_downloaded_book(md5)
-        if existing and (books_dir / existing["filename"]).is_file():
-            target_path = books_dir / existing["filename"]
-            return FileResponse(
-                target_path,
-                media_type="application/epub+zip",
-                filename=existing["filename"],
-                headers={
-                    "X-MD5": md5,
-                    "Accept-Ranges": "bytes",
-                    "Content-Disposition": f'attachment; filename="{existing["filename"]}"',
-                },
-            )
+        with Database() as dl_db:
+            existing = dl_db.get_downloaded_book(md5)
+        if existing:
+            target_path = safe_resolve_under(books_dir, str(existing.get("filename") or ""))
+            if target_path is not None and target_path.is_file():
+                return FileResponse(
+                    target_path,
+                    media_type="application/epub+zip",
+                    filename=target_path.name,
+                    headers={
+                        "X-MD5": md5,
+                        "Accept-Ranges": "bytes",
+                        "Content-Disposition": f'attachment; filename="{target_path.name}"',
+                    },
+                )
 
         # 2. Determine standardized filename while preserving known book formats
         known_exts = {".epub", ".pdf", ".mobi", ".azw3", ".cbz", ".cbr", ".fb2", ".djvu", ".txt"}
@@ -291,7 +298,9 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
             fn = canonical_filename(raw_title or "Book", raw_author, ext)
 
         media_type_for_ext = "application/epub+zip" if ext == "epub" else "application/octet-stream"
-        target_path = books_dir / fn
+        target_path = safe_resolve_under(books_dir, fn)
+        if target_path is None:
+            raise HTTPException(status_code=400, detail="Ugyldigt filnavn.")
         if target_path.is_file():
             hit_title = normalize_book_title(raw_title or Path(fn).stem)
             hit_author = normalize_author_name(raw_author)
@@ -303,14 +312,15 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
                     hit_title = opf_t
                 if opf_a != "Ukendt forfatter":
                     hit_author = opf_a
-            db.save_downloaded_book(
-                md5=md5,
-                title=hit_title,
-                author=hit_author,
-                filename=fn,
-                size_bytes=target_path.stat().st_size,
-                format=ext,
-            )
+            with Database() as dl_db:
+                dl_db.save_downloaded_book(
+                    md5=md5,
+                    title=hit_title,
+                    author=hit_author,
+                    filename=fn,
+                    size_bytes=target_path.stat().st_size,
+                    format=ext,
+                )
             return FileResponse(
                 target_path,
                 media_type=media_type_for_ext,
@@ -327,22 +337,20 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
         if ticket_res.get("status") != "ok" or not ticket_res.get("download_url"):
             raise HTTPException(status_code=404, detail="Kunne ikke finde aktivt download-link.")
 
-        try:
-            download_url = validate_outbound_url(ticket_res["download_url"], resolve_dns=False)
-        except SSRFError as exc:
-            raise HTTPException(status_code=502, detail="Spejlets download-URL blev afvist af sikkerhedspolitik.") from exc
         from ordpresse.services.mirror_prober import BROWSER_UA
         import httpx
 
         client = httpx.AsyncClient(
             verify=True,
             headers={"User-Agent": BROWSER_UA},
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0),
         )
-        stream_cm = client.stream("GET", download_url)
         try:
-            resp = await stream_cm.__aenter__()
+            stream_cm, resp = await safe_httpx_open_stream(client, ticket_res["download_url"])
+        except SSRFError as exc:
+            await client.aclose()
+            raise HTTPException(status_code=502, detail="Spejlets download-URL blev afvist af sikkerhedspolitik.") from exc
         except Exception as exc:
             await client.aclose()
             raise HTTPException(status_code=502, detail="Kunne ikke oprette forbindelse til spejl.") from exc
@@ -424,25 +432,27 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
                                 )
                                 final_fn = canonical_filename(final_title, author_for_fn, ext)
                                 if (books_dir / final_fn).exists():
-                                    existing_conflict = any(
-                                        str(b.get("filename") or "") == final_fn
-                                        and str(b.get("md5") or "").lower() != md5
-                                        for b in db.list_downloaded_books()
-                                    )
+                                    with Database() as conflict_db:
+                                        existing_conflict = any(
+                                            str(b.get("filename") or "") == final_fn
+                                            and str(b.get("md5") or "").lower() != md5
+                                            for b in conflict_db.list_downloaded_books()
+                                        )
                                     if existing_conflict:
                                         final_fn = f"{Path(final_fn).stem}_{md5[:8]}.{ext}"
-                            final_target = books_dir / final_fn
-                            if (not is_archive_fmt) or zipfile.is_zipfile(temp_part):
+                            final_target = safe_resolve_under(books_dir, final_fn)
+                            if final_target is not None and ((not is_archive_fmt) or zipfile.is_zipfile(temp_part)):
                                 os.replace(temp_part, final_target)
                                 committed = True
-                                db.save_downloaded_book(
-                                    md5=md5,
-                                    title=final_title,
-                                    author=final_author,
-                                    filename=final_fn,
-                                    size_bytes=total_bytes,
-                                    format=ext,
-                                )
+                                with Database() as save_db:
+                                    save_db.save_downloaded_book(
+                                        md5=md5,
+                                        title=final_title,
+                                        author=final_author,
+                                        filename=final_fn,
+                                        size_bytes=total_bytes,
+                                        format=ext,
+                                    )
                     elif not stream_complete:
                         logger.warning(
                             f"Afbrudt bogstream for {fn}: modtog {total_bytes} af {expected_cl} bytes."
@@ -541,7 +551,8 @@ async def koreader_lookup_endpoint(request: Request, q: str = "", action: Option
             },
         )
 
-    return await perform_koreader_lookup(q, db)
+    with Database() as lookup_db:
+        return await perform_koreader_lookup(q, lookup_db)
 
 
 def _compute_partial_md5_file(path: Path) -> str:
@@ -639,23 +650,18 @@ async def run_epub_laundry_endpoint(
     Kører Ordpresse Bogvaskeri & Restaurerings-pipeline (v2.0) for KOReader.
     Understøtter zero-upload fast-path via X-Book-MD5 / X-Book-Filename og chunked streaming.
     """
-    api_key = (
-        x_api_key
-        or request.headers.get("X-API-Key")
-        or request.headers.get("x-api-key")
-        or request.query_params.get("api_key")
-    )
-    db = Database()
-    verify_api_key(api_key, db, client_ip=get_client_ip(request))
+    api_key = x_api_key or extract_request_api_key(request)
+    with Database() as db:
+        verify_api_key(api_key, db, client_ip=get_client_ip(request))
 
-    raw_bytes: Optional[bytes] = None
-    books_dir = get_books_dir()
+        raw_bytes: Optional[bytes] = None
+        books_dir = get_books_dir()
 
-    # 1. Tjek om bogen allerede ligger i serverens data/books/ (0 bytes upload!)
-    if x_book_md5 or x_book_filename:
-        raw_bytes = await asyncio.to_thread(
-            find_existing_book_in_archive, books_dir, db, x_book_md5, x_book_filename
-        )
+        # 1. Tjek om bogen allerede ligger i serverens data/books/ (0 bytes upload!)
+        if x_book_md5 or x_book_filename:
+            raw_bytes = await asyncio.to_thread(
+                find_existing_book_in_archive, books_dir, db, x_book_md5, x_book_filename
+            )
 
     # 2. Ellers modtag den streamede EPUB-body fra KOReader med størrelsesgrænse
     if raw_bytes is None:
@@ -701,7 +707,8 @@ async def run_epub_laundry_endpoint(
             raw_stem = Path(x_book_filename.replace("\\", "/")).stem
             target_fn = canonical_filename(raw_stem, "", ext="epub")
         if not target_fn and x_book_md5:
-            rec = db.get_downloaded_book(x_book_md5.strip().lower())
+            with Database() as db:
+                rec = db.get_downloaded_book(x_book_md5.strip().lower())
             if rec and rec.get("filename"):
                 cand_name = Path(str(rec.get("filename")).replace("\\", "/")).name
                 if cand_name and cand_name not in (".", ".."):
@@ -714,21 +721,22 @@ async def run_epub_laundry_endpoint(
             try:
                 tmp_path.write_bytes(result.epub_bytes)
                 os.replace(tmp_path, target_file)
-                db.save_downloaded_book(
-                    md5=result.book_md5,
-                    title=target_file.stem.replace("_", " "),
-                    author="Ukendt",
-                    filename=target_fn,
-                    size_bytes=len(result.epub_bytes),
-                )
-                if x_book_md5 and x_book_md5.strip().lower() != result.book_md5:
+                with Database() as db:
                     db.save_downloaded_book(
-                        md5=x_book_md5.strip().lower(),
+                        md5=result.book_md5,
                         title=target_file.stem.replace("_", " "),
                         author="Ukendt",
                         filename=target_fn,
                         size_bytes=len(result.epub_bytes),
                     )
+                    if x_book_md5 and x_book_md5.strip().lower() != result.book_md5:
+                        db.save_downloaded_book(
+                            md5=x_book_md5.strip().lower(),
+                            title=target_file.stem.replace("_", " "),
+                            author="Ukendt",
+                            filename=target_fn,
+                            size_bytes=len(result.epub_bytes),
+                        )
             except Exception as e:
                 tmp_path.unlink(missing_ok=True)
                 logger.warning(f"Kunne ikke synkronisere vasket bog til server-arkiv: {e}")
@@ -804,23 +812,23 @@ class UdklipSyncPayload(BaseModel):
 @router.put("/api/v1/koreader/sync/progress")
 async def push_reading_progress_endpoint(payload: ProgressPushPayload, request: Request):
     """Modtager aktuel læseposition ved sideskift/dvale fra KOReader eller CrossPoint og trigger Goodreads-synk."""
-    db = Database()
     api_key = extract_request_api_key(request)
-    device = verify_api_key(api_key, db, client_ip=get_client_ip(request))
+    with Database() as db:
+        device = verify_api_key(api_key, db, client_ip=get_client_ip(request))
 
-    if not payload.partial_md5.strip() and not payload.title.strip():
-        raise HTTPException(status_code=400, detail="Mangler partial_md5 eller bogtitel.")
+        if not payload.partial_md5.strip() and not payload.title.strip():
+            raise HTTPException(status_code=400, detail="Mangler partial_md5 eller bogtitel.")
 
-    rec = db.upsert_reading_progress(
-        partial_md5=payload.partial_md5,
-        title=payload.title,
-        author=payload.author,
-        percentage=payload.percentage,
-        xpointer=payload.xpointer,
-        chapter_index=payload.chapter_index,
-        paragraph_index=payload.paragraph_index,
-        device_name=device.get("device_name", "KOReader"),
-    )
+        rec = db.upsert_reading_progress(
+            partial_md5=payload.partial_md5,
+            title=payload.title,
+            author=payload.author,
+            percentage=payload.percentage,
+            xpointer=payload.xpointer,
+            chapter_index=payload.chapter_index,
+            paragraph_index=payload.paragraph_index,
+            device_name=device.get("device_name", "KOReader"),
+        )
 
     gr_result: dict[str, Any] = {"status": "disabled"}
     try:
@@ -850,11 +858,10 @@ async def pull_reading_progress_endpoint(
     author: str = "",
 ):
     """Henter seneste læseposition på tværs af brugerens enheder (MD5 eller titel+forfatter)."""
-    db = Database()
     api_key = extract_request_api_key(request)
-    verify_api_key(api_key, db, client_ip=get_client_ip(request))
-
-    row = db.find_reading_progress(partial_md5=md5, title=title, author=author)
+    with Database() as db:
+        verify_api_key(api_key, db, client_ip=get_client_ip(request))
+        row = db.find_reading_progress(partial_md5=md5, title=title, author=author)
     if not row:
         return {"found": False}
     return {
@@ -871,17 +878,17 @@ async def pull_reading_progress_endpoint(
 @router.post("/api/v1/koreader/udklip/sync")
 async def sync_udklip_endpoint(payload: UdklipSyncPayload, request: Request):
     """Modtager markeringer, noter og Vocabulary Builder-ord fra ordpresse-udklip.koplugin."""
-    db = Database()
     api_key = extract_request_api_key(request)
-    device = verify_api_key(api_key, db, client_ip=get_client_ip(request))
+    with Database() as db:
+        device = verify_api_key(api_key, db, client_ip=get_client_ip(request))
 
-    stats = db.sync_reader_udklip(
-        device_name=device.get("device_name", "KOReader"),
-        book_title=payload.book_title,
-        book_author=payload.book_author,
-        annotations=payload.annotations,
-        vocab_words=payload.vocab_words,
-    )
+        stats = db.sync_reader_udklip(
+            device_name=device.get("device_name", "KOReader"),
+            book_title=payload.book_title,
+            book_author=payload.book_author,
+            annotations=payload.annotations,
+            vocab_words=payload.vocab_words,
+        )
     return {
         "status": "ok",
         "device_name": device.get("device_name", "KOReader"),
@@ -892,22 +899,20 @@ async def sync_udklip_endpoint(payload: UdklipSyncPayload, request: Request):
 @router.get("/api/v1/koreader/articles")
 async def list_koreader_articles_endpoint(request: Request, unread_only: bool = True):
     """Returnerer listen over gemte Web-til-EPUB artikler til ordpresse-avisen.koplugin."""
-    db = Database()
     api_key = extract_request_api_key(request)
-    verify_api_key(api_key, db, client_ip=get_client_ip(request))
-
-    articles = db.list_articles(unread_only=unread_only)
+    with Database() as db:
+        verify_api_key(api_key, db, client_ip=get_client_ip(request))
+        articles = db.list_articles(unread_only=unread_only)
     return {"status": "ok", "articles": articles}
 
 
 @router.post("/api/v1/koreader/articles/{md5}/read")
 async def mark_koreader_article_read_endpoint(md5: str, request: Request):
     """Markerer en gemt artikel som læst fra KOReader."""
-    db = Database()
     api_key = extract_request_api_key(request)
-    verify_api_key(api_key, db, client_ip=get_client_ip(request))
-
-    updated = db.mark_article_read(md5, is_read=True)
+    with Database() as db:
+        verify_api_key(api_key, db, client_ip=get_client_ip(request))
+        updated = db.mark_article_read(md5, is_read=True)
     if not updated:
         raise HTTPException(status_code=404, detail="Artiklen blev ikke fundet.")
     return {"status": "ok", "md5": md5.strip().lower(), "is_read": True}
@@ -928,15 +933,15 @@ async def koreader_goodreads_status_endpoint(
     resolve: bool = True,
 ):
     """Returnerer Goodreads-matchstatus og evt. kandidater til valg af udgave på KOReader."""
-    db = Database()
     api_key = extract_request_api_key(request)
-    verify_api_key(api_key, db, client_ip=get_client_ip(request))
+    with Database() as db:
+        verify_api_key(api_key, db, client_ip=get_client_ip(request))
 
-    cfg = db.get_goodreads_config()
-    if not cfg.get("enabled"):
-        return {"status": "disabled", "candidates": []}
+        cfg = db.get_goodreads_config()
+        if not cfg.get("enabled"):
+            return {"status": "disabled", "candidates": []}
 
-    existing = db.get_goodreads_mapping(partial_md5=md5, title=title, author=author)
+        existing = db.get_goodreads_mapping(partial_md5=md5, title=title, author=author)
     if existing and existing.get("status") == "matched":
         return {"status": "matched", "mapping": existing, "candidates": existing.get("candidates", [])}
     if existing and existing.get("status") == "needs_review" and existing.get("candidates"):
@@ -962,9 +967,9 @@ async def koreader_goodreads_status_endpoint(
 @router.post("/api/v1/koreader/goodreads/resolve")
 async def koreader_goodreads_resolve_endpoint(payload: GoodreadsKoreaderResolvePayload, request: Request):
     """Binder en bog til brugerens valgte Goodreads-udgave direkte fra KOReader."""
-    db = Database()
     api_key = extract_request_api_key(request)
-    verify_api_key(api_key, db, client_ip=get_client_ip(request))
+    with Database() as db:
+        verify_api_key(api_key, db, client_ip=get_client_ip(request))
 
     try:
         res = await goodreads_service.bind_manual_edition(
@@ -981,9 +986,9 @@ async def koreader_goodreads_resolve_endpoint(payload: GoodreadsKoreaderResolveP
 @router.post("/api/v1/koreader/goodreads/sync")
 async def koreader_goodreads_sync_endpoint(payload: GoodreadsKoreaderSyncPayload, request: Request):
     """Tvinger øjeblikkelig Goodreads-synkronisering for den åbne bog fra KOReader."""
-    db = Database()
     api_key = extract_request_api_key(request)
-    verify_api_key(api_key, db, client_ip=get_client_ip(request))
+    with Database() as db:
+        verify_api_key(api_key, db, client_ip=get_client_ip(request))
 
     return await goodreads_service.sync_reading_event(
         partial_md5=payload.partial_md5,
@@ -998,9 +1003,9 @@ async def koreader_goodreads_sync_endpoint(payload: GoodreadsKoreaderSyncPayload
 @router.post("/api/v1/koreader/goodreads/finish")
 async def koreader_goodreads_finish_endpoint(payload: GoodreadsKoreaderFinishPayload, request: Request):
     """Markerer en bog som færdig på Goodreads med dags dato og valgfri 1-5 stjerner."""
-    db = Database()
     api_key = extract_request_api_key(request)
-    verify_api_key(api_key, db, client_ip=get_client_ip(request))
+    with Database() as db:
+        verify_api_key(api_key, db, client_ip=get_client_ip(request))
 
     return await goodreads_service.sync_reading_event(
         partial_md5=payload.partial_md5,
@@ -1031,9 +1036,9 @@ def koreader_dictionary_info(request: Request):
     """Return metadata for the latest compiled StarDict dictionary ZIP (API key protected)."""
     from datetime import datetime
 
-    db = Database()
     api_key = extract_request_api_key(request)
-    verify_api_key(api_key, db, client_ip=get_client_ip(request))
+    with Database() as db:
+        verify_api_key(api_key, db, client_ip=get_client_ip(request))
 
     zip_path = _find_latest_dictionary_zip()
     if not zip_path:
@@ -1053,9 +1058,9 @@ def koreader_dictionary_info(request: Request):
 @router.get("/api/v1/koreader/dictionary/latest.zip")
 def koreader_dictionary_download(request: Request):
     """Download the latest compiled StarDict dictionary ZIP directly from KOReader over Wi-Fi."""
-    db = Database()
     api_key = extract_request_api_key(request)
-    verify_api_key(api_key, db, client_ip=get_client_ip(request))
+    with Database() as db:
+        verify_api_key(api_key, db, client_ip=get_client_ip(request))
 
     zip_path = _find_latest_dictionary_zip()
     if not zip_path:

@@ -80,20 +80,20 @@ async def login_submit(request: Request, password: str = Form("")):
             status_code=429,
         )
 
-    db = Database()
-    if db.verify_admin_password(password, fallback_password=ORDPRESSE_ADMIN_PASSWORD):
-        LOGIN_RATE_LIMITER.clear(client_ip)
-        token = create_session_token(db)
-        resp = RedirectResponse(url="/", status_code=303)
-        resp.set_cookie(
-            key="ordpresse_session",
-            value=token,
-            max_age=30 * 86400,
-            httponly=True,
-            samesite="lax",
-            secure=is_https_request(request),
-        )
-        return resp
+    with Database() as db:
+        if db.verify_admin_password(password, fallback_password=ORDPRESSE_ADMIN_PASSWORD):
+            LOGIN_RATE_LIMITER.clear(client_ip)
+            token = create_session_token(db)
+            resp = RedirectResponse(url="/", status_code=303)
+            resp.set_cookie(
+                key="ordpresse_session",
+                value=token,
+                max_age=30 * 86400,
+                httponly=True,
+                samesite="lax",
+                secure=is_https_request(request),
+            )
+            return resp
 
     LOGIN_RATE_LIMITER.record_failure(client_ip)
     return templates.TemplateResponse(
@@ -155,12 +155,12 @@ def change_admin_password_endpoint(payload: ChangePasswordPayload, request: Requ
     if payload.new_password != payload.confirm_password:
         raise HTTPException(status_code=400, detail="De to nye adgangskoder stemmer ikke overens.")
 
-    db = Database()
-    if not db.verify_admin_password(payload.current_password, fallback_password=ORDPRESSE_ADMIN_PASSWORD):
-        raise HTTPException(status_code=400, detail="Den nuværende adgangskode er forkert.")
+    with Database() as db:
+        if not db.verify_admin_password(payload.current_password, fallback_password=ORDPRESSE_ADMIN_PASSWORD):
+            raise HTTPException(status_code=400, detail="Den nuværende adgangskode er forkert.")
 
-    db.set_admin_password(payload.new_password)
-    fresh_token = create_session_token(db)
+        db.set_admin_password(payload.new_password)
+        fresh_token = create_session_token(db)
     resp = JSONResponse({"status": "ok", "message": "Adgangskoden er opdateret!"})
     resp.set_cookie(
         key="ordpresse_session",

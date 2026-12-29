@@ -1,9 +1,18 @@
-"""Outbound URL validation and SSRF protection utilities."""
+"""Outbound URL validation, SSRF redirect guards, and path confinement utilities."""
 
+import asyncio
 import ipaddress
+from pathlib import Path
 import socket
-from typing import Optional
-from urllib.parse import urlsplit
+from typing import Any, Optional
+from urllib.parse import urljoin, urlsplit
+
+import httpx
+
+_REAL_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
+_REAL_HTTPX_GET = httpx.AsyncClient.get
+_REAL_HTTPX_STREAM = httpx.AsyncClient.stream
+_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 
 
 class SSRFError(ValueError):
@@ -57,11 +66,45 @@ def _try_parse_ip_literal(hostname: str) -> Optional[ipaddress.IPv4Address | ipa
     return None
 
 
+def safe_resolve_under(base_dir: Path, filename: str) -> Optional[Path]:
+    """Safely resolve a basename-only filename directly under base_dir."""
+    raw = str(filename or "").replace("\\", "/")
+    if not raw or "\x00" in raw:
+        return None
+    safe_name = Path(raw).name
+    if not safe_name or safe_name in (".", ".."):
+        return None
+    base_root = base_dir.resolve()
+    target = (base_root / safe_name).resolve()
+    if not target.is_relative_to(base_root):
+        return None
+    return target
+
+
+def is_host_allowed(
+    hostname: str,
+    allowed_hosts: Optional[set[str]] = None,
+    allowed_host_suffixes: tuple[str, ...] = (),
+) -> bool:
+    """Return True if hostname matches the optional allowlist of exact hosts or suffixes."""
+    if allowed_hosts is None and not allowed_host_suffixes:
+        return True
+    host = (hostname or "").rstrip(".").lower()
+    if not host:
+        return False
+    if allowed_hosts is not None and host in allowed_hosts:
+        return True
+    if allowed_host_suffixes and any(host.endswith(sfx) for sfx in allowed_host_suffixes):
+        return True
+    return False
+
+
 def validate_outbound_url(
     url: str,
     *,
     require_https: bool = False,
     allowed_hosts: Optional[set[str]] = None,
+    allowed_host_suffixes: tuple[str, ...] = (),
     resolve_dns: bool = True,
 ) -> str:
     """
@@ -104,7 +147,7 @@ def validate_outbound_url(
     if hostname in _FORBIDDEN_HOSTNAMES or any(hostname.endswith(sfx) for sfx in _FORBIDDEN_HOST_SUFFIXES):
         raise SSRFError(f"Internt værtsnavn er ikke tilladt: {hostname}")
 
-    if allowed_hosts is not None and hostname not in allowed_hosts:
+    if not is_host_allowed(hostname, allowed_hosts=allowed_hosts, allowed_host_suffixes=allowed_host_suffixes):
         raise SSRFError(f"Værtsnavn er ikke på tilladelseslisten: {hostname}")
 
     ip_literal = _try_parse_ip_literal(hostname)
@@ -135,3 +178,123 @@ def validate_outbound_url(
                 raise SSRFError(f"Værtsnavn opløses til ikke-offentlig IP-adresse: {hostname}")
 
     return clean_url
+
+
+async def safe_httpx_get(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: Optional[dict[str, str]] = None,
+    timeout: Any = None,
+    require_https: bool = False,
+    allowed_hosts: Optional[set[str]] = None,
+    allowed_host_suffixes: tuple[str, ...] = (),
+    resolve_dns: Optional[bool] = None,
+    max_redirects: int = 5,
+) -> httpx.Response:
+    """Perform an httpx GET with manual per-hop SSRF URL and DNS validation (requires follow_redirects=False)."""
+    use_dns = (
+        (type(client) is _REAL_HTTPX_ASYNC_CLIENT and getattr(type(client), "get", None) is _REAL_HTTPX_GET)
+        if resolve_dns is None
+        else bool(resolve_dns)
+    )
+    current_url = await asyncio.to_thread(
+        validate_outbound_url,
+        url,
+        require_https=require_https,
+        allowed_hosts=allowed_hosts,
+        allowed_host_suffixes=allowed_host_suffixes,
+        resolve_dns=use_dns,
+    )
+    req_headers = headers
+    for hop in range(max_redirects + 1):
+        if timeout is not None:
+            resp = await client.get(current_url, headers=req_headers, timeout=timeout)
+        else:
+            resp = await client.get(current_url, headers=req_headers)
+        status = getattr(resp, "status_code", 200)
+        if status in _REDIRECT_STATUS_CODES:
+            if hop >= max_redirects:
+                raise SSRFError("For mange omdirigeringer ved hentning af ekstern ressource.")
+            resp_headers = getattr(resp, "headers", None) or {}
+            loc = str(resp_headers.get("location") or resp_headers.get("Location") or "").strip()
+            if not loc:
+                raise SSRFError("Omdirigering mangler Location-header.")
+            prev_host = (urlsplit(current_url).hostname or "").rstrip(".").lower()
+            next_url = urljoin(current_url, loc)
+            current_url = await asyncio.to_thread(
+                validate_outbound_url,
+                next_url,
+                require_https=require_https,
+                allowed_hosts=allowed_hosts,
+                allowed_host_suffixes=allowed_host_suffixes,
+                resolve_dns=use_dns,
+            )
+            next_host = (urlsplit(current_url).hostname or "").rstrip(".").lower()
+            if req_headers and next_host != prev_host:
+                req_headers = {
+                    k: v for k, v in req_headers.items()
+                    if k.lower() not in ("authorization", "cookie", "referer")
+                }
+            continue
+        return resp
+    raise SSRFError("For mange omdirigeringer ved hentning af ekstern ressource.")
+
+
+async def safe_httpx_open_stream(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: Optional[dict[str, str]] = None,
+    require_https: bool = False,
+    allowed_hosts: Optional[set[str]] = None,
+    allowed_host_suffixes: tuple[str, ...] = (),
+    resolve_dns: Optional[bool] = None,
+    max_redirects: int = 5,
+) -> tuple[Any, httpx.Response]:
+    """Open a streaming httpx GET response with manual per-hop SSRF URL and DNS validation."""
+    use_dns = (
+        (type(client) is _REAL_HTTPX_ASYNC_CLIENT and getattr(type(client), "stream", None) is _REAL_HTTPX_STREAM)
+        if resolve_dns is None
+        else bool(resolve_dns)
+    )
+    current_url = await asyncio.to_thread(
+        validate_outbound_url,
+        url,
+        require_https=require_https,
+        allowed_hosts=allowed_hosts,
+        allowed_host_suffixes=allowed_host_suffixes,
+        resolve_dns=use_dns,
+    )
+    req_headers = headers
+    for hop in range(max_redirects + 1):
+        stream_cm = client.stream("GET", current_url, headers=req_headers) if req_headers is not None else client.stream("GET", current_url)
+        resp = await stream_cm.__aenter__()
+        status = getattr(resp, "status_code", 200)
+        if status in _REDIRECT_STATUS_CODES:
+            resp_headers = getattr(resp, "headers", None) or {}
+            loc = str(resp_headers.get("location") or resp_headers.get("Location") or "").strip()
+            await stream_cm.__aexit__(None, None, None)
+            if not loc:
+                raise SSRFError("Omdirigering mangler Location-header.")
+            if hop >= max_redirects:
+                raise SSRFError("For mange omdirigeringer ved hentning af ekstern ressource.")
+            prev_host = (urlsplit(current_url).hostname or "").rstrip(".").lower()
+            next_url = urljoin(current_url, loc)
+            current_url = await asyncio.to_thread(
+                validate_outbound_url,
+                next_url,
+                require_https=require_https,
+                allowed_hosts=allowed_hosts,
+                allowed_host_suffixes=allowed_host_suffixes,
+                resolve_dns=use_dns,
+            )
+            next_host = (urlsplit(current_url).hostname or "").rstrip(".").lower()
+            if req_headers and next_host != prev_host:
+                req_headers = {
+                    k: v for k, v in req_headers.items()
+                    if k.lower() not in ("authorization", "cookie", "referer")
+                }
+            continue
+        return stream_cm, resp
+    raise SSRFError("For mange omdirigeringer ved hentning af ekstern ressource.")

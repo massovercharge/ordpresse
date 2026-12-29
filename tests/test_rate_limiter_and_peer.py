@@ -159,7 +159,7 @@ def test_cors_preflight_and_headers():
         },
     )
     assert resp.status_code == 200
-    assert resp.headers.get("access-control-allow-origin") == "*"
+    assert resp.headers.get("access-control-allow-origin") == "https://ordnet.dk"
 
 
 @pytest.mark.anyio

@@ -20,7 +20,7 @@ from PIL import Image
 
 import ordpresse.config as ordpresse_config
 from ordpresse.db import Database
-from ordpresse.net_security import SSRFError, validate_outbound_url
+from ordpresse.net_security import SSRFError, safe_httpx_get, validate_outbound_url
 from ordpresse.services.goodreads_sync import normalize_isbn
 
 MAX_COVER_BYTES = 5 * 1024 * 1024
@@ -535,7 +535,7 @@ class BookMetadataEnricher:
             return {}
 
         try:
-            resp = await client.get(target, follow_redirects=True, timeout=3.0)
+            resp = await safe_httpx_get(client, target, timeout=3.0)
         except Exception:
             return {}
         if resp.status_code != 200 or not resp.text:
@@ -1117,6 +1117,7 @@ class BookMetadataEnricher:
                 timeout=self.timeout,
                 headers={"User-Agent": BROWSER_UA},
                 verify=True,
+                follow_redirects=False,
             ) as client:
                 if not isbn13 and clean_md5 and self.mirror_prober is not None:
                     libgen_detail = await self._fetch_libgen_detail(client, clean_md5)
@@ -1393,6 +1394,7 @@ class BookMetadataEnricher:
             timeout=self.timeout,
             headers={"User-Agent": BROWSER_UA},
             verify=True,
+            follow_redirects=False,
         ) as client:
             async def _try_candidate(cand_url: str) -> Optional[bytes]:
                 if not cand_url or cand_url in tried:
@@ -1401,7 +1403,12 @@ class BookMetadataEnricher:
                 try:
                     cand_host = (urllib.parse.urlsplit(cand_url).hostname or "").rstrip(".").lower()
                     req_headers = {"Referer": f"https://{cand_host}/"} if cand_host and cand_host in extra_hosts else None
-                    resp = await client.get(cand_url, follow_redirects=True, headers=req_headers)
+                    resp = await safe_httpx_get(
+                        client,
+                        cand_url,
+                        headers=req_headers,
+                        require_https=True,
+                    )
                     if resp.status_code != 200 or not resp.content:
                         return None
                     jpeg_bytes = self._normalize_cover_to_jpeg(resp.content)

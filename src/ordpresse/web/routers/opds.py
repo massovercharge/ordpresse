@@ -5,12 +5,19 @@ from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import quote
+import uuid
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
+import httpx
 
 from ordpresse.db import Database
-from ordpresse.net_security import SSRFError, validate_outbound_url
+from ordpresse.net_security import (
+    SSRFError,
+    safe_httpx_open_stream,
+    safe_resolve_under,
+    validate_outbound_url,
+)
 from ordpresse.services.opds_service import (
     OPDS_DEFAULT_PAGE_SIZE,
     build_opds_url,
@@ -31,6 +38,7 @@ from ordpresse.services.opds_service import (
 from ordpresse.web.auth import (
     extract_request_api_key,
     get_client_ip,
+    is_external_request,
     is_lan_auth_bypassed,
     verify_api_key,
     verify_session_token,
@@ -38,6 +46,8 @@ from ordpresse.web.auth import (
 from ordpresse.web.state import mirror_prober
 
 router = APIRouter()
+
+MAX_OPDS_DOWNLOAD_BYTES = 100 * 1024 * 1024
 
 _OPDS_MEDIA_TYPE = "application/atom+xml;profile=opds-catalog;kind=acquisition;charset=utf-8"
 _OPDS_NAV_MEDIA_TYPE = "application/atom+xml;profile=opds-catalog;kind=navigation;charset=utf-8"
@@ -81,9 +91,10 @@ def _authorize_opds_request(request: Request, db: Database) -> str | None:
     raw_key = extract_request_api_key(request)
     if is_lan_auth_bypassed(request):
         return raw_key
-    token = request.cookies.get("ordpresse_session")
-    if token and verify_session_token(token, db):
-        return raw_key
+    if not is_external_request(request):
+        token = request.cookies.get("ordpresse_session")
+        if token and verify_session_token(token, db):
+            return raw_key
     verify_api_key(raw_key, db, client_ip=get_client_ip(request))
     return raw_key
 
@@ -132,11 +143,11 @@ async def get_opds_catalog_endpoint(request: Request):
     Smart OPDS 1.2 Root Catalog for CrossPoint Reader and KOReader.
     Exposes structured navigation folders + search + the 5 most recent books.
     """
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
-    books = db.list_downloaded_books()
-    articles = db.list_articles(unread_only=False)
-    reading_books = _resolve_reading_books(db, books)
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
+        books = db.list_downloaded_books()
+        articles = db.list_articles(unread_only=False)
+        reading_books = _resolve_reading_books(db, books)
     base_url = _resolve_safe_base_url(request)
 
     feed_xml = generate_opds_root_feed(
@@ -157,8 +168,8 @@ async def get_opds_catalog_endpoint(request: Request):
 @router.get("/api/v1/opds/opensearch.xml")
 async def get_opds_opensearch_endpoint(request: Request):
     """OpenSearch 1.1 descriptor for native OPDS search in KOReader & CrossPoint."""
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
     base_url = _resolve_safe_base_url(request)
     xml = generate_opensearch_xml(base_url=base_url, api_key=raw_key)
     return Response(
@@ -176,9 +187,9 @@ async def opds_search_endpoint(
     per_page: int = OPDS_DEFAULT_PAGE_SIZE,
 ):
     """Search archived books by title, author, filename, or format."""
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
-    all_books = db.list_downloaded_books()
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
+        all_books = db.list_downloaded_books()
     all_formats = compute_formats_by_key(all_books)
     matched = filter_books_by_query(all_books, q)
     slice_items, cur_page, cur_per_page, total = paginate_items(matched, page=page, per_page=per_page)
@@ -214,9 +225,9 @@ async def opds_recent_endpoint(
     per_page: int = OPDS_DEFAULT_PAGE_SIZE,
 ):
     """Paginated archive feed ordered newest first."""
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
-    all_books = db.list_downloaded_books()
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
+        all_books = db.list_downloaded_books()
     all_formats = compute_formats_by_key(all_books)
     slice_items, cur_page, cur_per_page, total = paginate_items(all_books, page=page, per_page=per_page)
     base_url = _resolve_safe_base_url(request)
@@ -249,9 +260,9 @@ async def opds_all_alpha_endpoint(
     per_page: int = OPDS_DEFAULT_PAGE_SIZE,
 ):
     """Paginated archive feed ordered alphabetically (Danish A-Å) by title."""
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
-    all_books = db.list_downloaded_books()
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
+        all_books = db.list_downloaded_books()
     all_formats = compute_formats_by_key(all_books)
     sorted_books = sorted(all_books, key=lambda b: danish_sort_key(str(b.get("title") or "")))
     slice_items, cur_page, cur_per_page, total = paginate_items(sorted_books, page=page, per_page=per_page)
@@ -285,11 +296,11 @@ async def opds_reading_endpoint(
     per_page: int = OPDS_DEFAULT_PAGE_SIZE,
 ):
     """Continue reading feed matched from active reading progress."""
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
-    all_books = db.list_downloaded_books()
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
+        all_books = db.list_downloaded_books()
+        reading = _resolve_reading_books(db, all_books)
     all_formats = compute_formats_by_key(all_books)
-    reading = _resolve_reading_books(db, all_books)
     slice_items, cur_page, cur_per_page, total = paginate_items(reading, page=page, per_page=per_page)
     base_url = _resolve_safe_base_url(request)
 
@@ -321,9 +332,9 @@ async def opds_authors_endpoint(
     per_page: int = OPDS_DEFAULT_PAGE_SIZE,
 ):
     """Paginated OPDS navigation feed of authors sorted in Danish A-Å order."""
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
-    all_books = db.list_downloaded_books()
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
+        all_books = db.list_downloaded_books()
     base_url = _resolve_safe_base_url(request)
 
     counts: dict[str, int] = {}
@@ -372,9 +383,9 @@ async def opds_author_books_endpoint(
     per_page: int = OPDS_DEFAULT_PAGE_SIZE,
 ):
     """Paginated books by a specific normalized author."""
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
-    all_books = db.list_downloaded_books()
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
+        all_books = db.list_downloaded_books()
     all_formats = compute_formats_by_key(all_books)
     target = normalize_author_name(name)
     matched = [
@@ -410,9 +421,9 @@ async def opds_author_books_endpoint(
 @router.get("/opds/letters")
 async def opds_letters_endpoint(request: Request):
     """OPDS navigation feed of non-empty Danish A-Å + '#' initial letter buckets."""
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
-    all_books = db.list_downloaded_books()
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
+        all_books = db.list_downloaded_books()
     base_url = _resolve_safe_base_url(request)
 
     counts: dict[str, int] = {}
@@ -459,9 +470,9 @@ async def opds_letter_books_endpoint(
     per_page: int = OPDS_DEFAULT_PAGE_SIZE,
 ):
     """Paginated acquisition feed of books whose title starts with the given letter bucket."""
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
-    all_books = db.list_downloaded_books()
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
+        all_books = db.list_downloaded_books()
     all_formats = compute_formats_by_key(all_books)
     target_bucket = "#" if letter.strip().lower() in ("other", "0-9", "#") else letter.strip().upper()[:1]
     slug = "other" if target_bucket == "#" else target_bucket
@@ -497,9 +508,9 @@ async def opds_letter_books_endpoint(
 @router.get("/opds/formats")
 async def opds_formats_endpoint(request: Request):
     """OPDS navigation feed grouped by file format."""
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
-    all_books = db.list_downloaded_books()
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
+        all_books = db.list_downloaded_books()
     base_url = _resolve_safe_base_url(request)
 
     counts: dict[str, int] = {}
@@ -542,9 +553,9 @@ async def opds_format_books_endpoint(
     per_page: int = OPDS_DEFAULT_PAGE_SIZE,
 ):
     """Paginated acquisition feed filtered by book format."""
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
-    all_books = db.list_downloaded_books()
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
+        all_books = db.list_downloaded_books()
     all_formats = compute_formats_by_key(all_books)
     target_fmt = fmt.strip().lstrip(".").lower()
     matched = [
@@ -582,12 +593,12 @@ async def opds_cover_endpoint(md5: str, request: Request):
     if not re.match(r"^[0-9a-f]{32}$", cleaned_md5):
         raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
 
-    db = Database()
-    _authorize_opds_request(request, db)
+    with Database() as db:
+        _authorize_opds_request(request, db)
 
-    from ordpresse.web.routers.books import load_or_fetch_book_cover_jpeg
+        from ordpresse.web.routers.books import load_or_fetch_book_cover_jpeg
 
-    jpeg = await load_or_fetch_book_cover_jpeg(cleaned_md5, db)
+        jpeg = await load_or_fetch_book_cover_jpeg(cleaned_md5, db)
     if not jpeg:
         raise HTTPException(status_code=404, detail="Ingen forside fundet.")
     return Response(
@@ -608,74 +619,102 @@ async def opds_download_book_endpoint(md5: str, request: Request):
     if not re.match(r"^[0-9a-fA-F]{32}$", cleaned_md5):
         raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
 
-    db = Database()
-    _authorize_opds_request(request, db)
+    with Database() as db:
+        _authorize_opds_request(request, db)
+        book = db.get_downloaded_book(cleaned_md5)
 
     books_dir = get_books_dir()
-    book = db.get_downloaded_book(cleaned_md5)
+    if book:
+        file_path = safe_resolve_under(books_dir, str(book.get("filename") or ""))
+        if file_path is not None and file_path.is_file():
+            fmt = str(book.get("format") or Path(file_path.name).suffix.lstrip(".") or "epub").lower()
+            dl_mime = {
+                "epub": "application/epub+zip",
+                "pdf": "application/pdf",
+                "cbz": "application/vnd.comicbook+zip",
+                "cbr": "application/vnd.comicbook-rar",
+            }.get(fmt, "application/octet-stream")
+            return FileResponse(
+                file_path,
+                media_type=dl_mime,
+                filename=file_path.name,
+                headers={
+                    "X-MD5": cleaned_md5,
+                    "Accept-Ranges": "bytes",
+                    "Content-Disposition": f'attachment; filename="{file_path.name}"',
+                },
+            )
 
-    if book and (books_dir / book["filename"]).is_file():
-        file_path = books_dir / book["filename"]
-        fmt = str(book.get("format") or Path(book["filename"]).suffix.lstrip(".") or "epub").lower()
-        dl_mime = {
-            "epub": "application/epub+zip",
-            "pdf": "application/pdf",
-            "cbz": "application/vnd.comicbook+zip",
-            "cbr": "application/vnd.comicbook-rar",
-        }.get(fmt, "application/octet-stream")
-        return FileResponse(
-            file_path,
-            media_type=dl_mime,
-            filename=book["filename"],
-            headers={
-                "X-MD5": cleaned_md5,
-                "Accept-Ranges": "bytes",
-                "Content-Disposition": f'attachment; filename="{book["filename"]}"',
-            },
-        )
-
-    # Fallback: if not yet cached, resolve ticket and download
+    # Fallback: if not yet cached, resolve ticket and download with per-hop SSRF validation & size cap
     ticket = await mirror_prober.resolve_download_ticket(cleaned_md5)
     if ticket.get("status") != "ok" or not ticket.get("download_url"):
         raise HTTPException(status_code=404, detail="Bogen blev ikke fundet i arkivet eller på aktive spejle.")
 
-    try:
-        safe_dl_url = validate_outbound_url(ticket["download_url"], resolve_dns=False)
-    except SSRFError as exc:
-        raise HTTPException(status_code=502, detail="Spejlets download-URL blev afvist af sikkerhedspolitik.") from exc
-
     from ordpresse.services.mirror_prober import BROWSER_UA
-    import httpx
 
-    fn = book["filename"] if book else f"{cleaned_md5}.epub"
-    target_path = books_dir / fn
+    raw_fn = str(book["filename"]) if book and book.get("filename") else f"{cleaned_md5}.epub"
+    target_path = safe_resolve_under(books_dir, raw_fn)
+    if target_path is None:
+        raise HTTPException(status_code=400, detail="Ugyldigt filnavn.")
+    fn = target_path.name
+    tmp_path = books_dir / f".{fn}.{uuid.uuid4().hex[:8]}.tmp"
+
     async with httpx.AsyncClient(
         verify=True,
         headers={"User-Agent": BROWSER_UA},
-        follow_redirects=True,
+        follow_redirects=False,
         timeout=httpx.Timeout(120.0, connect=15.0),
     ) as client:
-        r = await client.get(safe_dl_url)
-        if r.status_code == 200 and len(r.content) > 1000:
-            target_path.write_bytes(r.content)
-            db.save_downloaded_book(
-                md5=cleaned_md5,
-                title=book["title"] if book else fn[:-5],
-                author=book["author"] if book else "Ukendt",
-                filename=fn,
-                size_bytes=len(r.content),
-            )
-            return FileResponse(
-                target_path,
-                media_type="application/epub+zip",
-                filename=fn,
-                headers={
-                    "X-MD5": cleaned_md5,
-                    "Accept-Ranges": "bytes",
-                    "Content-Disposition": f'attachment; filename="{fn}"',
-                },
-            )
-        raise HTTPException(status_code=502, detail="Fejl ved hentning af bog fra spejl.")
+        stream_cm = None
+        stream_exc: tuple[Any, Any, Any] = (None, None, None)
+        try:
+            try:
+                stream_cm, r = await safe_httpx_open_stream(client, ticket["download_url"])
+            except SSRFError as exc:
+                raise HTTPException(status_code=502, detail="Spejlets download-URL blev afvist af sikkerhedspolitik.") from exc
+            if r.status_code != 200:
+                raise HTTPException(status_code=502, detail="Fejl ved hentning af bog fra spejl.")
+            raw_cl = str((getattr(r, "headers", None) or {}).get("content-length") or "").strip()
+            expected_cl = int(raw_cl) if raw_cl.isdigit() and int(raw_cl) > 0 else 0
+            if expected_cl > MAX_OPDS_DOWNLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Downloadet bog overstiger den maksimale størrelse (100 MB).")
+            total_bytes = 0
+            with tmp_path.open("wb") as fp:
+                async for chunk in r.aiter_bytes(chunk_size=65536):
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_OPDS_DOWNLOAD_BYTES:
+                        raise HTTPException(status_code=413, detail="Downloadet bog overstiger den maksimale størrelse (100 MB).")
+                    fp.write(chunk)
+            if total_bytes <= 1000 or (expected_cl > 0 and total_bytes < expected_cl):
+                tmp_path.unlink(missing_ok=True)
+                raise HTTPException(status_code=502, detail="Fejl ved hentning af bog fra spejl.")
+            os.replace(tmp_path, target_path)
+        except BaseException as exc:
+            stream_exc = (type(exc), exc, exc.__traceback__)
+            tmp_path.unlink(missing_ok=True)
+            raise
+        finally:
+            if stream_cm is not None:
+                await stream_cm.__aexit__(*stream_exc)
+
+    with Database() as save_db:
+        save_db.save_downloaded_book(
+            md5=cleaned_md5,
+            title=book["title"] if book else fn[:-5],
+            author=book["author"] if book else "Ukendt",
+            filename=fn,
+            size_bytes=total_bytes,
+        )
+    return FileResponse(
+        target_path,
+        media_type="application/epub+zip",
+        filename=fn,
+        headers={
+            "X-MD5": cleaned_md5,
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": f'attachment; filename="{fn}"',
+        },
+    )
 
 
 @router.get("/opds/articles")
@@ -686,9 +725,9 @@ async def get_opds_articles_endpoint(
     per_page: int = OPDS_DEFAULT_PAGE_SIZE,
 ):
     """Paginated OPDS 1.2 Acquisition Feed for Web-to-EPUB 'Læs Senere' articles."""
-    db = Database()
-    raw_key = _authorize_opds_request(request, db)
-    articles = db.list_articles(unread_only=False)
+    with Database() as db:
+        raw_key = _authorize_opds_request(request, db)
+        articles = db.list_articles(unread_only=False)
     slice_items, cur_page, cur_per_page, total = paginate_items(articles, page=page, per_page=per_page)
     base_url = _resolve_safe_base_url(request)
 
@@ -714,24 +753,23 @@ async def opds_download_article_endpoint(md5: str, request: Request):
     if not re.match(r"^[0-9a-fA-F]{32}$", cleaned_md5):
         raise HTTPException(status_code=400, detail="Ugyldigt MD5-hash.")
 
-    db = Database()
-    _authorize_opds_request(request, db)
-
-    article = db.get_article(cleaned_md5)
+    with Database() as db:
+        _authorize_opds_request(request, db)
+        article = db.get_article(cleaned_md5)
     if not article:
         raise HTTPException(status_code=404, detail="Artiklen blev ikke fundet.")
 
-    file_path = get_articles_dir() / article["filename"]
-    if not file_path.is_file():
+    file_path = safe_resolve_under(get_articles_dir(), str(article.get("filename") or ""))
+    if file_path is None or not file_path.is_file():
         raise HTTPException(status_code=404, detail="Artikel-filen mangler på disken.")
 
     return FileResponse(
         file_path,
         media_type="application/epub+zip",
-        filename=article["filename"],
+        filename=file_path.name,
         headers={
             "X-MD5": cleaned_md5,
             "Accept-Ranges": "bytes",
-            "Content-Disposition": f'attachment; filename="{article["filename"]}"',
+            "Content-Disposition": f'attachment; filename="{file_path.name}"',
         },
     )

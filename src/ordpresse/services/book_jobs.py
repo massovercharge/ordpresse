@@ -18,7 +18,7 @@ import zipfile
 import httpx
 
 from ordpresse.db import Database
-from ordpresse.net_security import SSRFError, validate_outbound_url
+from ordpresse.net_security import SSRFError, safe_httpx_open_stream, validate_outbound_url
 from ordpresse.services.epub_laundry import LaundryOptions
 from ordpresse.services.metadata_enrichment import _get_cover_cache_dir
 from ordpresse.services.opds_service import (
@@ -426,10 +426,16 @@ class BookJobQueueService:
         async with httpx.AsyncClient(
             verify=True,
             headers={"User-Agent": BROWSER_UA},
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=httpx.Timeout(connect=20.0, read=90.0, write=30.0, pool=15.0),
         ) as client:
-            async with client.stream("GET", safe_dl_url) as resp:
+            stream_cm = None
+            stream_exc: tuple[Any, Any, Any] = (None, None, None)
+            try:
+                try:
+                    stream_cm, resp = await safe_httpx_open_stream(client, safe_dl_url)
+                except SSRFError as exc:
+                    raise ValueError("Spejlets download-URL blev afvist af sikkerhedspolitik.") from exc
                 if resp.status_code != 200:
                     raise ValueError(f"Spejlet svarede med HTTP {resp.status_code}.")
                 raw_cl = str(resp.headers.get("content-length") or "").strip()
@@ -451,6 +457,12 @@ class BookJobQueueService:
                     else:
                         job.progress_pct = min(pct_end, max(pct_start, job.progress_pct))
                         job.stage = f"{stage_prefix} ({_fmt_mb(downloaded)} MB)..."
+            except BaseException as exc:
+                stream_exc = (type(exc), exc, exc.__traceback__)
+                raise
+            finally:
+                if stream_cm is not None:
+                    await stream_cm.__aexit__(*stream_exc)
 
         data = b"".join(chunks)
         if expected_total > 0 and len(data) < expected_total:
