@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -22,15 +23,19 @@ from ordpresse.services.discovery.llm_client import (
     call_json_llm,
     extract_partial_json_array_objects,
 )
+from ordpresse.services.discovery.pipeline import _dedupe_candidates
 from ordpresse.services.discovery.schemas import HuntEvalBatchResponse, HuntEvalItem
 from ordpresse.services.discovery.store import (
     _is_candidate_blocked,
     get_discovery_config,
-    get_excluded_book_keys,
+    get_exclusion_index,
     get_hunt,
     get_taste_summary,
+    is_candidate_excluded,
+    is_candidate_language_allowed,
     list_non_signal_candidates,
     normalize_lang_code,
+    normalize_preferred_languages,
     touch_hunt_last_run,
     upsert_book_candidate,
     upsert_hunt_match,
@@ -110,10 +115,11 @@ async def _gather_hunt_candidates(
     transport: Optional[httpx.AsyncBaseTransport] = None,
     llm_caller: Optional[LLMCaller] = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    excl_gr, excl_norm = get_excluded_book_keys(db)
+    excl_index = get_exclusion_index(db)
     blocked_authors = {a.lower() for a in cfg.get("blocked_authors") or []}
     blocked_genres = {g.lower() for g in cfg.get("blocked_genres") or []}
-    hunt_langs = {normalize_lang_code(x) for x in (hunt.get("languages") or []) if normalize_lang_code(x)}
+    hunt_langs_list = normalize_preferred_languages(hunt.get("languages") or cfg.get("preferred_languages"))
+    hunt_langs = set(hunt_langs_list)
 
     queries: list[str] = []
     for sa in (hunt.get("seed_authors") or [])[:3]:
@@ -164,17 +170,51 @@ async def _gather_hunt_candidates(
                 pass
 
         for q in queries[:4]:
-            ol_hits = await fetch_openlibrary_search(client, q, limit=6)
+            ol_hits = await fetch_openlibrary_search(
+                client,
+                q,
+                limit=10,
+                preferred_languages=hunt_langs_list,
+            )
             for hit in ol_hits:
-                hit["source"] = "hunt"
-                upsert_book_candidate(db, hit)
+                if hit.get("title") and is_candidate_language_allowed(hit, hunt_langs):
+                    hit["source"] = "hunt"
+                    upsert_book_candidate(db, hit)
 
         # LLM-seeded proposals (strictly verified against OpenLibrary/Hardcover)
         if llm_caller is not None or str(cfg.get("llm_api_key") or "").strip():
+            existing_eval_titles = [
+                str(r[0]).strip()
+                for r in db.cache_conn.execute(
+                    """
+                    SELECT c.title
+                    FROM book_hunt_matches m
+                    JOIN book_candidates c ON c.id = m.candidate_id
+                    WHERE m.hunt_id = ?
+                    ORDER BY m.evaluated_at DESC
+                    LIMIT 60
+                    """,
+                    (int(hunt["id"]),),
+                ).fetchall()
+                if r[0] and str(r[0]).strip()
+            ]
+            excl_titles: list[str] = []
+            seen_excl: set[str] = set()
+            for t in (
+                [b["title"] for b in excl_index["read_books"][:80] if b.get("title")]
+                + existing_eval_titles
+            ):
+                low_t = t.lower()
+                if low_t not in seen_excl:
+                    seen_excl.add(low_t)
+                    excl_titles.append(t)
+
+            pref_pipe = "|".join(sorted(hunt_langs))
             system_prompt = (
                 "Foreslå op til 12 konkrete, virkelige bøger der passer præcist til følgende bog-jagt.\n"
+                "Foreslå ALDRIG bøger eller oversættelser i exclude_titles.\n"
                 "Returnér KUN et enkelt gyldigt JSON-objekt:\n"
-                '{"proposals": [{"title": "Bogtitel", "author": "Forfatter", "language": "en|da"}]}'
+                f'{{"proposals": [{{"title": "Bogtitel", "author": "Forfatter", "language": "{pref_pipe}"}}]}}'
             )
             user_prompt = json.dumps(
                 {
@@ -182,10 +222,12 @@ async def _gather_hunt_candidates(
                     "description": hunt["description"],
                     "seed_authors": hunt.get("seed_authors") or [],
                     "seed_shelves": hunt.get("seed_shelves") or [],
-                    "languages": list(hunt_langs) or ["da", "en"],
+                    "languages": hunt_langs_list,
+                    "exclude_titles": excl_titles[:120],
                 },
                 ensure_ascii=False,
             )
+            proposals: list[Any] = []
             try:
                 raw = await call_json_llm(
                     cfg,
@@ -199,44 +241,71 @@ async def _gather_hunt_candidates(
                     llm_caller=llm_caller,
                 )
                 proposals = raw.get("proposals") if isinstance(raw.get("proposals"), list) else []
-                for prop in proposals[:15]:
-                    if not isinstance(prop, dict):
-                        continue
-                    t = str(prop.get("title") or "").strip()
-                    a = str(prop.get("author") or "").strip()
-                    if not t or not a:
-                        continue
-                    ver = await verify_book_candidate_externally(t, a, cfg, client=client)
+            except LLMRateLimitError:
+                raise
+            except JSONParseError as exc:
+                if exc.raw_content:
+                    salvaged = extract_partial_json_array_objects(exc.raw_content, "proposals")
+                    if salvaged:
+                        logger.info("Salvaged %d hunt LLM proposals from truncated JSON.", len(salvaged))
+                        proposals = salvaged
+                if not proposals:
+                    logger.warning("Hunt LLM seeding failed for hunt %s: %s", hunt.get("id"), exc)
+            except Exception as exc:
+                logger.warning("Hunt LLM seeding failed for hunt %s: %s", hunt.get("id"), exc)
+
+            props_to_verify: list[tuple[str, str, str]] = []
+            for prop in proposals[:15]:
+                if not isinstance(prop, dict):
+                    continue
+                t = str(prop.get("title") or "").strip()
+                a = str(prop.get("author") or "").strip()
+                if not t or not a:
+                    continue
+                props_to_verify.append((t, a, normalize_lang_code(str(prop.get("language") or ""))))
+
+            if props_to_verify:
+                verify_cfg = {**cfg, "preferred_languages": hunt_langs_list}
+                sem = asyncio.Semaphore(5)
+
+                async def _verify_prop(item: tuple[str, str, str]) -> Optional[dict[str, Any]]:
+                    t, a, prop_lang = item
+                    async with sem:
+                        ver = await verify_book_candidate_externally(t, a, verify_cfg, client=client)
+                        if ver is None:
+                            return None
+                        ver["source"] = "hunt"
+                        if not ver.get("language") and prop_lang:
+                            ver["language"] = prop_lang
+                        return ver
+
+                verified_results = await asyncio.gather(*(_verify_prop(p) for p in props_to_verify))
+                for ver in verified_results:
                     if ver is None:
                         rejected_hallucinations += 1
                         continue
-                    ver["source"] = "hunt"
-                    if not ver.get("language") and prop.get("language"):
-                        ver["language"] = normalize_lang_code(str(prop["language"]))
+                    if not is_candidate_language_allowed(ver, hunt_langs):
+                        rejected_hallucinations += 1
+                        continue
                     upsert_book_candidate(db, ver)
-            except LLMRateLimitError:
-                raise
-            except Exception as exc:
-                logger.warning("Hunt LLM seeding failed for hunt %s: %s", hunt.get("id"), exc)
 
     # Combine all non-signal candidates so signal rows never crowd out hunt/CF/TBR candidates
     all_cands = list_non_signal_candidates(db, limit=1000)
     eligible: list[tuple[float, dict[str, Any]]] = []
     for c in all_cands:
-        gid = c.get("goodreads_id") or ""
-        nk = c.get("normalized_key") or ""
-        if (gid and gid in excl_gr) or (nk and nk in excl_norm):
+        if is_candidate_excluded(c, excl_index):
             continue
         if _is_candidate_blocked(c, blocked_authors, blocked_genres):
             continue
-        if hunt_langs and c.get("language") and normalize_lang_code(c["language"]) not in hunt_langs:
+        if not is_candidate_language_allowed(c, hunt_langs):
             continue
         c_score, _, _, _ = _local_overlap_score(hunt, c)
         boost = 10.0 if c.get("source") == "hunt" else 0.0
         eligible.append((c_score + boost, c))
 
     eligible.sort(key=lambda pair: pair[0], reverse=True)
-    return [c for _, c in eligible[:max_candidates]], rejected_hallucinations
+    deduped = _dedupe_candidates([c for _, c in eligible], preferred_languages=hunt_langs_list)
+    return deduped[:max_candidates], rejected_hallucinations
 
 
 async def evaluate_hunt_batches(

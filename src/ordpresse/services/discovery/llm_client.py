@@ -221,11 +221,7 @@ async def call_json_llm(
 
             try:
                 resp = await client.post(endpoint, headers=headers, json=payload)
-                if (
-                    resp.status_code == 400
-                    and "reasoning_effort" in payload
-                    and "reasoning" in (resp.text or "").lower()
-                ):
+                if resp.status_code == 400 and "reasoning_effort" in payload:
                     # Model does not support the reasoning_effort parameter: retry once without it
                     drop_reasoning = True
                     payload.pop("reasoning_effort", None)

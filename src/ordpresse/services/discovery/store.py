@@ -41,6 +41,37 @@ def _strip_diacritics_keep_danish(text: str) -> str:
     return "".join(out_chars)
 
 
+_GENERIC_SUBTITLE_RE = re.compile(
+    r"^(?:(?:a\s+)?(?:novel|thriller|memoir|biography|history|story|tale|romance|mystery|fantasy|sci\s*fi|roman|novelle|fortaelling|spændingsroman|krimi|annotated|illustrated|unabridged|revised|anniversary|special|deluxe|expanded|collectors?|complete|edition|book\s*(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b|vol(?:ume)?\.?\s*\d+|bind\s*\d+|del\s*\d+|part\s*\d+)|(?:18|19|20)\d{2}(?:\s+edition)?|\d+(?:st|nd|rd|th)\s+edition)(?:\s+.*)?$",
+    re.IGNORECASE,
+)
+
+
+def _fold_text(value: str) -> str:
+    s = (value or "").lower()
+    s = s.replace("æ", "ae").replace("ø", "o").replace("å", "a").replace("ß", "ss")
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return " ".join(s.split())
+
+
+def _split_title_subtitle(title: str) -> tuple[str, str]:
+    """Strip parenthetical/bracket tags and split into (main_title, subtitle)."""
+    raw = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(title or "").strip())
+    parts = re.split(r"\s*(?::|\s[—–-]\s)\s*", raw, maxsplit=1)
+    main = parts[0].strip() if parts else ""
+    sub = parts[1].strip() if len(parts) > 1 else ""
+    return main, sub
+
+
+def _has_distinct_subtitle(subtitle: str) -> bool:
+    folded = _fold_text(subtitle)
+    if not folded:
+        return False
+    return _GENERIC_SUBTITLE_RE.match(folded) is None
+
+
 def canonical_title_variants(title: str) -> list[str]:
     raw = (title or "").strip()
     if not raw:
@@ -51,8 +82,12 @@ def canonical_title_variants(title: str) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for p in parts:
-        s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", p)
-        s = re.sub(r"\s*:\s*.*$", "", s)
+        cleaned = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", p)
+        if ":" in cleaned:
+            main, sub = cleaned.split(":", 1)
+            s = f"{main.strip()} {sub.strip()}" if _has_distinct_subtitle(sub.strip()) else main.strip()
+        else:
+            s = cleaned
         s = _strip_diacritics_keep_danish(s)
         s = re.sub(r"[^a-z0-9æøå]+", " ", s).strip()
         s = _LEADING_ARTICLES_RE.sub("", s).strip()
@@ -182,36 +217,55 @@ _ES_WORDS = frozenset({
     "medico", "médico", "herederos", "fatima", "fátima",
 })
 _FR_PHRASE_RE = re.compile(
-    r"\b(?:de la|au centre|du |des |dans le|dans la|sur la|notre dame|cinq semaines|en ballon|à la)\b",
+    r"\b(?:de la|au centre|du monde|des mers|des terres|dans le|dans la|sur la|notre dame|cinq semaines|en ballon|à la)\b",
     re.IGNORECASE,
 )
 _FR_WORDS = frozenset({
-    "le", "la", "les", "au", "du", "des", "une", "dans", "avec", "sur",
+    "le", "la", "les", "au", "des", "une", "dans", "avec", "sur",
     "cinq", "semaines", "terre", "lune", "ballon", "voyage", "centre", "treize",
 })
 _IT_PHRASE_RE = re.compile(r"\b(?:cattedrale|della|delle|degli|nella|nel)\b", re.IGNORECASE)
 _IT_WORDS = frozenset({"cattedrale", "mare", "della", "delle", "degli", "nella", "nel", "il", "lo", "gli", "di"})
 _DE_ARTICLE_RE = re.compile(r"^(?:der|die|das)\s+", re.IGNORECASE)
 _DE_WORDS = frozenset({
-    "der", "die", "das", "und", "ein", "eine", "mit", "von", "für", "über",
-    "nicht", "prozess", "verwandlung", "geschichte",
+    "der", "die", "das", "und", "ein", "eine", "von", "für", "über",
+    "nicht", "prozess", "verwandlung", "geschichte", "buch", "welt",
+    "leben", "liebe", "zeit", "stadt", "krieg", "tod",
 })
-_SV_WORDS = frozenset({"och", "att", "från", "är", "inte", "för", "min", "historia", "svenska"})
+_DE_STRONG_WORDS = _DE_WORDS - {"der", "die"}
+_SV_WORDS = frozenset({"och", "att", "från", "är", "inte", "för", "historia", "svenska"})
+_EN_STRONG_WORDS = frozenset({
+    "the", "of", "and", "with", "from", "into", "that", "this",
+    "his", "her", "their", "about", "through", "between", "without", "against",
+    "journey", "chronicles", "history", "story", "world", "earth", "sea",
+    "king", "queen", "man", "women", "house", "last", "great", "little", "new", "old",
+})
 
 
 def normalize_preferred_languages(items: list[str] | None) -> list[str]:
-    """Normalize a list of preferred reading languages, defaulting to ['da', 'en'] when empty."""
+    """Normalize a list of preferred reading languages against SUPPORTED_DISCOVERY_LANGUAGES."""
     out: list[str] = []
     seen: set[str] = set()
     for it in items or []:
         norm = normalize_lang_code(str(it or ""))
-        if not norm:
-            continue
-        if norm in SUPPORTED_DISCOVERY_LANGUAGES or (len(norm) == 2 and norm.isalpha()):
-            if norm not in seen:
-                seen.add(norm)
-                out.append(norm)
+        if norm in SUPPORTED_DISCOVERY_LANGUAGES and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
     return out or list(DEFAULT_PREFERRED_LANGUAGES)
+
+
+def validate_preferred_languages_input(items: list[str]) -> list[str]:
+    """Strictly validate user-supplied preferred_languages, rejecting empty/unsupported values."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items or []:
+        norm = normalize_lang_code(str(it or ""))
+        if norm in SUPPORTED_DISCOVERY_LANGUAGES and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    if not out:
+        raise ValueError("Vælg mindst ét understøttet læsesprog.")
+    return out
 
 
 def detect_title_language_hint(title: str) -> str:
@@ -227,11 +281,13 @@ def detect_title_language_hint(title: str) -> str:
     has_en_guard = bool(_EN_GUARD_RE.search(low))
 
     # 1. Danish
-    if any(ch in low for ch in ("æ", "ø", "å")) or (not has_en_guard and len(tok_set & _DA_STOPWORDS) >= 2):
+    if not has_en_guard and (
+        any(ch in low for ch in ("æ", "ø", "å")) or len(tok_set & _DA_STOPWORDS) >= 2
+    ):
         return "da"
 
     # 2. Spanish (checked BEFORE French so 'Los herederos de la tierra' classifies as 'es')
-    if any(ch in low for ch in ("ñ", "¡", "¿")):
+    if any(ch in low for ch in ("¡", "¿")) or (not has_en_guard and "ñ" in low):
         return "es"
     if not has_en_guard and (
         bool(_ES_PHRASE_RE.search(low))
@@ -244,7 +300,7 @@ def detect_title_language_hint(title: str) -> str:
         return "it"
 
     # 4. French
-    if "quatrevingt" in low or any(ch in low for ch in ("ç", "œ")):
+    if not has_en_guard and ("quatrevingt" in low or any(ch in low for ch in ("ç", "œ"))):
         return "fr"
     if not has_en_guard and (
         "à" in low
@@ -254,11 +310,11 @@ def detect_title_language_hint(title: str) -> str:
         return "fr"
 
     # 5. German
-    if "ß" in low:
+    if not has_en_guard and "ß" in low:
         return "de"
     if not has_en_guard and (
-        (bool(_DE_ARTICLE_RE.match(low)) and len(tok_set & _DE_WORDS) >= 2)
-        or len(tok_set & _DE_WORDS) >= 2
+        (bool(_DE_ARTICLE_RE.match(low)) and len(tok_set & _DE_STRONG_WORDS) >= 1)
+        or (len(tok_set & _DE_WORDS) >= 2 and len(tok_set & _DE_STRONG_WORDS) >= 1)
     ):
         return "de"
 
@@ -269,6 +325,15 @@ def detect_title_language_hint(title: str) -> str:
         or len(tok_set & _SV_WORDS) >= 2
     ):
         return "sv"
+
+    # 7. English fallback (for Danish-only or non-English-only users)
+    if has_en_guard and (len(tok_set & _EN_STRONG_WORDS) >= 2 or (re.match(r"^the\s+", low) and len(tokens) >= 2)):
+        return "en"
+    if (
+        not any(ch in low for ch in ("æ", "ø", "å", "ä", "ö", "ü", "ß", "ñ", "ç", "à"))
+        and len(tok_set & _EN_STRONG_WORDS) >= 2
+    ):
+        return "en"
 
     return ""
 
@@ -284,6 +349,20 @@ def is_candidate_language_allowed(cand: dict[str, Any], allowed_langs: set[str])
     if title_hint and title_hint not in allowed_langs:
         return False
     return True
+
+
+def matches_explicit_language_filter(cand: dict[str, Any], lang_filter: str) -> bool:
+    """Match a candidate against an explicit single-language filter (e.g. 'da' or 'en')."""
+    target = normalize_lang_code(lang_filter)
+    if not target:
+        return True
+    explicit = normalize_lang_code(str(cand.get("language") or ""))
+    title_hint = detect_title_language_hint(str(cand.get("title") or ""))
+    if title_hint and title_hint != target:
+        return False
+    if explicit:
+        return explicit == target
+    return title_hint == target
 
 
 def _clean_string_list(items: list[str] | None) -> list[str]:
@@ -428,6 +507,7 @@ def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
             preferred_languages = normalize_preferred_languages(_parse_json_list(existing["preferred_languages_json"]))
         else:
             preferred_languages = list(DEFAULT_PREFERRED_LANGUAGES)
+        prev_preferred_langs = list(preferred_languages)
         valid_feeds = ("for_you", "tbr", "hunt")
         af_enabled = int(existing["auto_fetch_enabled"]) if (existing and "auto_fetch_enabled" in existing.keys()) else 0
         af_min_score = float(existing["auto_fetch_min_score"] or 85.0) if (existing and "auto_fetch_min_score" in existing.keys()) else 85.0
@@ -524,6 +604,23 @@ def save_discovery_config(db: Database, **fields: Any) -> dict[str, Any]:
                     now,
                 ),
             )
+            if set(preferred_languages) - set(prev_preferred_langs):
+                prev_set = set(prev_preferred_langs)
+                new_set = set(preferred_languages)
+                low_rows = db.cache_conn.execute(
+                    "SELECT id, title, language, raw_context_json FROM book_candidates WHERE raw_context_json LIKE '%low_score_excluded_at%'"
+                ).fetchall()
+                for lr in low_rows:
+                    cand_stub = {"title": str(lr["title"] or ""), "language": str(lr["language"] or "")}
+                    if is_candidate_language_allowed(cand_stub, prev_set) or not is_candidate_language_allowed(cand_stub, new_set):
+                        continue
+                    ctx = _parse_json_dict(lr["raw_context_json"])
+                    if "low_score_excluded_at" in ctx:
+                        ctx.pop("low_score_excluded_at", None)
+                        db.cache_conn.execute(
+                            "UPDATE book_candidates SET raw_context_json = ?, updated_at = ? WHERE id = ?",
+                            (json.dumps(ctx, ensure_ascii=False), now, int(lr["id"])),
+                        )
     return get_discovery_config(db, include_secrets=True)
 
 
@@ -767,6 +864,12 @@ def get_exclusion_index(db: Database) -> dict[str, Any]:
                c.hardcover_id, c.openlibrary_key
         FROM discovery_signals s
         LEFT JOIN book_candidates c ON c.id = s.candidate_id
+        ORDER BY CASE s.signal_type
+            WHEN 'favorite' THEN 0
+            WHEN 'like' THEN 1
+            WHEN 'dismissed' THEN 2
+            ELSE 3
+        END, s.updated_at DESC, s.signal_key ASC
         """
     ).fetchall():
         if r["signal_type"] == "dnf" and int(r["dnf_overridden"] or 0) == 1:
@@ -817,7 +920,7 @@ def get_exclusion_index(db: Database) -> dict[str, Any]:
         "openlibrary_keys": ol_keys,
         "normalized_keys": norm_keys,
         "canonical_keys": canon_keys,
-        "read_books": read_books[:100],
+        "read_books": read_books[:250],
     }
 
 
@@ -1040,7 +1143,7 @@ def upsert_book_candidate(db: Database, data: dict[str, Any]) -> dict[str, Any]:
                         isbn13 = CASE WHEN ? != '' THEN ? ELSE isbn13 END,
                         normalized_key = CASE WHEN normalized_key = '' THEN ? ELSE normalized_key END,
                         author = CASE WHEN author = '' THEN ? ELSE author END,
-                        language = CASE WHEN language = '' OR (length(language) > 2 AND ? IN ('da', 'en')) THEN ? ELSE language END,
+                        language = CASE WHEN language = '' OR (length(language) > 2 AND ? IN ('da', 'en', 'no', 'sv', 'de', 'fr', 'es')) THEN ? ELSE language END,
                         pages = CASE WHEN pages = 0 THEN ? ELSE pages END,
                         pub_year = COALESCE(pub_year, ?),
                         cover_url = CASE WHEN cover_url = '' THEN ? ELSE cover_url END,
@@ -1151,7 +1254,7 @@ def update_candidate_context_and_profile(
         isbn13 = str(existing["isbn13"] or "")
         if extra_meta:
             new_lang = normalize_lang_code(str(extra_meta.get("language") or ""))
-            if new_lang and (not lang or (len(lang) > 2 and new_lang in ("da", "en"))):
+            if new_lang and (not lang or (len(lang) > 2 and new_lang in SUPPORTED_DISCOVERY_LANGUAGES)):
                 lang = new_lang
             if pages == 0 and extra_meta.get("pages"):
                 try:
@@ -1529,10 +1632,6 @@ _EDITION_SUFFIX_RE = re.compile(
     r"\s+\b(?:illustrated|anniversary|revised|unabridged|complete|special|deluxe|collectors?|expanded|new|\d+(?:st|nd|rd|th))?\s*edition\b$|\s+\bunabridged\b$",
     re.IGNORECASE,
 )
-_GENERIC_SUBTITLE_RE = re.compile(
-    r"^(?:(?:a\s+)?(?:novel|thriller|memoir|biography|history|story|tale|romance|mystery|fantasy|sci\s*fi|roman|novelle|fortaelling|spændingsroman|krimi|annotated|illustrated|unabridged|revised|anniversary|special|deluxe|expanded|collectors?|complete|edition|book\s*\d+|vol(?:ume)?\.?\s*\d+|bind\s*\d+|del\s*\d+|part\s*\d+)|(?:18|19|20)\d{2}(?:\s+edition)?|\d+(?:st|nd|rd|th)\s+edition)(?:\s+.*)?$",
-    re.IGNORECASE,
-)
 _ROMAN_MAP = {
     "i": 1,
     "ii": 2,
@@ -1558,31 +1657,6 @@ _PAREN_VOL_RE = re.compile(
     re.IGNORECASE,
 )
 _UNKNOWN_AUTHORS = {"", "ukendt", "ukendt forfatter", "unknown", "unknown author"}
-
-
-def _fold_text(value: str) -> str:
-    s = (value or "").lower()
-    s = s.replace("æ", "ae").replace("ø", "o").replace("å", "a").replace("ß", "ss")
-    s = unicodedata.normalize("NFKD", s)
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = re.sub(r"[^a-z0-9]+", " ", s)
-    return " ".join(s.split())
-
-
-def _split_title_subtitle(title: str) -> tuple[str, str]:
-    """Strip parenthetical/bracket tags and split into (main_title, subtitle)."""
-    raw = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(title or "").strip())
-    parts = re.split(r"\s*(?::|\s[—–-]\s)\s*", raw, maxsplit=1)
-    main = parts[0].strip() if parts else ""
-    sub = parts[1].strip() if len(parts) > 1 else ""
-    return main, sub
-
-
-def _has_distinct_subtitle(subtitle: str) -> bool:
-    folded = _fold_text(subtitle)
-    if not folded:
-        return False
-    return _GENERIC_SUBTITLE_RE.match(folded) is None
 
 
 def _extract_title_ordinals(title: str) -> list[int]:
@@ -2113,20 +2187,27 @@ def get_recommendation_feed(
     )
     preferred_set = set(cfg["preferred_languages"]) if apply_preferred_langs else set()
 
-    rows = db.cache_conn.execute(
+    pref_langs_order = list(cfg["preferred_languages"])
+    pref_rank_map = {code: idx for idx, code in enumerate(pref_langs_order)}
+    raw_rows = db.cache_conn.execute(
         """
         SELECT r.rerank_score, r.reasoning, r.match_reason, r.is_wildcard_rescue, r.updated_at AS rec_updated_at,
                c.*
         FROM book_recommendations r
         JOIN book_candidates c ON c.id = r.candidate_id
         WHERE r.feed_type = ?
-        ORDER BY r.rerank_score DESC,
-                 CASE WHEN c.language IN ('da', 'en') THEN 0 ELSE 1 END,
-                 r.is_wildcard_rescue DESC,
-                 c.id ASC
         """,
         (feed_type,),
     ).fetchall()
+    rows = sorted(
+        raw_rows,
+        key=lambda r: (
+            -float(r["rerank_score"] or 0.0),
+            pref_rank_map.get(normalize_lang_code(str(r["language"] or "")), len(pref_rank_map)),
+            0 if r["is_wildcard_rescue"] else 1,
+            int(r["id"]),
+        ),
+    )
 
     seen_hc: set[str] = set()
     seen_ol: set[str] = set()
@@ -2144,7 +2225,7 @@ def get_recommendation_feed(
             continue
         if _is_candidate_blocked(cand, blocked_authors, blocked_genres):
             continue
-        if lang_filter and (not cand["language"] or normalize_lang_code(cand["language"]) != lang_filter):
+        if lang_filter and not matches_explicit_language_filter(cand, lang_filter):
             continue
         if apply_preferred_langs and not is_candidate_language_allowed(cand, preferred_set):
             continue
@@ -2198,10 +2279,13 @@ def _hunt_row_to_dict(db: Database, row: sqlite3.Row) -> dict[str, Any]:
     cfg = get_discovery_config(db, include_secrets=False)
     blocked_authors = {a.lower() for a in cfg["blocked_authors"]}
     blocked_genres = {g.lower() for g in cfg["blocked_genres"]}
-    excl_gr, excl_norm = get_excluded_book_keys(db)
+    excl_index = get_exclusion_index(db)
+    hunt_langs = normalize_preferred_languages(_parse_json_list(row["languages_json"]) or cfg["preferred_languages"])
+    hunt_langs_set = set(hunt_langs)
+    hunt_lang_rank = {code: idx for idx, code in enumerate(hunt_langs)}
     match_rows = db.cache_conn.execute(
         """
-        SELECT m.concept_score, c.*
+        SELECT m.concept_score, m.combined_score, c.*
         FROM book_hunt_matches m
         JOIN book_candidates c ON c.id = m.candidate_id
         WHERE m.hunt_id = ?
@@ -2209,17 +2293,49 @@ def _hunt_row_to_dict(db: Database, row: sqlite3.Row) -> dict[str, Any]:
         (hunt_id,),
     ).fetchall()
     evaluated_count = len(match_rows)
+    sorted_match_rows = sorted(
+        match_rows,
+        key=lambda mr: (
+            -float(mr["combined_score"] or 0.0),
+            -float(mr["concept_score"] or 0.0),
+            hunt_lang_rank.get(normalize_lang_code(str(mr["language"] or "")), len(hunt_lang_rank)),
+            int(mr["id"]),
+        ),
+    )
+    seen_hc: set[str] = set()
+    seen_ol: set[str] = set()
+    seen_gr: set[str] = set()
+    seen_canon: set[str] = set()
     match_count = 0
-    for mr in match_rows:
+    for mr in sorted_match_rows:
         if float(mr["concept_score"] or 0.0) < 60.0:
             continue
         cand = _candidate_row_to_dict(mr)
-        gid = cand["goodreads_id"]
-        nk = cand["normalized_key"]
-        if (gid and gid in excl_gr) or (nk and nk in excl_norm):
+        if is_candidate_excluded(cand, excl_index):
             continue
         if _is_candidate_blocked(cand, blocked_authors, blocked_genres):
             continue
+        if not is_candidate_language_allowed(cand, hunt_langs_set):
+            continue
+        hc_id = cand["hardcover_id"]
+        ol_key = cand["openlibrary_key"]
+        gr_id = cand["goodreads_id"]
+        c_keys = canonical_work_keys(cand.get("title", ""), cand.get("author", ""))
+        if (
+            (hc_id and hc_id in seen_hc)
+            or (ol_key and ol_key in seen_ol)
+            or (gr_id and gr_id in seen_gr)
+            or (c_keys and (c_keys & seen_canon))
+        ):
+            continue
+        if hc_id:
+            seen_hc.add(hc_id)
+        if ol_key:
+            seen_ol.add(ol_key)
+        if gr_id:
+            seen_gr.add(gr_id)
+        if c_keys:
+            seen_canon.update(c_keys)
         match_count += 1
     return {
         "id": hunt_id,
@@ -2227,7 +2343,7 @@ def _hunt_row_to_dict(db: Database, row: sqlite3.Row) -> dict[str, Any]:
         "description": str(row["description"]),
         "seed_authors": _parse_json_list(row["seed_authors_json"]),
         "seed_shelves": _parse_json_list(row["seed_shelves_json"]),
-        "languages": _parse_json_list(row["languages_json"]) or ["da", "en"],
+        "languages": hunt_langs,
         "last_run_at": row["last_run_at"],
         "created_at": str(row["created_at"]),
         "updated_at": str(row["updated_at"]),
@@ -2256,7 +2372,10 @@ def create_hunt(
     languages: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     now = utc_now_iso()
-    langs = [normalize_lang_code(x) for x in (languages or ["da", "en"]) if normalize_lang_code(x)] or ["da", "en"]
+    cleaned_langs = [normalize_lang_code(x) for x in (languages or []) if normalize_lang_code(x)]
+    if not cleaned_langs:
+        cleaned_langs = list(get_discovery_config(db, include_secrets=False)["preferred_languages"])
+    langs = normalize_preferred_languages(cleaned_langs)
     with db._write_lock:
         with db.cache_conn:
             cur = db.cache_conn.execute(
@@ -2307,11 +2426,12 @@ def update_hunt(
             if seed_shelves is not None
             else _parse_json_list(existing["seed_shelves_json"])
         )
-        new_langs = (
-            [normalize_lang_code(x) for x in languages if normalize_lang_code(x)] or ["da", "en"]
-            if languages is not None
-            else (_parse_json_list(existing["languages_json"]) or ["da", "en"])
-        )
+        cfg_pref = list(get_discovery_config(db, include_secrets=False)["preferred_languages"])
+        if languages is not None:
+            cleaned = [normalize_lang_code(x) for x in languages if normalize_lang_code(x)]
+            new_langs = normalize_preferred_languages(cleaned if cleaned else cfg_pref)
+        else:
+            new_langs = normalize_preferred_languages(_parse_json_list(existing["languages_json"]) or cfg_pref)
         desc_changed = new_desc != str(existing["description"])
         with db.cache_conn:
             if desc_changed:
@@ -2417,13 +2537,20 @@ def get_hunt_feed(
     cfg = get_discovery_config(db, include_secrets=False)
     blocked_authors = {a.lower() for a in cfg["blocked_authors"]}
     blocked_genres = {g.lower() for g in cfg["blocked_genres"]}
-    excl_gr, excl_norm = get_excluded_book_keys(db)
+    excl_index = get_exclusion_index(db)
     wtr_gr, wtr_norm = _get_wtr_sets(db)
     archive_index = build_archive_index(db)
     af_map = get_auto_fetch_map(db)
+    hunt_row = db.cache_conn.execute("SELECT languages_json FROM book_hunts WHERE id = ?", (int(hunt_id),)).fetchone()
+    hunt_langs = normalize_preferred_languages(
+        (_parse_json_list(hunt_row["languages_json"]) if hunt_row else []) or cfg["preferred_languages"]
+    )
+    hunt_lang_rank = {code: idx for idx, code in enumerate(hunt_langs)}
     lang_filter = normalize_lang_code(language) if language and language.lower() != "all" else ""
+    apply_hunt_langs = not lang_filter and (language or "").strip().lower() != "all"
+    hunt_langs_set = set(hunt_langs) if apply_hunt_langs else set()
 
-    rows = db.cache_conn.execute(
+    raw_rows = db.cache_conn.execute(
         """
         SELECT m.concept_score, m.taste_score, m.combined_score, m.reasoning,
                m.evidence_summary, m.taste_match_reason, m.evaluated_at,
@@ -2431,24 +2558,57 @@ def get_hunt_feed(
         FROM book_hunt_matches m
         JOIN book_candidates c ON c.id = m.candidate_id
         WHERE m.hunt_id = ? AND m.concept_score >= ?
-        ORDER BY m.combined_score DESC, m.concept_score DESC, c.id ASC
         """,
         (int(hunt_id), float(min_concept_score)),
     ).fetchall()
+    rows = sorted(
+        raw_rows,
+        key=lambda r: (
+            -float(r["combined_score"] or 0.0),
+            -float(r["concept_score"] or 0.0),
+            hunt_lang_rank.get(normalize_lang_code(str(r["language"] or "")), len(hunt_lang_rank)),
+            int(r["id"]),
+        ),
+    )
+
+    seen_hc: set[str] = set()
+    seen_ol: set[str] = set()
+    seen_gr: set[str] = set()
+    seen_canon: set[str] = set()
 
     items: list[dict[str, Any]] = []
     for row in rows:
         cand = _candidate_row_to_dict(row)
         gr_id = cand["goodreads_id"]
+        hc_id = cand["hardcover_id"]
+        ol_key = cand["openlibrary_key"]
         nk = cand["normalized_key"]
-        if (gr_id and gr_id in excl_gr) or (nk and nk in excl_norm):
+        if is_candidate_excluded(cand, excl_index):
             continue
         if _is_candidate_blocked(cand, blocked_authors, blocked_genres):
             continue
-        if lang_filter and (not cand["language"] or normalize_lang_code(cand["language"]) != lang_filter):
+        if lang_filter and not matches_explicit_language_filter(cand, lang_filter):
+            continue
+        if apply_hunt_langs and not is_candidate_language_allowed(cand, hunt_langs_set):
             continue
         if max_pages is not None and max_pages > 0 and cand["pages"] > 0 and cand["pages"] > max_pages:
             continue
+        c_keys = canonical_work_keys(cand.get("title", ""), cand.get("author", ""))
+        if (
+            (hc_id and hc_id in seen_hc)
+            or (ol_key and ol_key in seen_ol)
+            or (gr_id and gr_id in seen_gr)
+            or (c_keys and (c_keys & seen_canon))
+        ):
+            continue
+        if hc_id:
+            seen_hc.add(hc_id)
+        if ol_key:
+            seen_ol.add(ol_key)
+        if gr_id:
+            seen_gr.add(gr_id)
+        if c_keys:
+            seen_canon.update(c_keys)
         cand["concept_score"] = round(float(row["concept_score"] or 0.0), 1)
         cand["taste_score"] = round(float(row["taste_score"] or 0.0), 1)
         cand["combined_score"] = round(float(row["combined_score"] or 0.0), 1)

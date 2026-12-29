@@ -3499,3 +3499,354 @@ def test_openlibrary_language_picker_respects_foreign_title_hints():
     assert _pick_openlibrary_language(["spa", "eng"], title="Los herederos de la tierra") == "es"
     assert _pick_openlibrary_language(["chi", "eng", "dan"], title="Fall of Giants") == "en"
     assert _pick_openlibrary_language(["chi", "eng", "dan"], title="Æbleskiver i julen") == "da"
+
+
+def test_round1_canonical_subtitles_and_title_language_hints(tmp_path, monkeypatch):
+    """H1 & H4: distinct subtitles do not collide; generic subtitles still match; DA false positives fixed & EN detected."""
+    from ordpresse.services.discovery.store import (
+        canonical_work_keys,
+        detect_title_language_hint,
+        is_candidate_language_allowed,
+    )
+
+    # H1: distinct subtitles stay distinct; generic subtitles still collapse
+    assert not (canonical_work_keys("Dune: Messiah", "Frank Herbert") & canonical_work_keys("Dune", "Frank Herbert"))
+    assert not (
+        canonical_work_keys("Kingsbridge: The Evening and the Morning", "Ken Follett")
+        & canonical_work_keys("Kingsbridge: The Pillars of the Earth", "Ken Follett")
+    )
+    assert bool(
+        canonical_work_keys("The Pillars of the Earth: A Novel", "Ken Follett")
+        & canonical_work_keys("The Pillars of the Earth", "Ken Follett")
+    )
+    assert bool(
+        canonical_work_keys("Fall of Giants: Book One of the Century Trilogy", "Ken Follett")
+        & canonical_work_keys("Fall of Giants", "Ken Follett")
+    )
+
+    # H4: Danish false positives eliminated; English fallback detects English titles
+    assert detect_title_language_hint("Du er min") != "fr"
+    assert detect_title_language_hint("Der var mit hjem") != "de"
+    assert detect_title_language_hint("To Die For") != "de"
+    assert detect_title_language_hint("Der Prozess") == "de"
+    assert detect_title_language_hint("Die Verwandlung") == "de"
+    assert detect_title_language_hint("Cinq semaines en ballon") == "fr"
+    assert detect_title_language_hint("Min svenska historia") == "sv"
+    assert detect_title_language_hint("The Pillars of the Earth") == "en"
+    assert detect_title_language_hint("Dune") == ""
+    assert is_candidate_language_allowed({"title": "The Pillars of the Earth", "language": ""}, {"da"}) is False
+    assert is_candidate_language_allowed({"title": "The Pillars of the Earth", "language": ""}, {"da", "en"}) is True
+
+
+def test_round1_hunts_inherit_langs_dedupe_exclude_and_salvage(tmp_path, monkeypatch):
+    """H2: create_hunt inherits preferred_languages; hunt feed & match_count use full exclusion + dedup + lang filter; _gather salvages JSON."""
+    from ordpresse.services.discovery.hunts import _gather_hunt_candidates
+    from ordpresse.services.discovery.llm_client import JSONParseError
+    from ordpresse.services.discovery.store import (
+        create_hunt,
+        get_hunt,
+        get_hunt_feed,
+        save_discovery_config,
+        upsert_hunt_match,
+        upsert_signal,
+    )
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="test-key", preferred_languages=["da", "de"])
+
+    # Hunt created without explicit languages inherits ['da', 'de']
+    hunt = create_hunt(db, name="Tysk Historie", description="Historisk håndværk")
+    assert hunt["languages"] == ["da", "de"]
+
+    # Read book matched only via hardcover_id
+    read_cand = upsert_book_candidate(
+        db, {"hardcover_id": "hc-read-1", "title": "Already Read HC", "author": "Read Auth", "language": "de", "source": "signal"}
+    )
+    upsert_signal(
+        db,
+        signal_key="s:read1",
+        title="Already Read HC",
+        author="Read Auth",
+        signal_type="favorite",
+        weight=2.0,
+        rating=5,
+        source="hardcover_read",
+        candidate_id=read_cand["id"],
+    )
+    # Candidate with same hardcover_id (different title) must be excluded from hunt
+    c_excl_hc = upsert_book_candidate(
+        db, {"hardcover_id": "hc-read-1", "title": "Translated HC Edition", "author": "Read Auth", "language": "da", "source": "hunt"}
+    )
+    # Duplicate editions of the same work -> only 1 kept
+    with db._write_lock, db.cache_conn:
+        cur1 = db.cache_conn.execute(
+            "INSERT INTO book_candidates (hardcover_id, normalized_key, title, author, language, source) VALUES (?, ?, ?, ?, ?, ?)",
+            ("hc-dup-1", "werk a::max muster", "Werk A", "Max Muster", "de", "hunt"),
+        )
+        c_dup_de = int(cur1.lastrowid)
+        cur2 = db.cache_conn.execute(
+            "INSERT INTO book_candidates (hardcover_id, normalized_key, title, author, language, source) VALUES (?, ?, ?, ?, ?, ?)",
+            ("hc-dup-1", "werk a::max muster alt", "Werk A Alt", "Max Muster", "da", "hunt"),
+        )
+        c_dup_da = int(cur2.lastrowid)
+    # Foreign (Spanish) title must be filtered out
+    c_es = upsert_book_candidate(
+        db, {"openlibrary_key": "/works/OL_ES_H1", "title": "Los herederos de la tierra", "author": "Ildefonso Falcones", "language": "", "source": "hunt"}
+    )
+
+    for cid in (c_excl_hc["id"], c_dup_de, c_dup_da, c_es["id"]):
+        upsert_hunt_match(
+            db,
+            hunt_id=hunt["id"],
+            candidate_id=cid,
+            concept_score=85,
+            taste_score=85,
+            evidence_summary="Godt match",
+            taste_match_reason="Passer godt",
+        )
+
+    feed = get_hunt_feed(db, hunt["id"])
+    hunt_refreshed = get_hunt(db, hunt["id"])
+    assert len(feed) == 1
+    assert feed[0]["id"] == c_dup_da  # 'da' ranked ahead of 'de' per hunt["languages"]
+    assert hunt_refreshed is not None and hunt_refreshed["match_count"] == len(feed)
+
+    # _gather_hunt_candidates salvages truncated JSON and skips foreign-language verified hits
+    async def fake_hunt_llm(system_prompt, user_prompt, **kwargs):
+        if "søgetermer" in system_prompt:
+            return {"queries": []}
+        raise JSONParseError(
+            "truncated",
+            raw_content='{"proposals": [{"title": "Das Buch der Welt", "author": "Hans Weber", "language": "de"}, {"title": "Cinq semaines en ballon", "author": "Jules Verne", "language": "fr"}, {"title": "Cut',
+        )
+
+    def ol_handler(req: httpx.Request) -> httpx.Response:
+        if "openlibrary.org/search.json" in str(req.url):
+            t = req.url.params.get("title", "")
+            if t == "Das Buch der Welt":
+                return httpx.Response(200, json={"docs": [{"key": "/works/OL_DE_1", "title": t, "author_name": ["Hans Weber"], "language": ["ger"]}]})
+            if t == "Cinq semaines en ballon":
+                return httpx.Response(200, json={"docs": [{"key": "/works/OL_FR_1", "title": t, "author_name": ["Jules Verne"], "language": ["fre"]}]})
+        return httpx.Response(200, json={"docs": []})
+
+    gathered, rejected = asyncio.run(
+        _gather_hunt_candidates(
+            db,
+            hunt,
+            cfg,
+            transport=httpx.MockTransport(ol_handler),
+            llm_caller=fake_hunt_llm,
+        )
+    )
+    assert rejected == 1  # French book rejected
+    assert any(c["title"] == "Das Buch der Welt" for c in gathered)
+    assert not any(c["title"] == "Cinq semaines en ballon" for c in gathered)
+
+
+def test_round1_lang_expand_clears_low_score_and_self_heal_and_strict_config_api(tmp_path, monkeypatch):
+    """H3, M1, M2: expanding preferred_languages clears low_score_excluded_at; _pick_openlibrary_language honors prefs; API rejects invalid langs; self-heal works for all supported langs."""
+    from ordpresse.services.discovery.enrichment import _pick_openlibrary_language
+    from ordpresse.services.discovery.store import get_book_candidate, save_discovery_config, update_candidate_context_and_profile
+
+    assert _pick_openlibrary_language(["ger", "dan"], title="1984", preferred_languages=["da"]) == "da"
+    assert _pick_openlibrary_language(["pol", "ger"], title="1984", preferred_languages=["de"]) == "de"
+    assert _pick_openlibrary_language(["chi", "eng", "dan"], title="Fall of Giants", preferred_languages=["da", "en"]) == "en"
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    save_discovery_config(db, preferred_languages=["da", "en"])
+
+    # M2: self-heal >2-char code into 'de' (not just 'da'/'en')
+    c_de = upsert_book_candidate(
+        db, {"openlibrary_key": "/works/OL_HEAL_DE", "title": "Der Prozess", "author": "Franz Kafka", "language": "tur", "source": "cf"}
+    )
+    healed = update_candidate_context_and_profile(
+        db,
+        c_de["id"],
+        raw_context={"low_score_excluded_at": "2026-12-01T00:00:00+00:00", "keep_me": True},
+        extra_meta={"language": "de"},
+    )
+    assert healed is not None and healed["language"] == "de"
+    assert healed["raw_context"].get("low_score_excluded_at")
+
+    # Seed a Danish junk candidate that MUST stay low_score_excluded when adding 'de'
+    c_da_junk = upsert_book_candidate(
+        db, {"openlibrary_key": "/works/OL_DA_JUNK", "title": "Mimbo Jimbo", "author": "Jakob Martin Strid", "language": "da", "source": "cf"}
+    )
+    update_candidate_context_and_profile(
+        db,
+        c_da_junk["id"],
+        raw_context={"low_score_excluded_at": "2026-12-01T00:00:00+00:00"},
+    )
+
+    # H3 / R3-M2: expanding preferred_languages with 'de' clears low_score_excluded_at on newly allowed 'de' book only
+    save_discovery_config(db, preferred_languages=["da", "en", "de"])
+    after = get_book_candidate(db, c_de["id"])
+    assert after is not None
+    assert "low_score_excluded_at" not in after["raw_context"]
+    assert after["raw_context"].get("keep_me") is True
+    after_junk = get_book_candidate(db, c_da_junk["id"])
+    assert after_junk is not None
+    assert after_junk["raw_context"].get("low_score_excluded_at")
+
+    # M1: API rejects empty and unsupported preferred_languages with HTTP 400
+    with TestClient(app) as client:
+        client.cookies.set("ordpresse_session", create_session_token(db))
+        assert client.patch("/api/discovery/config", json={"preferred_languages": []}).status_code == 400
+        assert client.patch("/api/discovery/config", json={"preferred_languages": ["zz", "invalid"]}).status_code == 400
+
+
+def test_round1_rerank_prioritizes_same_author_autofetch_meta_and_gemini_400(tmp_path, monkeypatch):
+    """M3, M7, M8: same-author read books prioritized past 100 entries; autofetch skips hunt metadata-only; Gemini 400 retry without 'reasoning' word."""
+    from ordpresse.services.discovery.autofetch import _is_metadata_only_item
+    from ordpresse.services.discovery.hunts import _METADATA_ONLY_TASTE_REASON
+
+    # M7: autofetch recognizes hunts._METADATA_ONLY_TASTE_REASON
+    assert _is_metadata_only_item({"taste_match_reason": _METADATA_ONLY_TASTE_REASON}, "hunt") is True
+    assert _is_metadata_only_item({"taste_match_reason": "Baseret på metadata (andet)"}, "hunt") is True
+    assert _is_metadata_only_item({"taste_match_reason": "Stærk match med din smag."}, "hunt") is False
+
+    # M3: rerank_batches_blind includes same-author read book even when it sits past index 100
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cand = upsert_book_candidate(db, {"title": "New Follett Book", "author": "Ken Follett", "language": "en", "source": "cf"})
+    read_list = [{"title": f"Filler Read {i}", "author": f"Other Auth {i}"} for i in range(130)]
+    read_list.append({"title": "The Pillars of the Earth", "author": "Ken Follett"})
+
+    captured_read: list[str] = []
+
+    async def fake_rerank_llm(system_prompt, user_prompt, **kwargs):
+        payload = json.loads(user_prompt)
+        captured_read.extend(payload.get("already_read_books") or [])
+        return {"results": [{"candidate_index": 1, "reasoning": "Ok", "rerank_score": 80, "match_reason": "Godt"}]}
+
+    asyncio.run(
+        rerank_batches_blind(
+            {"core_summary": "test", "hypotheses": []},
+            [[cand]],
+            {"llm_api_key": "k"},
+            feed_type="for_you",
+            already_read_books=read_list,
+            llm_caller=fake_rerank_llm,
+        )
+    )
+    assert any("The Pillars of the Earth" in item for item in captured_read)
+
+    # M8: Gemini HTTP 400 with "Thinking is not supported" (no word 'reasoning') still retries without reasoning_effort
+    payloads: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        payloads.append(body)
+        if "reasoning_effort" in body:
+            return httpx.Response(400, text='{"error": "Thinking is not supported for this model"}')
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}]})
+
+    res = asyncio.run(
+        call_json_llm(
+            {
+                "llm_api_base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "llm_api_key": "k-gem",
+                "llm_model": "gemini-2.0-flash",
+            },
+            system_prompt="Return JSON.",
+            user_prompt="ping",
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    assert res == {"ok": True}
+    assert len(payloads) == 2
+    assert "reasoning_effort" in payloads[0] and "reasoning_effort" not in payloads[1]
+
+
+def test_round2_diacritic_english_titles_and_hunt_lang_validation_and_filters(tmp_path, monkeypatch):
+    """R2-H1, R2-H2, R2-M1, R2-M3: English titles with diacritics; hunt lang API validation/inherit; OpenLibrary query lang filter; explicit single-language filter."""
+    from ordpresse.services.discovery.enrichment import fetch_openlibrary_search
+    from ordpresse.services.discovery.store import (
+        create_hunt,
+        detect_title_language_hint,
+        get_hunt_feed,
+        get_recommendation_feed,
+        replace_or_upsert_recommendations,
+        save_discovery_config,
+        upsert_hunt_match,
+    )
+
+    # R2-H1: English titles containing diacritics stay 'en', native non-EN titles keep their language
+    assert detect_title_language_hint("The Philosophy of Søren Kierkegaard") == "en"
+    assert detect_title_language_hint("The Façade of Power") == "en"
+    assert detect_title_language_hint("The Boy from Curaçao") == "en"
+    assert detect_title_language_hint("The Niño Effect") == "en"
+    assert detect_title_language_hint("Æbleskiver i julen") == "da"
+    assert detect_title_language_hint("Quatrevingt-treize") == "fr"
+    assert detect_title_language_hint("El niño de la pijama") == "es"
+
+    # R2-M1: fetch_openlibrary_search without author filters out foreign results when preferred_languages is given
+    def ol_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "docs": [
+                    {"key": "/works/OL_OK", "title": "The Craft of Timber", "author_name": ["A. Smith"], "language": ["eng"]},
+                    {"key": "/works/OL_ES", "title": "Los herederos de la tierra", "author_name": ["I. Falcones"], "language": ["spa"]},
+                    {"key": "/works/OL_FR", "title": "Cinq semaines en ballon", "author_name": ["J. Verne"], "language": ["fre", "eng"]},
+                ]
+            },
+        )
+
+    async def _run_ol():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(ol_handler)) as client:
+            return await fetch_openlibrary_search(client, "craft history", preferred_languages=["da", "en"])
+
+    ol_hits = asyncio.run(_run_ol())
+    assert [h["title"] for h in ol_hits] == ["The Craft of Timber"]
+
+    # R2-H2: Hunt POST/PATCH reject unsupported languages with 400; PATCH [] inherits preferred_languages
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    save_discovery_config(db, preferred_languages=["da", "de"])
+    with TestClient(app) as client:
+        client.cookies.set("ordpresse_session", create_session_token(db))
+        r_bad_create = client.post("/api/discovery/hunts", json={"name": "Bad", "description": "Valid desc", "languages": ["zz"]})
+        assert r_bad_create.status_code == 400
+        r_ok_create = client.post("/api/discovery/hunts", json={"name": "Good", "description": "Valid desc", "languages": ["en"]})
+        assert r_ok_create.status_code == 201
+        hid = r_ok_create.json()["id"]
+        assert client.patch(f"/api/discovery/hunts/{hid}", json={"languages": ["zz"]}).status_code == 400
+        r_inherit = client.patch(f"/api/discovery/hunts/{hid}", json={"languages": []})
+        assert r_inherit.status_code == 200
+        assert r_inherit.json()["languages"] == ["da", "de"]
+
+    # R2-M3: explicit single-language filter rejects mis-tagged foreign title and includes untagged title-hinted book
+    save_discovery_config(db, preferred_languages=["da", "en"])
+    c_fr_mislabeled = upsert_book_candidate(
+        db, {"openlibrary_key": "/works/OL_FR_MIS", "title": "Cinq semaines en ballon", "author": "Jules Verne", "language": "en", "source": "cf"}
+    )
+    c_da_untagged = upsert_book_candidate(
+        db, {"hardcover_id": "hc-da-u1", "title": "Jordens søjler", "author": "Ken Follett", "language": "", "source": "cf"}
+    )
+    c_en_clean = upsert_book_candidate(
+        db, {"openlibrary_key": "/works/OL_EN_CLN", "title": "Fall of Giants", "author": "Ken Follett", "language": "en", "source": "cf"}
+    )
+    replace_or_upsert_recommendations(
+        db,
+        "for_you",
+        [
+            {"candidate_id": c_fr_mislabeled["id"], "rerank_score": 90, "match_reason": "Mislabeled"},
+            {"candidate_id": c_da_untagged["id"], "rerank_score": 88, "match_reason": "Untagged DA"},
+            {"candidate_id": c_en_clean["id"], "rerank_score": 86, "match_reason": "Clean EN"},
+        ],
+    )
+    assert [x["id"] for x in get_recommendation_feed(db, "for_you", language="en")] == [c_en_clean["id"]]
+    assert [x["id"] for x in get_recommendation_feed(db, "for_you", language="da")] == [c_da_untagged["id"]]
+
+    hunt_m3 = create_hunt(db, name="Filter Hunt", description="Test", languages=["da", "en"])
+    for cid in (c_fr_mislabeled["id"], c_da_untagged["id"], c_en_clean["id"]):
+        upsert_hunt_match(
+            db,
+            hunt_id=hunt_m3["id"],
+            candidate_id=cid,
+            concept_score=85,
+            taste_score=85,
+            evidence_summary="ok",
+            taste_match_reason="ok",
+        )
+    assert [x["id"] for x in get_hunt_feed(db, hunt_m3["id"], language="en")] == [c_en_clean["id"]]
+    assert [x["id"] for x in get_hunt_feed(db, hunt_m3["id"], language="da")] == [c_da_untagged["id"]]

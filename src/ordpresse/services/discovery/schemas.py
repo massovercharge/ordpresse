@@ -142,7 +142,7 @@ class HuntCreatePayload(BaseModel):
     description: str = Field(..., min_length=3, max_length=1000)
     seed_authors: list[str] = Field(default_factory=list)
     seed_shelves: list[str] = Field(default_factory=list)
-    languages: list[str] = Field(default_factory=lambda: ["da", "en"])
+    languages: Optional[list[str]] = None
 
 
 class HuntPatchPayload(BaseModel):

@@ -26,20 +26,33 @@
         pollToken: 0,
     };
 
-    function _syncLanguageFilterDropdown() {
+    function _syncLanguageFilterDropdown(huntOverride = null) {
         const sel = document.getElementById('discovery-filter-lang');
-        if (!sel) return;
-        const langs = (Array.isArray(state.preferredLanguages) && state.preferredLanguages.length)
+        if (!sel) return false;
+        let langs = (Array.isArray(state.preferredLanguages) && state.preferredLanguages.length)
             ? state.preferredLanguages
             : ['da', 'en'];
+        let defaultLabel = `Mine sprog (${langs.map(l => String(l).toUpperCase()).join(', ')})`;
+
+        if (state.activeMode === 'tbr') {
+            defaultLabel = 'Alle i TBR';
+        } else if (state.activeMode === 'hunt') {
+            const activeHunt = huntOverride
+                || state.hunts.find(h => Number(h.id) === Number(state.activeHuntId));
+            if (activeHunt && Array.isArray(activeHunt.languages) && activeHunt.languages.length) {
+                langs = activeHunt.languages;
+            }
+            defaultLabel = `Jagtens sprog (${langs.map(l => String(l).toUpperCase()).join(', ')})`;
+        }
+
         const prevVal = sel.value || '';
-        const defaultLabel = `Mine sprog (${langs.map(l => String(l).toUpperCase()).join(', ')})`;
         sel.innerHTML = '';
         const optAll = document.createElement('option');
         optAll.value = '';
         optAll.textContent = defaultLabel;
         sel.appendChild(optAll);
-        if (langs.length > 1) {
+        const hasIndividualOptions = langs.length > 1 || state.activeMode === 'tbr';
+        if (hasIndividualOptions) {
             langs.forEach(code => {
                 const opt = document.createElement('option');
                 opt.value = code;
@@ -47,7 +60,9 @@
                 sel.appendChild(opt);
             });
         }
-        sel.value = langs.includes(prevVal) ? prevVal : '';
+        const nextVal = (hasIndividualOptions && langs.includes(prevVal)) ? prevVal : '';
+        sel.value = nextVal;
+        return prevVal !== nextVal;
     }
 
     function _updateAutoFetchBadge() {
@@ -138,6 +153,7 @@
                     state.activeHuntId = Number(btn.getAttribute('data-hunt-id'));
                     if (typeof window.switchSubTab === 'function') window.switchSubTab('discovery', 'feeds', false);
                     _updatePillStyles();
+                    _syncLanguageFilterDropdown();
                     loadActiveFeed();
                 });
             });
@@ -351,7 +367,7 @@
         });
     }
 
-    async function loadActiveFeed() {
+    async function loadActiveFeed(_didRetryAfterLangReset = false) {
         const lang = (document.getElementById('discovery-filter-lang') || {}).value || '';
         const maxPages = (document.getElementById('discovery-filter-max-pages') || {}).value || '';
         const params = new URLSearchParams();
@@ -364,6 +380,13 @@
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
                 state.items = data.items || [];
+                if (Array.isArray(data.preferred_languages) && data.preferred_languages.length) {
+                    state.preferredLanguages = data.preferred_languages;
+                }
+                const langReset = _syncLanguageFilterDropdown(data.hunt || null);
+                if (langReset && !_didRetryAfterLangReset) {
+                    return loadActiveFeed(true);
+                }
                 if (typeof data.auto_fetch_enabled === 'boolean') {
                     state.autoFetchEnabled = data.auto_fetch_enabled;
                 }
@@ -388,7 +411,10 @@
             state.items = data.items || [];
             if (Array.isArray(data.preferred_languages) && data.preferred_languages.length) {
                 state.preferredLanguages = data.preferred_languages;
-                _syncLanguageFilterDropdown();
+            }
+            const langReset = _syncLanguageFilterDropdown();
+            if (langReset && !_didRetryAfterLangReset) {
+                return loadActiveFeed(true);
             }
             if (typeof data.auto_fetch_enabled === 'boolean') {
                 state.autoFetchEnabled = data.auto_fetch_enabled;
@@ -875,6 +901,7 @@
                 state.activeHuntId = null;
                 if (typeof window.switchSubTab === 'function') window.switchSubTab('discovery', 'feeds', false);
                 _updatePillStyles();
+                _syncLanguageFilterDropdown();
                 loadActiveFeed();
             });
         });
@@ -1080,11 +1107,12 @@
                     body: JSON.stringify(payload),
                 });
                 const data = await r.json().catch(() => ({}));
-                if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
+                if (!r.ok) throw new Error(_extractApiError(data, r.status));
                 _closeHuntModal();
                 state.activeMode = 'hunt';
                 state.activeHuntId = data.id;
                 await loadHunts();
+                _syncLanguageFilterDropdown(data);
                 await loadActiveFeed();
             } catch (err) {
                 _setBanner(`Kunne ikke gemme jagt: ${err.message}`, 'err');

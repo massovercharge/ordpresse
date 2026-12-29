@@ -44,6 +44,7 @@ from ordpresse.services.discovery.store import (
     set_signal_dnf_override,
     update_hunt,
     upsert_signal,
+    validate_preferred_languages_input,
 )
 from ordpresse.services.discovery.taste import (
     apply_hypothesis_action,
@@ -108,7 +109,10 @@ def api_patch_discovery_config(payload: DiscoveryConfigPatchPayload):
         if payload.blocked_genres is not None:
             updates["blocked_genres"] = payload.blocked_genres
         if payload.preferred_languages is not None:
-            updates["preferred_languages"] = payload.preferred_languages
+            try:
+                updates["preferred_languages"] = validate_preferred_languages_input(payload.preferred_languages)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         if payload.auto_fetch_enabled is not None:
             updates["auto_fetch_enabled"] = payload.auto_fetch_enabled
         if payload.auto_fetch_min_score is not None:
@@ -361,7 +365,10 @@ async def api_run_discovery(
         elif af_res and af_res.get("queued", 0) > 0:
             job.stage = f"Færdig — {result.get('ranked', 0)} anbefalinger · {af_res['queued']} sat i auto-hent!"
         elif feed == "for_you":
-            job.stage = f"Færdig — {result.get('ranked', 0)} anbefalinger tilføjet!"
+            if int(result.get("ranked") or 0) == 0:
+                job.stage = "Færdig — ingen nye kandidater over kvalitetsgrænsen denne gang (prøv igen for flere)."
+            else:
+                job.stage = f"Færdig — {result.get('ranked', 0)} anbefalinger tilføjet!"
         else:
             job.stage = f"Færdig — {result.get('ranked', 0)} anbefalinger rangeret!"
         return result
@@ -630,6 +637,15 @@ def api_list_hunts():
 
 @router.post("/hunts", status_code=201)
 def api_create_hunt(payload: HuntCreatePayload):
+    langs = payload.languages
+    if langs:
+        try:
+            langs = validate_preferred_languages_input(langs)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Ingen understøttede sprogkoder fundet (brug fx da, en, no, sv, de, fr, es).",
+            ) from exc
     with Database() as db:
         return create_hunt(
             db,
@@ -637,12 +653,21 @@ def api_create_hunt(payload: HuntCreatePayload):
             description=payload.description,
             seed_authors=payload.seed_authors,
             seed_shelves=payload.seed_shelves,
-            languages=payload.languages,
+            languages=langs,
         )
 
 
 @router.patch("/hunts/{hunt_id}")
 def api_update_hunt(hunt_id: int, payload: HuntPatchPayload):
+    langs = payload.languages
+    if langs:
+        try:
+            langs = validate_preferred_languages_input(langs)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Ingen understøttede sprogkoder fundet (brug fx da, en, no, sv, de, fr, es).",
+            ) from exc
     with Database() as db:
         hunt = update_hunt(
             db,
@@ -651,7 +676,7 @@ def api_update_hunt(hunt_id: int, payload: HuntPatchPayload):
             description=payload.description,
             seed_authors=payload.seed_authors,
             seed_shelves=payload.seed_shelves,
-            languages=payload.languages,
+            languages=langs,
         )
         if hunt is None:
             raise HTTPException(status_code=404, detail="Bog-jagt blev ikke fundet.")

@@ -9,6 +9,7 @@ import logging
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from ordpresse.db import Database
+from ordpresse.services.discovery.hunts import _METADATA_ONLY_TASTE_REASON
 from ordpresse.services.discovery.store import (
     _archive_title_norm,
     _author_tokens_match,
@@ -96,7 +97,12 @@ def _is_within_cooldown(
 
 def _is_metadata_only_item(item: dict[str, Any], feed_type: str) -> bool:
     if feed_type == "hunt":
-        return str(item.get("taste_match_reason") or "").strip() == _METADATA_ONLY_HUNT_REASON
+        reason = str(item.get("taste_match_reason") or "").strip()
+        return (
+            reason == _METADATA_ONLY_TASTE_REASON
+            or reason.startswith("Baseret på metadata")
+            or reason == _METADATA_ONLY_HUNT_REASON
+        )
     return str(item.get("match_reason") or "").strip().startswith("Metadata-forslag")
 
 

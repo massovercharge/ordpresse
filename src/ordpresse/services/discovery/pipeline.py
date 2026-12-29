@@ -33,6 +33,7 @@ from ordpresse.services.discovery.schemas import RerankBatchResponse, RerankItem
 from ordpresse.services.discovery.store import (
     LANGUAGE_LABELS_DA,
     _is_candidate_blocked,
+    canonical_author_lastname,
     canonical_work_keys,
     delete_recommendation_for_candidate,
     delete_stale_tbr_recommendations,
@@ -77,16 +78,18 @@ def _dedupe_candidates(
     seen_ol: Optional[set[str]] = None,
     seen_gr: Optional[set[str]] = None,
     seen_canon: Optional[set[str]] = None,
+    preferred_languages: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
-    """Deduplicate editions/translations preferring Danish and English entries."""
+    """Deduplicate editions/translations preferring configured preferred_languages in priority order."""
     hc_set = seen_hc if seen_hc is not None else set()
     ol_set = seen_ol if seen_ol is not None else set()
     gr_set = seen_gr if seen_gr is not None else set()
     ck_set = seen_canon if seen_canon is not None else set()
-    # Stable sort preferring 'da'/'en' so English/Danish edition wins over foreign translations
+    pref_order = normalize_preferred_languages(preferred_languages)
+    pref_rank = {code: idx for idx, code in enumerate(pref_order)}
     ordered = sorted(
         candidates,
-        key=lambda c: 0 if str(c.get("language") or "").lower() in ("da", "en") else 1,
+        key=lambda c: pref_rank.get(str(c.get("language") or "").lower(), len(pref_rank)),
     )
     out: list[dict[str, Any]] = []
     for c in ordered:
@@ -274,10 +277,25 @@ async def rerank_batches_blind(
 
         user_payload: dict[str, Any] = {"taste_profile": taste_context, "candidates": blind_cands}
         if feed_type == "for_you" and already_read_books:
+            batch_lastnames = {
+                ln
+                for ln in (canonical_author_lastname(str(e.get("author") or "")) for e in batch)
+                if ln
+            }
+            same_author_read: list[dict[str, str]] = []
+            other_read: list[dict[str, str]] = []
+            for b in already_read_books:
+                if not b.get("title"):
+                    continue
+                b_ln = canonical_author_lastname(str(b.get("author") or ""))
+                if b_ln and b_ln in batch_lastnames:
+                    same_author_read.append(b)
+                else:
+                    other_read.append(b)
+            prioritized = (same_author_read + other_read)[:100]
             user_payload["already_read_books"] = [
                 f"{b['title']} — {b['author']}" if b.get("author") else b["title"]
-                for b in already_read_books[:80]
-                if b.get("title")
+                for b in prioritized
             ]
         user_prompt = json.dumps(user_payload, ensure_ascii=False)
 
@@ -496,7 +514,11 @@ async def generate_llm_seed_candidates(
     return verified, rejected_count
 
 
-def _metadata_baseline_score(cand: dict[str, Any], preferred_authors: set[str]) -> tuple[float, str]:
+def _metadata_baseline_score(
+    cand: dict[str, Any],
+    preferred_authors: set[str],
+    preferred_languages: Optional[list[str]] = None,
+) -> tuple[float, str]:
     score = 50.0
     reasons: list[str] = []
     author_low = (cand.get("author") or "").strip().lower()
@@ -505,7 +527,8 @@ def _metadata_baseline_score(cand: dict[str, Any], preferred_authors: set[str]) 
         reasons.append("forfatter du allerede kan lide")
     if cand.get("pages") and 150 <= int(cand["pages"]) <= 650:
         score += 5.0
-    if cand.get("language") in ("da", "en"):
+    pref_set = set(normalize_preferred_languages(preferred_languages))
+    if cand.get("language") in pref_set:
         score += 5.0
     if cand.get("cover_url"):
         score += 3.0
@@ -612,7 +635,11 @@ async def gather_for_you_candidates(
                         )
                         found.extend(hc_hits)
                     ol_hits = await fetch_openlibrary_search(
-                        client, author_name, author=author_name, limit=6
+                        client,
+                        author_name,
+                        author=author_name,
+                        limit=10,
+                        preferred_languages=cfg.get("preferred_languages"),
                     )
                     found.extend(ol_hits)
             return found
@@ -623,12 +650,20 @@ async def gather_for_you_candidates(
                 collected_cf.extend(b)
 
     for hit in collected_cf:
-        if hit.get("title"):
+        if hit.get("title") and is_candidate_language_allowed(hit, pref_langs_set):
             upsert_book_candidate(db, hit)
 
-    all_cf = [c for c in list_book_candidates(db, source="cf", limit=150) if _eligible(c)]
-    unranked_cf = _dedupe_candidates([c for c in all_cf if int(c["id"]) not in eff_ranked_ids])
-    already_ranked_cf = _dedupe_candidates([c for c in all_cf if int(c["id"]) in eff_ranked_ids])
+    pref_langs_list = normalize_preferred_languages(cfg.get("preferred_languages"))
+    all_cf_raw = list_book_candidates(db, source="cf", limit=150)
+    all_cf = [c for c in all_cf_raw if _eligible(c)]
+    unranked_cf = _dedupe_candidates(
+        [c for c in all_cf if int(c["id"]) not in eff_ranked_ids],
+        preferred_languages=pref_langs_list,
+    )
+    already_ranked_cf = _dedupe_candidates(
+        [c for c in all_cf if int(c["id"]) in eff_ranked_ids],
+        preferred_languages=pref_langs_list,
+    )
 
     def _seed_is_evaluated(cand: dict[str, Any]) -> bool:
         if int(cand["id"]) in eff_ranked_ids:
@@ -636,9 +671,16 @@ async def gather_for_you_candidates(
         raw_ctx = cand.get("raw_context") or {}
         return bool(raw_ctx.get("wildcard_rejected_at"))
 
-    all_seeds = [c for c in list_book_candidates(db, source="llm_seed", limit=120) if _eligible(c)]
-    unranked_seeds = _dedupe_candidates([c for c in all_seeds if not _seed_is_evaluated(c)])
-    already_ranked_seeds = _dedupe_candidates([c for c in all_seeds if _seed_is_evaluated(c)])
+    all_seeds_raw = list_book_candidates(db, source="llm_seed", limit=120)
+    all_seeds = [c for c in all_seeds_raw if _eligible(c)]
+    unranked_seeds = _dedupe_candidates(
+        [c for c in all_seeds if not _seed_is_evaluated(c)],
+        preferred_languages=pref_langs_list,
+    )
+    already_ranked_seeds = _dedupe_candidates(
+        [c for c in all_seeds if _seed_is_evaluated(c)],
+        preferred_languages=pref_langs_list,
+    )
 
     # Verified LLM wildcards: generate whenever unranked seeds are low OR total unranked pool cannot fill 3x10
     rejected_hallucinations = 0
@@ -649,11 +691,17 @@ async def gather_for_you_candidates(
     ):
         if progress_cb:
             progress_cb(25, "Genererer & verificerer wildcard-kandidater...")
+        soft_excl_titles = [
+            c["title"]
+            for c in (all_seeds_raw + all_cf_raw)
+            if c.get("title") and _is_soft_excluded(c)
+        ][:40]
         excl_titles = (
-            [s["title"] for s in list_signals(db, limit=80) if s.get("title")]
+            [b["title"] for b in excl_index["read_books"][:100] if b.get("title")]
             + get_ranked_candidate_titles(db, "for_you", limit=80)
             + [c["title"] for c in already_ranked_seeds if c.get("title")]
             + [c["title"] for c in unranked_seeds if c.get("title")]
+            + soft_excl_titles
         )
         verified_seeds, rejected_hallucinations = await generate_llm_seed_candidates(
             taste_summary, excl_titles, cfg, transport=transport, llm_caller=llm_caller
@@ -662,8 +710,14 @@ async def gather_for_you_candidates(
             upsert_book_candidate(db, ver)
         if verified_seeds:
             all_seeds = [c for c in list_book_candidates(db, source="llm_seed", limit=120) if _eligible(c)]
-            unranked_seeds = [c for c in all_seeds if not _seed_is_evaluated(c)]
-            already_ranked_seeds = [c for c in all_seeds if _seed_is_evaluated(c)]
+            unranked_seeds = _dedupe_candidates(
+                [c for c in all_seeds if not _seed_is_evaluated(c)],
+                preferred_languages=pref_langs_list,
+            )
+            already_ranked_seeds = _dedupe_candidates(
+                [c for c in all_seeds if _seed_is_evaluated(c)],
+                preferred_languages=pref_langs_list,
+            )
 
     # Trin 0: AuthorProfile filtering/priority ONLY when CF candidates exceed SAFE_TARGET (cap new LLM calls to 6)
     cf_work_pool = unranked_cf if unranked_cf else already_ranked_cf
@@ -720,6 +774,7 @@ async def gather_for_you_candidates(
         seen_ol=seen_ol,
         seen_gr=seen_gr,
         seen_canon=seen_canon,
+        preferred_languages=pref_langs_list,
     )
     wildcard_pool = _select_diverse_pool(avail_unranked_seeds, WILDCARD_TARGET, max_per_author=MAX_PER_AUTHOR_PER_RUN)
     wild_ids = {int(c["id"]) for c in wildcard_pool}
@@ -743,8 +798,22 @@ async def gather_for_you_candidates(
     if not safe_pool and not wildcard_pool:
         safe_pool = _select_diverse_pool(already_ranked_cf, SAFE_TARGET, max_per_author=MAX_PER_AUTHOR_PER_RUN)
         safe_ids = {int(c["id"]) for c in safe_pool}
-        wildcard_pool = _select_diverse_pool(
+        fb_seen_hc = {str(c.get("hardcover_id") or "").strip() for c in safe_pool if c.get("hardcover_id")}
+        fb_seen_ol = {str(c.get("openlibrary_key") or "").strip() for c in safe_pool if c.get("openlibrary_key")}
+        fb_seen_gr = {str(c.get("goodreads_id") or "").strip() for c in safe_pool if c.get("goodreads_id")}
+        fb_seen_canon: set[str] = set()
+        for c in safe_pool:
+            fb_seen_canon.update(canonical_work_keys(str(c.get("title") or ""), str(c.get("author") or "")))
+        dedup_fb_seeds = _dedupe_candidates(
             [c for c in already_ranked_seeds if int(c["id"]) not in safe_ids],
+            seen_hc=fb_seen_hc,
+            seen_ol=fb_seen_ol,
+            seen_gr=fb_seen_gr,
+            seen_canon=fb_seen_canon,
+            preferred_languages=pref_langs_list,
+        )
+        wildcard_pool = _select_diverse_pool(
+            dedup_fb_seeds,
             WILDCARD_TARGET,
             max_per_author=MAX_PER_AUTHOR_PER_RUN,
         )
@@ -782,8 +851,15 @@ async def run_discovery_pipeline(
         all_tbr = [c for c in list_book_candidates(db, source="tbr", limit=150) if _eligible(c)]
         all_eligible_tbr_ids = {int(c["id"]) for c in all_tbr}
         ranked_tbr_ids = get_ranked_candidate_ids(db, "tbr", llm_only=llm_ready)
-        unranked_tbr = [c for c in all_tbr if int(c["id"]) not in ranked_tbr_ids]
-        already_ranked_tbr = [c for c in all_tbr if int(c["id"]) in ranked_tbr_ids]
+        pref_langs_cfg = cfg.get("preferred_languages")
+        unranked_tbr = _dedupe_candidates(
+            [c for c in all_tbr if int(c["id"]) not in ranked_tbr_ids],
+            preferred_languages=pref_langs_cfg,
+        )
+        already_ranked_tbr = _dedupe_candidates(
+            [c for c in all_tbr if int(c["id"]) in ranked_tbr_ids],
+            preferred_languages=pref_langs_cfg,
+        )
         # Prioritize unranked TBR books so >30 TBR lists progress cleanly over runs without wiping older ones
         safe_pool = (unranked_tbr + already_ranked_tbr)[:30]
         wildcard_pool: list[dict[str, Any]] = []
@@ -862,7 +938,9 @@ async def run_discovery_pipeline(
         }
         rows = []
         for cand in safe_pool + wildcard_pool:
-            score, reason = _metadata_baseline_score(cand, pref_authors)
+            score, reason = _metadata_baseline_score(
+                cand, pref_authors, preferred_languages=cfg.get("preferred_languages")
+            )
             rows.append({
                 "candidate_id": cand["id"],
                 "rerank_score": score,
@@ -870,7 +948,7 @@ async def run_discovery_pipeline(
                 "match_reason": reason,
                 "is_wildcard_rescue": False,
             })
-        replace_or_upsert_recommendations(db, feed_type, rows, replace=(feed_type != "tbr"))
+        replace_or_upsert_recommendations(db, feed_type, rows, replace=False)
         return {
             "status": "completed",
             "feed_type": feed_type,

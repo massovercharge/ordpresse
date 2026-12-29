@@ -25,6 +25,7 @@ from ordpresse.services.discovery.store import (
     detect_title_language_hint,
     get_author_profile,
     normalize_lang_code,
+    normalize_preferred_languages,
     update_candidate_context_and_profile,
     upsert_author_profile,
 )
@@ -199,7 +200,11 @@ async def fetch_wikipedia_book_sections(
     return ""
 
 
-def _pick_openlibrary_language(raw_langs: Any, title: str = "") -> str:
+def _pick_openlibrary_language(
+    raw_langs: Any,
+    title: str = "",
+    preferred_languages: Optional[list[str]] = None,
+) -> str:
     """Choose the best language code from OpenLibrary's unordered language list."""
     raw_list = raw_langs if isinstance(raw_langs, list) else ([raw_langs] if raw_langs else [])
     langs: list[str] = []
@@ -215,6 +220,14 @@ def _pick_openlibrary_language(raw_langs: Any, title: str = "") -> str:
     title_hint = detect_title_language_hint(title)
     if title_hint and title_hint in langs:
         return title_hint
+
+    if preferred_languages:
+        pref_langs = normalize_preferred_languages(preferred_languages)
+        # Keep 'en' ahead of 'da' for neutral/ambiguous titles when both are preferred
+        pref_check = (["en"] if "en" in pref_langs else []) + [p for p in pref_langs if p != "en"]
+        for pref in pref_check:
+            if pref in langs:
+                return pref
 
     if "en" in langs:
         return "en"
@@ -233,6 +246,7 @@ async def fetch_openlibrary_book(
     isbn13: str = "",
     *,
     strict_match: bool = False,
+    preferred_languages: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Query OpenLibrary search (+ work description) for a book."""
     params: dict[str, Any] = {"limit": 5}
@@ -285,6 +299,7 @@ async def fetch_openlibrary_book(
     lang_code = _pick_openlibrary_language(
         best_doc.get("language"),
         title=str(best_doc.get("title") or title),
+        preferred_languages=preferred_languages,
     )
     cover_i = best_doc.get("cover_i")
     cover_url = f"https://covers.openlibrary.org/b/id/{cover_i}-M.jpg" if isinstance(cover_i, int) and cover_i > 0 else ""
@@ -353,12 +368,18 @@ async def fetch_openlibrary_search(
     *,
     author: str = "",
     limit: int = 10,
+    preferred_languages: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
     """Search OpenLibrary for candidate books (author-scoped for CF, query-scoped for Concept Hunts)."""
     clean_author = (author or "").strip()
     q = (query or "").strip()
     if not clean_author and not q:
         return []
+    allowed_set = (
+        set(normalize_preferred_languages(preferred_languages))
+        if preferred_languages is not None
+        else _ALLOWED_CF_LANGS
+    )
     params: dict[str, Any] = {"author": clean_author, "limit": int(limit)} if clean_author else {"q": q, "limit": int(limit)}
     try:
         resp = await client.get(
@@ -387,9 +408,14 @@ async def fetch_openlibrary_search(
         lang_code = _pick_openlibrary_language(
             doc.get("language"),
             title=doc_title,
+            preferred_languages=preferred_languages,
         )
-        if clean_author and lang_code and lang_code not in _ALLOWED_CF_LANGS:
-            continue
+        if clean_author or preferred_languages is not None:
+            if lang_code and lang_code not in allowed_set:
+                continue
+            title_hint = detect_title_language_hint(doc_title)
+            if title_hint and title_hint not in allowed_set:
+                continue
         cover_i = doc.get("cover_i")
         cover_url = f"https://covers.openlibrary.org/b/id/{cover_i}-M.jpg" if isinstance(cover_i, int) and cover_i > 0 else ""
         results.append({
@@ -902,7 +928,13 @@ async def verify_book_candidate_externally(
         client = httpx.AsyncClient(**kwargs)
 
     try:
-        ol = await fetch_openlibrary_book(client, clean_title, clean_author, strict_match=True)
+        ol = await fetch_openlibrary_book(
+            client,
+            clean_title,
+            clean_author,
+            strict_match=True,
+            preferred_languages=cfg.get("preferred_languages"),
+        )
         if ol and ol.get("openlibrary_key"):
             return {
                 "title": ol.get("title") or clean_title,
@@ -1071,7 +1103,13 @@ async def gather_book_raw_context(
     gr_id = str(candidate.get("goodreads_id") or "")
 
     try:
-        ol = await fetch_openlibrary_book(client, title, author, isbn13=isbn13)
+        ol = await fetch_openlibrary_book(
+            client,
+            title,
+            author,
+            isbn13=isbn13,
+            preferred_languages=cfg.get("preferred_languages"),
+        )
         if ol:
             for k in ("openlibrary_key", "pages", "pub_year", "language", "cover_url", "isbn13"):
                 if ol.get(k):
