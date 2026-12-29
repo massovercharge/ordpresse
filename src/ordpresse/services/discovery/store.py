@@ -24,6 +24,71 @@ def normalize_author_key(author: str) -> str:
     return re.sub(r"\s+", " ", raw).strip()
 
 
+_LEADING_ARTICLES_RE = re.compile(
+    r"^(?:the|a|an|en|et|den|det|de|la|le|les|el|los|las|der|die|das)\s+",
+    re.IGNORECASE,
+)
+
+
+def _strip_diacritics_keep_danish(text: str) -> str:
+    out_chars: list[str] = []
+    for ch in (text or "").lower():
+        if ch in ("æ", "ø", "å"):
+            out_chars.append(ch)
+        else:
+            decomp = unicodedata.normalize("NFKD", ch)
+            out_chars.append("".join(c for c in decomp if not unicodedata.combining(c)))
+    return "".join(out_chars)
+
+
+def canonical_title_variants(title: str) -> list[str]:
+    raw = (title or "").strip()
+    if not raw:
+        return []
+    parts = [raw]
+    if " / " in raw:
+        parts.extend(p.strip() for p in raw.split(" / ") if p.strip())
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", p)
+        s = re.sub(r"\s*:\s*.*$", "", s)
+        s = _strip_diacritics_keep_danish(s)
+        s = re.sub(r"[^a-z0-9æøå]+", " ", s).strip()
+        s = _LEADING_ARTICLES_RE.sub("", s).strip()
+        if len(s) >= 2 and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def canonical_author_lastname(author: str) -> str:
+    norm = _strip_diacritics_keep_danish(author)
+    norm = re.sub(r"[^a-z0-9æøå]+", " ", norm).strip()
+    tokens = [t for t in norm.split() if len(t) > 1]
+    if not tokens:
+        return ""
+    particles = {"de", "del", "della", "da", "di", "van", "von", "af", "av", "y"}
+    for idx, tok in enumerate(tokens):
+        if idx >= 2 and tok in particles:
+            return tokens[idx - 1]
+    return tokens[-1]
+
+
+def canonical_work_keys(title: str, author: str = "") -> set[str]:
+    variants = canonical_title_variants(title)
+    if not variants:
+        return set()
+    last = canonical_author_lastname(author)
+    keys: set[str] = set()
+    for v in variants:
+        if last:
+            keys.add(f"{v}::{last}")
+        else:
+            keys.add(v)
+    return keys
+
+
 def normalize_lang_code(raw: str) -> str:
     s = (raw or "").strip().lower()
     mapping = {
@@ -527,6 +592,129 @@ def get_excluded_book_keys(db: Database) -> tuple[set[str], set[str]]:
             norm_keys.add(nk)
 
     return gr_ids, norm_keys
+
+
+def get_exclusion_index(db: Database) -> dict[str, Any]:
+    """Return rich cross-edition exclusion index and deduplicated list of already-read/active books."""
+    gr_ids: set[str] = set()
+    hc_ids: set[str] = set()
+    ol_keys: set[str] = set()
+    norm_keys: set[str] = set()
+    canon_keys: set[str] = set()
+    read_books: list[dict[str, str]] = []
+    seen_read: set[str] = set()
+
+    def _add_read_entry(title: str, author: str) -> None:
+        t = str(title or "").strip()
+        a = str(author or "").strip()
+        if not t:
+            return
+        ck = canonical_work_keys(t, a)
+        canon_keys.update(ck)
+        dedup_k = next(iter(sorted(ck)), t.lower())
+        if dedup_k not in seen_read:
+            seen_read.add(dedup_k)
+            read_books.append({"title": t, "author": a})
+
+    for r in db.cache_conn.execute(
+        """
+        SELECT s.goodreads_id, s.normalized_key, s.title, s.author, s.signal_type, s.dnf_overridden,
+               c.hardcover_id, c.openlibrary_key
+        FROM discovery_signals s
+        LEFT JOIN book_candidates c ON c.id = s.candidate_id
+        """
+    ).fetchall():
+        if r["signal_type"] == "dnf" and int(r["dnf_overridden"] or 0) == 1:
+            continue
+        if r["goodreads_id"]:
+            gr_ids.add(str(r["goodreads_id"]).strip())
+        if r["hardcover_id"]:
+            hc_ids.add(str(r["hardcover_id"]).strip())
+        if r["openlibrary_key"]:
+            ol_keys.add(str(r["openlibrary_key"]).strip())
+        if r["normalized_key"]:
+            norm_keys.add(str(r["normalized_key"]).strip())
+        _add_read_entry(str(r["title"] or ""), str(r["author"] or ""))
+
+    for r in db.cache_conn.execute(
+        """
+        SELECT goodreads_book_id, normalized_key, title, author, last_synced_shelf
+        FROM goodreads_book_mappings
+        WHERE last_synced_shelf IN ('read', 'currently-reading') OR status = 'ignored'
+        """
+    ).fetchall():
+        if r["goodreads_book_id"]:
+            gr_ids.add(str(r["goodreads_book_id"]).strip())
+        nk = str(r["normalized_key"] or "").strip() or db.normalize_book_key(r["title"], r["author"])
+        if nk:
+            norm_keys.add(nk)
+        _add_read_entry(str(r["title"] or ""), str(r["author"] or ""))
+
+    for r in db.cache_conn.execute(
+        "SELECT title, authors, percentage, status FROM crosspoint_snapshots WHERE percentage >= 5.0 OR status IN ('finished', 'completed', 'read')"
+    ).fetchall():
+        nk = db.normalize_book_key(r["title"], r["authors"])
+        if nk:
+            norm_keys.add(nk)
+        _add_read_entry(str(r["title"] or ""), str(r["authors"] or ""))
+
+    for r in db.cache_conn.execute(
+        "SELECT title, author, normalized_key, percentage FROM reading_progress WHERE percentage >= 5.0"
+    ).fetchall():
+        nk = str(r["normalized_key"] or "").strip() or db.normalize_book_key(r["title"], r["author"])
+        if nk:
+            norm_keys.add(nk)
+        _add_read_entry(str(r["title"] or ""), str(r["author"] or ""))
+
+    return {
+        "goodreads_ids": gr_ids,
+        "hardcover_ids": hc_ids,
+        "openlibrary_keys": ol_keys,
+        "normalized_keys": norm_keys,
+        "canonical_keys": canon_keys,
+        "read_books": read_books[:100],
+    }
+
+
+def is_candidate_excluded(cand: dict[str, Any], excl_index: dict[str, Any]) -> bool:
+    """Check whether a candidate matches any excluded book by external ID, normalized key, or canonical work key."""
+    gr_id = str(cand.get("goodreads_id") or "").strip()
+    if gr_id and gr_id in excl_index["goodreads_ids"]:
+        return True
+    hc_id = str(cand.get("hardcover_id") or "").strip()
+    if hc_id and hc_id in excl_index["hardcover_ids"]:
+        return True
+    ol_key = str(cand.get("openlibrary_key") or "").strip()
+    if ol_key and ol_key in excl_index["openlibrary_keys"]:
+        return True
+    nk = str(cand.get("normalized_key") or "").strip()
+    if nk and nk in excl_index["normalized_keys"]:
+        return True
+    c_keys = canonical_work_keys(str(cand.get("title") or ""), str(cand.get("author") or ""))
+    if c_keys and (c_keys & excl_index["canonical_keys"]):
+        return True
+    return False
+
+
+def purge_low_score_recommendations(db: Database, feed_type: str, min_score: float) -> int:
+    """Delete recommendations for a feed scoring below min_score; returns number of rows removed."""
+    with db._write_lock:
+        with db.cache_conn:
+            cur = db.cache_conn.execute(
+                "DELETE FROM book_recommendations WHERE feed_type = ? AND rerank_score < ?",
+                (feed_type, float(min_score)),
+            )
+            return int(cur.rowcount or 0)
+
+
+def delete_recommendation_for_candidate(db: Database, feed_type: str, candidate_id: int) -> None:
+    """Remove a single candidate from book_recommendations for the given feed."""
+    with db._write_lock:
+        with db.cache_conn:
+            db.cache_conn.execute(
+                "DELETE FROM book_recommendations WHERE feed_type = ? AND candidate_id = ?",
+                (feed_type, int(candidate_id)),
+            )
 
 
 def get_signal_counts(db: Database) -> dict[str, int]:
@@ -1768,7 +1956,7 @@ def get_recommendation_feed(
     cfg = get_discovery_config(db, include_secrets=False)
     blocked_authors = {a.lower() for a in cfg["blocked_authors"]}
     blocked_genres = {g.lower() for g in cfg["blocked_genres"]}
-    excl_gr, excl_norm = get_excluded_book_keys(db)
+    excl_index = get_exclusion_index(db)
     wtr_gr, wtr_norm = _get_wtr_sets(db)
     archive_index = build_archive_index(db)
     af_map = get_auto_fetch_map(db)
@@ -1781,17 +1969,27 @@ def get_recommendation_feed(
         FROM book_recommendations r
         JOIN book_candidates c ON c.id = r.candidate_id
         WHERE r.feed_type = ?
-        ORDER BY r.rerank_score DESC, r.is_wildcard_rescue DESC, c.id ASC
+        ORDER BY r.rerank_score DESC,
+                 CASE WHEN c.language IN ('da', 'en') THEN 0 ELSE 1 END,
+                 r.is_wildcard_rescue DESC,
+                 c.id ASC
         """,
         (feed_type,),
     ).fetchall()
+
+    seen_hc: set[str] = set()
+    seen_ol: set[str] = set()
+    seen_gr: set[str] = set()
+    seen_canon: set[str] = set()
 
     items: list[dict[str, Any]] = []
     for row in rows:
         cand = _candidate_row_to_dict(row)
         gr_id = cand["goodreads_id"]
+        hc_id = cand["hardcover_id"]
+        ol_key = cand["openlibrary_key"]
         nk = cand["normalized_key"]
-        if (gr_id and gr_id in excl_gr) or (nk and nk in excl_norm):
+        if is_candidate_excluded(cand, excl_index):
             continue
         if _is_candidate_blocked(cand, blocked_authors, blocked_genres):
             continue
@@ -1799,6 +1997,22 @@ def get_recommendation_feed(
             continue
         if max_pages is not None and max_pages > 0 and cand["pages"] > 0 and cand["pages"] > max_pages:
             continue
+        c_keys = canonical_work_keys(cand.get("title", ""), cand.get("author", ""))
+        if (
+            (hc_id and hc_id in seen_hc)
+            or (ol_key and ol_key in seen_ol)
+            or (gr_id and gr_id in seen_gr)
+            or (c_keys and (c_keys & seen_canon))
+        ):
+            continue
+        if hc_id:
+            seen_hc.add(hc_id)
+        if ol_key:
+            seen_ol.add(ol_key)
+        if gr_id:
+            seen_gr.add(gr_id)
+        if c_keys:
+            seen_canon.update(c_keys)
         cand["rerank_score"] = round(float(row["rerank_score"] or 0.0), 1)
         cand["reasoning"] = str(row["reasoning"] or "")
         cand["match_reason"] = str(row["match_reason"] or "")

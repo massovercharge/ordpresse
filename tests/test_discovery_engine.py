@@ -2883,7 +2883,7 @@ def test_for_you_gathers_diverse_authors_hardcover_promotes_overflow_seeds_and_a
                     }]
                 })
             # Author search
-            q = req.url.params.get("q", "")
+            q = req.url.params.get("author") or req.url.params.get("q", "")
             slug_a = q.replace(" ", "")
             return httpx.Response(200, json={
                 "docs": [{
@@ -3084,7 +3084,340 @@ def test_rejected_wildcards_marked_evaluated_and_not_requeued_on_next_run(tmp_pa
     assert "Rejected Wild" not in feed2_titles
 
 
+def test_gemini_endpoint_sets_low_reasoning_effort():
+    """Google Gemini OpenAI-compatible endpoint receives reasoning_effort='low'; other endpoints do not."""
+    seen_payloads: list[tuple[str, dict]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_payloads.append((str(req.url), json.loads(req.content.decode("utf-8"))))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}]},
+        )
+
+    transport = httpx.MockTransport(handler)
+    res_g = asyncio.run(
+        call_json_llm(
+            {
+                "llm_api_base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "llm_api_key": "k-gem",
+                "llm_model": "gemini-flash-latest",
+            },
+            system_prompt="Return JSON.",
+            user_prompt="ping",
+            transport=transport,
+        )
+    )
+    assert res_g == {"ok": True}
+    assert seen_payloads[-1][1].get("reasoning_effort") == "low"
+
+    res_o = asyncio.run(
+        call_json_llm(
+            {
+                "llm_api_base_url": "https://api.openai.com/v1",
+                "llm_api_key": "k-oai",
+                "llm_model": "gpt-4o-mini",
+            },
+            system_prompt="Return JSON.",
+            user_prompt="ping",
+            transport=transport,
+        )
+    )
+    assert res_o == {"ok": True}
+    assert "reasoning_effort" not in seen_payloads[-1][1]
+
+
+def test_openlibrary_and_hardcover_author_filter_blocks_junk_and_wrong_authors():
+    """Author-scoped CF searches reject wrong authors, non-Latin titles, bracketed collections, and junk langs."""
+    from ordpresse.services.discovery.enrichment import fetch_hardcover_search, fetch_openlibrary_search
+
+    ol_queries: list[dict[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if "openlibrary.org/search.json" in url:
+            ol_queries.append(dict(req.url.params))
+            return httpx.Response(
+                200,
+                json={
+                    "docs": [
+                        {"key": "/works/OL1", "title": "[Chinese Children's Literature Collection, 1949-1996]", "author_name": [""], "language": ["chi"]},
+                        {"key": "/works/OL2", "title": "Huang Zunxian yu Riben you ren bi tan yi gao", "author_name": ["Huang, Zunxian"], "language": ["chi"]},
+                        {"key": "/works/OL3", "title": "民國珍稀短刊斷刊", "author_name": ["Hai Yo Huang"], "language": ["chi"]},
+                        {"key": "/works/OL4", "title": "Wrong Author Book", "author_name": ["Someone Else"], "language": ["eng"]},
+                        {"key": "/works/OL5", "title": "Clean Python Guide", "author_name": ["Hai Yo Huang"], "language": ["eng"]},
+                    ]
+                },
+            )
+        if "api.hardcover.app/v1/graphql" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "search": {
+                            "results": {
+                                "hits": [
+                                    {"document": {"id": 1, "title": "The Pillars of the Earth", "author_names": ["Ken Follett"]}},
+                                    {"document": {"id": 2, "title": "Unrelated Book", "author_names": ["Jane Doe"]}},
+                                    {"document": {"id": 3, "title": "中文书名", "author_names": ["Ken Follett"]}},
+                                    {"document": {"id": 4, "title": "[Follett Anthology]", "author_names": ["Ken Follett"]}},
+                                ]
+                            }
+                        }
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            ol = await fetch_openlibrary_search(client, "Hai Yo Huang", author="Hai Yo Huang", limit=6)
+            hc = await fetch_hardcover_search(client, "hc-tok", "Ken Follett", author="Ken Follett", limit=6)
+            return ol, hc
+
+    ol_hits, hc_hits = asyncio.run(_run())
+    assert ol_queries and ol_queries[0].get("author") == "Hai Yo Huang" and "q" not in ol_queries[0]
+    assert [h["title"] for h in ol_hits] == ["Clean Python Guide"]
+    assert [h["title"] for h in hc_hits] == ["The Pillars of the Earth"]
+
+
+def test_feed_deduplicates_editions_by_hardcover_id_and_bilingual_title_and_excludes_read_variants(tmp_path, monkeypatch):
+    """Feed collapses duplicate editions (same hardcover_id / bilingual title) preferring en/da and excludes read variants."""
+    from ordpresse.services.discovery.store import replace_or_upsert_recommendations, upsert_signal
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+
+    # Read signal with series suffix "(Kingsbridge, #1)"
+    upsert_signal(
+        db,
+        signal_key="s:pillars",
+        goodreads_id="5043",
+        title="The Pillars of the Earth (Kingsbridge, #1)",
+        author="Ken Follett",
+        signal_type="favorite",
+        weight=2.0,
+        rating=5,
+        source="goodreads_csv",
+    )
+    # Candidate matching read signal via canonical work key (no goodreads_id!)
+    c_read_dup = upsert_book_candidate(
+        db,
+        {"hardcover_id": "999", "title": "Pillars of the Earth", "author": "Ken Follett", "language": "en", "source": "cf"},
+    )
+    # Two SEPARATE legacy rows sharing hardcover_id=806232 and bilingual title (like live DB)
+    with db._write_lock:
+        with db.cache_conn:
+            cur1 = db.cache_conn.execute(
+                "INSERT INTO book_candidates (hardcover_id, openlibrary_key, normalized_key, title, author, language, source) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("806232", "", "cathedral of the sea::ildefonso falcones", "Cathedral of the sea", "Ildefonso Falcones", "", "cf"),
+            )
+            c_cat_blank = {"id": int(cur1.lastrowid)}
+            cur2 = db.cache_conn.execute(
+                "INSERT INTO book_candidates (hardcover_id, openlibrary_key, normalized_key, title, author, language, source) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("806232", "/works/OL9107104W", "la catedral del mar the cathedral of the sea::ildefonso falcones de sierra", "La Catedral del mar / The Cathedral of the Sea", "Ildefonso Falcones de Sierra", "en", "cf"),
+            )
+            c_cat_en = {"id": int(cur2.lastrowid)}
+    # Distinct book with same author (different canonical title & id)
+    c_other = upsert_book_candidate(
+        db,
+        {"hardcover_id": "1102866", "title": "La reina descalza", "author": "Ildefonso Falcones", "language": "es", "source": "cf"},
+    )
+
+    replace_or_upsert_recommendations(
+        db,
+        "for_you",
+        [
+            {"candidate_id": c_read_dup["id"], "rerank_score": 99, "match_reason": "Already read"},
+            {"candidate_id": c_cat_blank["id"], "rerank_score": 96, "match_reason": "Blank lang"},
+            {"candidate_id": c_cat_en["id"], "rerank_score": 96, "match_reason": "English lang"},
+            {"candidate_id": c_other["id"], "rerank_score": 91, "match_reason": "Distinct"},
+        ],
+    )
+
+    feed = get_recommendation_feed(db, "for_you")
+    ids = [x["id"] for x in feed]
+    assert c_read_dup["id"] not in ids
+    assert c_cat_en["id"] in ids
+    assert c_cat_blank["id"] not in ids
+    assert c_other["id"] in ids
+    assert len(feed) == 2
+
+
+def test_reranker_excludes_already_read_translations_and_low_score_junk(tmp_path, monkeypatch):
+    """already_read_or_duplicate=True and rerank_score < 55 are excluded from for_you, marked, and skipped on rerun."""
+    from ordpresse.services.discovery.store import get_book_candidate, save_taste_summary, upsert_signal
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="test-key")
+    save_taste_summary(
+        db,
+        core_summary="Historiske romaner.",
+        hypotheses=[{"id": "h1", "statement": "Dyb research", "polarity": "like", "status": "confirmed"}],
+        time_decay_enabled=False,
+        signals_count_at_gen=2,
+    )
+    upsert_signal(
+        db,
+        signal_key="s:havet",
+        goodreads_id="9883297",
+        title="Havets katedral",
+        author="Ildefonso Falcones",
+        signal_type="like",
+        weight=1.0,
+        rating=4,
+        source="hardcover_read",
+    )
+
+    c_trans = upsert_book_candidate(
+        db,
+        {"openlibrary_key": "/works/OL_T1", "title": "La cattedrale del mare", "author": "Ildefonso Falcones", "language": "", "source": "cf"},
+    )
+    c_junk = upsert_book_candidate(
+        db,
+        {"openlibrary_key": "/works/OL_J1", "title": "Mimbo Jimbo", "author": "Jakob Martin Strid", "language": "da", "source": "cf"},
+    )
+    c_good = upsert_book_candidate(
+        db,
+        {"openlibrary_key": "/works/OL_G1", "title": "The Good Historical Novel", "author": "Great Author", "language": "en", "source": "cf"},
+    )
+
+    saw_already_read: list[str] = []
+
+    async def fake_llm(system_prompt, user_prompt, **kwargs):
+        if "bogprofil" in system_prompt:
+            data = json.loads(user_prompt)
+            if isinstance(data.get("books"), list):
+                return {
+                    "profiles": [
+                        {
+                            "index": b["index"], "primary_driver": "plot", "realism_level": "grounded_historical",
+                            "pacing": "steady", "prose_style": "Klar", "primary_themes": ["historie", "samfund"],
+                            "strengths": ["god"], "common_criticisms": ["lang"], "summary_of_appeal": "Fin.",
+                        }
+                        for b in data["books"]
+                    ]
+                }
+            return {
+                "primary_driver": "plot", "realism_level": "grounded_historical", "pacing": "steady",
+                "prose_style": "Klar", "primary_themes": ["historie", "samfund"],
+                "strengths": ["god"], "common_criticisms": ["lang"], "summary_of_appeal": "Fin.",
+            }
+        if "Foreslå" in system_prompt:
+            return {"proposals": []}
+        payload = json.loads(user_prompt)
+        saw_already_read.extend(payload.get("already_read_books") or [])
+        out = []
+        for c in payload["candidates"]:
+            if c["title"] == "La cattedrale del mare":
+                out.append({"candidate_index": c["candidate_index"], "reasoning": "Oversættelse af læst bog.", "rerank_score": 85, "match_reason": "Match.", "already_read_or_duplicate": True})
+            elif c["title"] == "Mimbo Jimbo":
+                out.append({"candidate_index": c["candidate_index"], "reasoning": "Billedbog.", "rerank_score": 12, "match_reason": "Ikke match.", "already_read_or_duplicate": False})
+            else:
+                out.append({"candidate_index": c["candidate_index"], "reasoning": "Stærk match.", "rerank_score": 88, "match_reason": "Super match.", "already_read_or_duplicate": False})
+        return {"results": out}
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(404))
+    res = asyncio.run(run_discovery_pipeline(db, feed_type="for_you", cfg=cfg, transport=transport, llm_caller=fake_llm, seed=1))
+    assert res["status"] == "completed"
+    assert any("Havets katedral" in x for x in saw_already_read)
+
+    feed = get_recommendation_feed(db, "for_you")
+    assert [x["id"] for x in feed] == [c_good["id"]]
+
+    t_row = get_book_candidate(db, c_trans["id"])
+    j_row = get_book_candidate(db, c_junk["id"])
+    assert t_row is not None and t_row["raw_context"].get("already_read_excluded_at")
+    assert j_row is not None and j_row["raw_context"].get("low_score_excluded_at")
 
 
 
 
+
+
+
+def test_gemini_reasoning_effort_400_falls_back_without_param():
+    """If the Gemini model rejects reasoning_effort (HTTP 400), the call is retried without it."""
+    payloads: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        payloads.append(body)
+        if "reasoning_effort" in body:
+            return httpx.Response(400, text='{"error": "Unsupported parameter: reasoning_effort"}')
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}]},
+        )
+
+    res = asyncio.run(
+        call_json_llm(
+            {
+                "llm_api_base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "llm_api_key": "k-gem",
+                "llm_model": "gemini-2.0-flash",
+            },
+            system_prompt="Return JSON.",
+            user_prompt="ping",
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    assert res == {"ok": True}
+    assert len(payloads) == 2
+    assert "reasoning_effort" in payloads[0] and "reasoning_effort" not in payloads[1]
+
+
+def test_for_you_run_purges_existing_low_score_rows(tmp_path, monkeypatch):
+    """A completed for_you run removes pre-existing junk (<55) rows but leaves other feeds untouched."""
+    from ordpresse.services.discovery.store import replace_or_upsert_recommendations, save_taste_summary
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = save_discovery_config(db, llm_api_key="test-key")
+    save_taste_summary(
+        db,
+        core_summary="Historiske romaner.",
+        hypotheses=[{"id": "h1", "statement": "Dyb research", "polarity": "like", "status": "confirmed"}],
+        time_decay_enabled=False,
+        signals_count_at_gen=2,
+    )
+    junk = upsert_book_candidate(
+        db, {"openlibrary_key": "/works/OL_JUNK", "title": "Old Junk", "author": "Junk Auth", "language": "en", "source": "cf"}
+    )
+    tbr_low = upsert_book_candidate(
+        db, {"openlibrary_key": "/works/OL_TBRLOW", "title": "Low TBR", "author": "Tbr Auth", "language": "en", "source": "tbr"}
+    )
+    good = upsert_book_candidate(
+        db, {"openlibrary_key": "/works/OL_GOOD", "title": "New Good Book", "author": "Good Auth", "language": "en", "source": "cf"}
+    )
+    replace_or_upsert_recommendations(db, "for_you", [{"candidate_id": junk["id"], "rerank_score": 12, "match_reason": "Junk"}])
+    replace_or_upsert_recommendations(db, "tbr", [{"candidate_id": tbr_low["id"], "rerank_score": 12, "match_reason": "Low"}])
+
+    async def fake_llm(system_prompt, user_prompt, **kwargs):
+        if "bogprofil" in system_prompt:
+            data = json.loads(user_prompt)
+            prof = {
+                "primary_driver": "plot", "realism_level": "grounded_historical", "pacing": "steady",
+                "prose_style": "Klar", "primary_themes": ["historie", "samfund"],
+                "strengths": ["god"], "common_criticisms": ["lang"], "summary_of_appeal": "Fin.",
+            }
+            if isinstance(data.get("books"), list):
+                return {"profiles": [{"index": b["index"], **prof} for b in data["books"]]}
+            return prof
+        if "Foreslå" in system_prompt:
+            return {"proposals": []}
+        payload = json.loads(user_prompt)
+        return {
+            "results": [
+                {"candidate_index": c["candidate_index"], "reasoning": "Godt.", "rerank_score": 85, "match_reason": "Match."}
+                for c in payload["candidates"]
+            ]
+        }
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(404))
+    res = asyncio.run(run_discovery_pipeline(db, feed_type="for_you", cfg=cfg, transport=transport, llm_caller=fake_llm, seed=1))
+    assert res["status"] == "completed"
+
+    for_you_ids = {x["id"] for x in get_recommendation_feed(db, "for_you")}
+    assert junk["id"] not in for_you_ids
+    assert good["id"] in for_you_ids
+    tbr_rows = db.cache_conn.execute("SELECT candidate_id FROM book_recommendations WHERE feed_type = 'tbr'").fetchall()
+    assert {int(r[0]) for r in tbr_rows} == {tbr_low["id"]}

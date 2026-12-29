@@ -32,15 +32,19 @@ from ordpresse.services.discovery.llm_client import (
 from ordpresse.services.discovery.schemas import RerankBatchResponse, RerankItem
 from ordpresse.services.discovery.store import (
     _is_candidate_blocked,
+    canonical_work_keys,
+    delete_recommendation_for_candidate,
     delete_stale_tbr_recommendations,
     get_discovery_config,
-    get_excluded_book_keys,
+    get_exclusion_index,
     get_ranked_candidate_ids,
     get_ranked_candidate_titles,
     get_taste_summary,
+    is_candidate_excluded,
     list_book_candidates,
     list_signals,
     normalize_author_key,
+    purge_low_score_recommendations,
     replace_or_upsert_recommendations,
     update_candidate_context_and_profile,
     upsert_book_candidate,
@@ -58,8 +62,52 @@ SAFE_TARGET = 21
 WILDCARD_TARGET = 9
 BATCH_SIZE = 10
 WILDCARD_MIN_SCORE = 70
+FOR_YOU_MIN_SCORE = 55
 MAX_PER_AUTHOR_PER_RUN = 2
 LLM_SEED_COUNT = 22
+
+
+def _dedupe_candidates(
+    candidates: list[dict[str, Any]],
+    *,
+    seen_hc: Optional[set[str]] = None,
+    seen_ol: Optional[set[str]] = None,
+    seen_gr: Optional[set[str]] = None,
+    seen_canon: Optional[set[str]] = None,
+) -> list[dict[str, Any]]:
+    """Deduplicate editions/translations preferring Danish and English entries."""
+    hc_set = seen_hc if seen_hc is not None else set()
+    ol_set = seen_ol if seen_ol is not None else set()
+    gr_set = seen_gr if seen_gr is not None else set()
+    ck_set = seen_canon if seen_canon is not None else set()
+    # Stable sort preferring 'da'/'en' so English/Danish edition wins over foreign translations
+    ordered = sorted(
+        candidates,
+        key=lambda c: 0 if str(c.get("language") or "").lower() in ("da", "en") else 1,
+    )
+    out: list[dict[str, Any]] = []
+    for c in ordered:
+        hc_id = str(c.get("hardcover_id") or "").strip()
+        ol_key = str(c.get("openlibrary_key") or "").strip()
+        gr_id = str(c.get("goodreads_id") or "").strip()
+        c_keys = canonical_work_keys(str(c.get("title") or ""), str(c.get("author") or ""))
+        if (
+            (hc_id and hc_id in hc_set)
+            or (ol_key and ol_key in ol_set)
+            or (gr_id and gr_id in gr_set)
+            or (c_keys and (c_keys & ck_set))
+        ):
+            continue
+        if hc_id:
+            hc_set.add(hc_id)
+        if ol_key:
+            ol_set.add(ol_key)
+        if gr_id:
+            gr_set.add(gr_id)
+        if c_keys:
+            ck_set.update(c_keys)
+        out.append(c)
+    return out
 
 
 def _select_diverse_pool(
@@ -138,11 +186,19 @@ def _build_blind_book_payload(cand: dict[str, Any], candidate_index: int) -> dic
 
 
 def _build_rerank_system_prompt(feed_type: str = "for_you") -> str:
-    mode_hint = (
-        "Du rangerer brugerens egen Want-to-Read-liste (TBR), så brugeren kan se hvilken bog der matcher smagen bedst lige nu."
-        if feed_type == "tbr"
-        else "Du vurderer hver kandidat (#1 til #N) mod brugerens litterære smagsprofil."
-    )
+    if feed_type == "tbr":
+        mode_hint = (
+            "Du rangerer brugerens egen Want-to-Read-liste (TBR), så brugeren kan se hvilken bog der matcher smagen bedst lige nu."
+        )
+        extra_rules = ""
+    else:
+        mode_hint = "Du vurderer hver kandidat (#1 til #N) mod brugerens litterære smagsprofil."
+        extra_rules = (
+            "\nVIGTIGE REGLER FOR DUPLIKATER & LÆSTE BØGER:\n"
+            '- Sæt "already_read_or_duplicate": true hvis bogen er SAMME VÆRK (uanset sprog, oversættelse, udgave eller samlebind) som en titel i "already_read_books", '
+            "ELLER hvis den er en duplikat/oversættelse af en anden kandidat i samme batch (behold kun den engelske eller danske udgave).\n"
+            "- Giv lav score (<40) til ikke-danske/ikke-engelske udgaver når brugeren læser dansk/engelsk, samt til børne-/billedbøger eller uvedkommende samlinger."
+        )
     return (
         f"Du er en præcis dansk boganbefalings-reranker. {mode_hint}\n"
         "Returnér KUN et enkelt gyldigt JSON-objekt:\n"
@@ -152,11 +208,13 @@ def _build_rerank_system_prompt(feed_type: str = "for_you") -> str:
         '      "candidate_index": 1,\n'
         '      "reasoning": "1-2 korte sætninger FØR scoren om hvordan bogen matcher/afviger fra smagen",\n'
         '      "rerank_score": 0-100,\n'
-        '      "match_reason": "1 skarp sætning på dansk til brugeren (maks 160 tegn)"\n'
+        '      "match_reason": "1 skarp sætning på dansk til brugeren (maks 160 tegn)",\n'
+        '      "already_read_or_duplicate": false\n'
         "    }\n"
         "  ]\n"
         "}\n"
         "Vurdér hver kandidat uafhængigt på skalaen 0-100 og giv skarp modvægt ved tydelige dealbreakers."
+        f"{extra_rules}"
     )
 
 
@@ -166,6 +224,7 @@ async def rerank_batches_blind(
     cfg: dict[str, Any],
     *,
     feed_type: str = "for_you",
+    already_read_books: Optional[list[dict[str, str]]] = None,
     transport: Optional[httpx.AsyncBaseTransport] = None,
     llm_caller: Optional[LLMCaller] = None,
 ) -> tuple[list[dict[int, RerankItem]], list[str]]:
@@ -199,10 +258,14 @@ async def rerank_batches_blind(
             index_to_cid[idx] = int(entry["id"])
             blind_cands.append(_build_blind_book_payload(entry, idx))
 
-        user_prompt = json.dumps(
-            {"taste_profile": taste_context, "candidates": blind_cands},
-            ensure_ascii=False,
-        )
+        user_payload: dict[str, Any] = {"taste_profile": taste_context, "candidates": blind_cands}
+        if feed_type == "for_you" and already_read_books:
+            user_payload["already_read_books"] = [
+                f"{b['title']} — {b['author']}" if b.get("author") else b["title"]
+                for b in already_read_books[:80]
+                if b.get("title")
+            ]
+        user_prompt = json.dumps(user_payload, ensure_ascii=False)
 
         def _parse_valid_items(raw_results: list[Any]) -> dict[int, RerankItem]:
             cleaned: list[dict[str, Any]] = []
@@ -226,6 +289,7 @@ async def rerank_batches_blind(
                     "reasoning": str(it.get("reasoning") or "").strip()[:240],
                     "rerank_score": score_int,
                     "match_reason": str(it.get("match_reason") or "").strip()[:160],
+                    "already_read_or_duplicate": bool(it.get("already_read_or_duplicate", False)),
                 })
             if not cleaned:
                 return {}
@@ -307,8 +371,9 @@ async def generate_llm_seed_candidates(
             dedup_excl.append(clean_t)
 
     system_prompt = (
-        f"Foreslå {count} konkrete, virkelige, ikke-mainstream bøger (gerne en blanding af engelsk og dansk), "
+        f"Foreslå {count} konkrete, virkelige, ikke-mainstream bøger KUN på engelsk eller dansk (ingen spanske, franske, italienske, tyske eller kinesiske udgaver), "
         "der kan overraske en kræsen læser positivt ud fra smagsprofilen.\n"
+        "Foreslå ALDRIG oversættelser eller alternative udgaver af bøger i exclude_titles.\n"
         "Returnér KUN et enkelt gyldigt JSON-objekt:\n"
         '{"proposals": [{"title": "Bogtitel", "author": "Forfatter", "language": "en|da", "rationale": "kort"}]}'
     )
@@ -331,7 +396,7 @@ async def generate_llm_seed_candidates(
             user_prompt=user_prompt,
             temperature=0.6,
             retries=1,
-            timeout=60.0,
+            timeout=90.0,
             max_tokens=6144,
             transport=transport,
             llm_caller=llm_caller,
@@ -444,15 +509,19 @@ async def gather_for_you_candidates(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     """Gather diverse safe CF/local candidates (up to 21) and verified LLM wildcards (up to 9)."""
     eff_ranked_ids = set(ranked_ids or ())
-    excl_gr, excl_norm = get_excluded_book_keys(db)
+    excl_index = get_exclusion_index(db)
     blocked_authors = {a.lower() for a in cfg.get("blocked_authors") or []}
     blocked_genres = {g.lower() for g in cfg.get("blocked_genres") or []}
     hc_token = str(cfg.get("hardcover_api_token") or "").strip()
 
+    def _is_soft_excluded(cand: dict[str, Any]) -> bool:
+        raw_ctx = cand.get("raw_context") or {}
+        return bool(raw_ctx.get("already_read_excluded_at") or raw_ctx.get("low_score_excluded_at"))
+
     def _eligible(cand: dict[str, Any]) -> bool:
-        gid = cand.get("goodreads_id") or ""
-        nk = cand.get("normalized_key") or ""
-        if (gid and gid in excl_gr) or (nk and nk in excl_norm):
+        if is_candidate_excluded(cand, excl_index):
+            return False
+        if _is_soft_excluded(cand):
             return False
         if _is_candidate_blocked(cand, blocked_authors, blocked_genres):
             return False
@@ -470,7 +539,10 @@ async def gather_for_you_candidates(
     signals = list_signals(db, signal_types=["favorite", "like"], limit=30)
     by_author: dict[str, dict[str, Any]] = {}
     for sig in signals:
-        ak = normalize_author_key(sig.get("author") or "")
+        raw_author = str(sig.get("author") or "").strip()
+        if raw_author.lower() in ("unknown", "unknown author"):
+            raw_author = ""
+        ak = normalize_author_key(raw_author)
         key = ak or f"gid:{sig.get('goodreads_id') or sig.get('title') or id(sig)}"
         cur = by_author.get(key)
         gid = str(sig.get("goodreads_id") or "")
@@ -506,11 +578,15 @@ async def gather_for_you_candidates(
                         })
                         gr_added += 1
                 author_name = str(sig.get("author") or "").strip()
-                if gr_added < 3 and author_name:
+                if gr_added < 3 and author_name and author_name.lower() not in ("unknown", "unknown author"):
                     if hc_token:
-                        hc_hits = await fetch_hardcover_search(client, hc_token, author_name, limit=6)
+                        hc_hits = await fetch_hardcover_search(
+                            client, hc_token, author_name, author=author_name, limit=6
+                        )
                         found.extend(hc_hits)
-                    ol_hits = await fetch_openlibrary_search(client, author_name, limit=6)
+                    ol_hits = await fetch_openlibrary_search(
+                        client, author_name, author=author_name, limit=6
+                    )
                     found.extend(ol_hits)
             return found
 
@@ -524,8 +600,8 @@ async def gather_for_you_candidates(
             upsert_book_candidate(db, hit)
 
     all_cf = [c for c in list_book_candidates(db, source="cf", limit=150) if _eligible(c)]
-    unranked_cf = [c for c in all_cf if int(c["id"]) not in eff_ranked_ids]
-    already_ranked_cf = [c for c in all_cf if int(c["id"]) in eff_ranked_ids]
+    unranked_cf = _dedupe_candidates([c for c in all_cf if int(c["id"]) not in eff_ranked_ids])
+    already_ranked_cf = _dedupe_candidates([c for c in all_cf if int(c["id"]) in eff_ranked_ids])
 
     def _seed_is_evaluated(cand: dict[str, Any]) -> bool:
         if int(cand["id"]) in eff_ranked_ids:
@@ -534,8 +610,8 @@ async def gather_for_you_candidates(
         return bool(raw_ctx.get("wildcard_rejected_at"))
 
     all_seeds = [c for c in list_book_candidates(db, source="llm_seed", limit=120) if _eligible(c)]
-    unranked_seeds = [c for c in all_seeds if not _seed_is_evaluated(c)]
-    already_ranked_seeds = [c for c in all_seeds if _seed_is_evaluated(c)]
+    unranked_seeds = _dedupe_candidates([c for c in all_seeds if not _seed_is_evaluated(c)])
+    already_ranked_seeds = _dedupe_candidates([c for c in all_seeds if _seed_is_evaluated(c)])
 
     # Verified LLM wildcards: generate whenever unranked seeds are low OR total unranked pool cannot fill 3x10
     rejected_hallucinations = 0
@@ -604,7 +680,20 @@ async def gather_for_you_candidates(
         unranked_cf, SAFE_TARGET, max_per_author=MAX_PER_AUTHOR_PER_RUN, allow_overflow=False
     )
     safe_ids = {int(c["id"]) for c in safe_pool}
-    avail_unranked_seeds = [c for c in unranked_seeds if int(c["id"]) not in safe_ids]
+    seen_hc = {str(c.get("hardcover_id") or "").strip() for c in safe_pool if c.get("hardcover_id")}
+    seen_ol = {str(c.get("openlibrary_key") or "").strip() for c in safe_pool if c.get("openlibrary_key")}
+    seen_gr = {str(c.get("goodreads_id") or "").strip() for c in safe_pool if c.get("goodreads_id")}
+    seen_canon: set[str] = set()
+    for c in safe_pool:
+        seen_canon.update(canonical_work_keys(str(c.get("title") or ""), str(c.get("author") or "")))
+
+    avail_unranked_seeds = _dedupe_candidates(
+        [c for c in unranked_seeds if int(c["id"]) not in safe_ids],
+        seen_hc=seen_hc,
+        seen_ol=seen_ol,
+        seen_gr=seen_gr,
+        seen_canon=seen_canon,
+    )
     wildcard_pool = _select_diverse_pool(avail_unranked_seeds, WILDCARD_TARGET, max_per_author=MAX_PER_AUTHOR_PER_RUN)
     wild_ids = {int(c["id"]) for c in wildcard_pool}
 
@@ -650,14 +739,12 @@ async def run_discovery_pipeline(
     cfg = cfg or get_discovery_config(db, include_secrets=True)
     llm_ready = llm_caller is not None or bool(str(cfg.get("llm_api_key") or "").strip())
 
-    excl_gr, excl_norm = get_excluded_book_keys(db)
+    excl_index = get_exclusion_index(db)
     blocked_authors = {a.lower() for a in cfg.get("blocked_authors") or []}
     blocked_genres = {g.lower() for g in cfg.get("blocked_genres") or []}
 
     def _eligible(cand: dict[str, Any]) -> bool:
-        gid = cand.get("goodreads_id") or ""
-        nk = cand.get("normalized_key") or ""
-        if (gid and gid in excl_gr) or (nk and nk in excl_norm):
+        if is_candidate_excluded(cand, excl_index):
             return False
         if _is_candidate_blocked(cand, blocked_authors, blocked_genres):
             return False
@@ -835,6 +922,7 @@ async def run_discovery_pipeline(
             batches,
             cfg,
             feed_type=feed_type,
+            already_read_books=excl_index["read_books"] if feed_type == "for_you" else None,
             transport=transport,
             llm_caller=llm_caller,
         )
@@ -855,6 +943,8 @@ async def run_discovery_pipeline(
 
     rec_rows: list[dict[str, Any]] = []
     rejected_wildcard_ids: list[int] = []
+    already_read_ids: list[int] = []
+    low_score_ids: list[tuple[int, float]] = []
     wildcards_rescued = 0
     for batch, out_map in zip(batches, batch_outputs):
         safe_scores = [
@@ -868,6 +958,9 @@ async def run_discovery_pipeline(
             cid = int(c["id"])
             item = out_map.get(cid)
             if item is None:
+                continue
+            if feed_type == "for_you" and item.already_read_or_duplicate:
+                already_read_ids.append(cid)
                 continue
             is_wild = cid in wildcard_ids
             if is_wild:
@@ -884,6 +977,9 @@ async def run_discovery_pipeline(
                     "is_wildcard_rescue": True,
                 })
             else:
+                if feed_type == "for_you" and item.rerank_score < FOR_YOU_MIN_SCORE:
+                    low_score_ids.append((cid, float(item.rerank_score)))
+                    continue
                 rec_rows.append({
                     "candidate_id": cid,
                     "rerank_score": float(item.rerank_score),
@@ -907,13 +1003,24 @@ async def run_discovery_pipeline(
             "warnings": warnings[:10],
         }
 
-    if rejected_wildcard_ids:
-        rejected_ts = utc_now_iso()
-        for r_cid in rejected_wildcard_ids:
-            update_candidate_context_and_profile(
-                db, r_cid, raw_context={"wildcard_rejected_at": rejected_ts}
-            )
+    now_ts_iso = utc_now_iso()
+    for r_cid in already_read_ids:
+        update_candidate_context_and_profile(
+            db, r_cid, raw_context={"already_read_excluded_at": now_ts_iso}
+        )
+        delete_recommendation_for_candidate(db, feed_type, r_cid)
+    for l_cid, l_score in low_score_ids:
+        update_candidate_context_and_profile(
+            db, l_cid, raw_context={"low_score_excluded_at": now_ts_iso, "last_rerank_score": l_score}
+        )
+        delete_recommendation_for_candidate(db, feed_type, l_cid)
+    for r_cid in rejected_wildcard_ids:
+        update_candidate_context_and_profile(
+            db, r_cid, raw_context={"wildcard_rejected_at": now_ts_iso}
+        )
 
+    if feed_type == "for_you":
+        purge_low_score_recommendations(db, "for_you", FOR_YOU_MIN_SCORE)
     replace_or_upsert_recommendations(db, feed_type, rec_rows, replace=False)
     if progress_cb:
         progress_cb(100, f"Færdig — {len(rec_rows)} anbefalinger rangeret!")

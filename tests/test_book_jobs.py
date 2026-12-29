@@ -102,8 +102,13 @@ def test_background_download_job_queue_dedup_and_saves_normalized_book(monkeypat
                 json={"md5": md5, "title": "Broedrene_Loevehjerte", "author": "Lindgren_Astrid", "format": "epub"},
             )
             assert r1.status_code == 202
-            assert r2.status_code == 202
-            assert r1.json()["job"]["id"] == r2.json()["job"]["id"]
+            # The worker may already have archived the book before the 2nd POST arrives (timing-dependent):
+            # either the same queued job is returned (202) or the book already exists (200).
+            assert r2.status_code in (200, 202)
+            if r2.status_code == 202:
+                assert r1.json()["job"]["id"] == r2.json()["job"]["id"]
+            else:
+                assert r2.json()["status"] == "already_exists"
 
             jobs = _wait_jobs_settled(client)
 

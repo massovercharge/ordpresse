@@ -332,20 +332,45 @@ async def fetch_openlibrary_book(
     return out
 
 
+_NON_LATIN_SCRIPT_RE = re.compile(
+    r"[\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f"
+    r"\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]"
+)
+_ALLOWED_CF_LANGS = frozenset({"da", "en", "no", "sv", "de", "fr", "es"})
+
+
+def _has_non_latin_script(text: str) -> bool:
+    return bool(_NON_LATIN_SCRIPT_RE.search(text or ""))
+
+
+def _is_junk_cf_title(title: str) -> bool:
+    clean = (title or "").strip()
+    if not clean:
+        return True
+    if _has_non_latin_script(clean):
+        return True
+    if clean.startswith("[") and clean.endswith("]"):
+        return True
+    return False
+
+
 async def fetch_openlibrary_search(
     client: httpx.AsyncClient,
     query: str,
     *,
+    author: str = "",
     limit: int = 10,
 ) -> list[dict[str, Any]]:
-    """Search OpenLibrary for candidate books (used in CF fallback and Concept Hunts)."""
+    """Search OpenLibrary for candidate books (author-scoped for CF, query-scoped for Concept Hunts)."""
+    clean_author = (author or "").strip()
     q = (query or "").strip()
-    if not q:
+    if not clean_author and not q:
         return []
+    params: dict[str, Any] = {"author": clean_author, "limit": int(limit)} if clean_author else {"q": q, "limit": int(limit)}
     try:
         resp = await client.get(
             "https://openlibrary.org/search.json",
-            params={"q": q, "limit": int(limit)},
+            params=params,
             headers={"User-Agent": _UA},
             timeout=6.0,
         )
@@ -359,16 +384,25 @@ async def fetch_openlibrary_search(
     for doc in docs:
         if not isinstance(doc, dict) or not doc.get("title"):
             continue
+        doc_title = str(doc.get("title") or "").strip()
+        if _is_junk_cf_title(doc_title):
+            continue
+        doc_authors = [str(a).strip() for a in (doc.get("author_name") or []) if str(a).strip()]
+        if clean_author:
+            if not doc_authors or max((_author_match_score(clean_author, da) for da in doc_authors), default=0.0) < 0.55:
+                continue
         lang_code = _pick_openlibrary_language(
             doc.get("language"),
-            title=str(doc.get("title") or ""),
+            title=doc_title,
         )
+        if clean_author and lang_code and lang_code not in _ALLOWED_CF_LANGS:
+            continue
         cover_i = doc.get("cover_i")
         cover_url = f"https://covers.openlibrary.org/b/id/{cover_i}-M.jpg" if isinstance(cover_i, int) and cover_i > 0 else ""
         results.append({
             "openlibrary_key": str(doc.get("key") or "").strip(),
-            "title": str(doc.get("title") or "").strip(),
-            "author": str((doc.get("author_name") or [""])[0] or "").strip(),
+            "title": doc_title,
+            "author": doc_authors[0] if doc_authors else "",
             "pages": int(doc.get("number_of_pages_median") or 0),
             "pub_year": doc.get("first_publish_year"),
             "language": lang_code,
@@ -507,10 +541,12 @@ async def fetch_hardcover_search(
     token: str,
     query: str,
     *,
+    author: str = "",
     limit: int = 8,
 ) -> list[dict[str, Any]]:
     """Search Hardcover.app GraphQL API for candidate books (gracefully returns [] without token or on error)."""
     clean_tok = (token or "").strip()
+    clean_author = (author or "").strip()
     clean_q = (query or "").strip()
     if not clean_tok or not clean_q:
         return []
@@ -552,11 +588,15 @@ async def fetch_hardcover_search(
         if not isinstance(doc, dict):
             continue
         raw_title = str(doc.get("title") or "").strip()
-        if not raw_title:
+        if _is_junk_cf_title(raw_title):
             continue
         parsed = _parse_hardcover_result_fields(doc, raw_title, "")
-        if not parsed.get("title"):
+        if not parsed.get("title") or _is_junk_cf_title(parsed["title"]):
             continue
+        if clean_author:
+            cand_author = str(parsed.get("author") or "").strip()
+            if not cand_author or _author_match_score(clean_author, cand_author) < 0.55:
+                continue
         out.append({
             "hardcover_id": parsed.get("hardcover_id", ""),
             "title": parsed["title"],

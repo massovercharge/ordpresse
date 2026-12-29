@@ -63,6 +63,7 @@ class RerankItem(BaseModel):
     reasoning: str = Field(max_length=240, description="1-2 sætninger før scoren")
     rerank_score: int = Field(ge=0, le=100)
     match_reason: str = Field(max_length=160, description="1 skarp sætning på dansk til brugeren")
+    already_read_or_duplicate: bool = False
 
 
 class RerankBatchResponse(BaseModel):

@@ -183,6 +183,7 @@ async def call_json_llm(
 
     attempts = max(1, 1 + int(retries))
     last_exc: Optional[Exception] = None
+    drop_reasoning = False
 
     client_kwargs: dict[str, Any] = {
         "timeout": httpx.Timeout(timeout, connect=10.0),
@@ -215,9 +216,20 @@ async def call_json_llm(
             }
             if max_tokens is not None:
                 payload["max_tokens"] = int(max_tokens)
+            if "generativelanguage.googleapis.com" in base_url.lower() and not drop_reasoning:
+                payload["reasoning_effort"] = "low"
 
             try:
                 resp = await client.post(endpoint, headers=headers, json=payload)
+                if (
+                    resp.status_code == 400
+                    and "reasoning_effort" in payload
+                    and "reasoning" in (resp.text or "").lower()
+                ):
+                    # Model does not support the reasoning_effort parameter: retry once without it
+                    drop_reasoning = True
+                    payload.pop("reasoning_effort", None)
+                    resp = await client.post(endpoint, headers=headers, json=payload)
             except httpx.TimeoutException as exc:
                 raise RuntimeError(f"LLM timeout ({timeout:.0f}s)") from exc
             if resp.status_code == 429:
