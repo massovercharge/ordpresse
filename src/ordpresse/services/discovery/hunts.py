@@ -18,6 +18,7 @@ from ordpresse.services.discovery.enrichment import (
 from ordpresse.services.discovery.llm_client import (
     JSONParseError,
     LLMCaller,
+    LLMRateLimitError,
     call_json_llm,
     extract_partial_json_array_objects,
 )
@@ -157,6 +158,8 @@ async def _gather_hunt_candidates(
                         clean_lq = str(lq or "").strip()[:60]
                         if clean_lq and clean_lq not in queries:
                             queries.insert(0, clean_lq)
+            except LLMRateLimitError:
+                raise
             except Exception:
                 pass
 
@@ -211,6 +214,8 @@ async def _gather_hunt_candidates(
                     if not ver.get("language") and prop.get("language"):
                         ver["language"] = normalize_lang_code(str(prop["language"]))
                     upsert_book_candidate(db, ver)
+            except LLMRateLimitError:
+                raise
             except Exception as exc:
                 logger.warning("Hunt LLM seeding failed for hunt %s: %s", hunt.get("id"), exc)
 
@@ -366,6 +371,8 @@ async def evaluate_hunt_batches(
                     raise ValueError("Jagt-evaluering returnerede 0 gyldige elementer.")
                 last_err = None
                 break
+            except LLMRateLimitError:
+                raise
             except Exception as exc:
                 last_err = exc
                 if isinstance(exc, JSONParseError) and exc.raw_content:
@@ -405,14 +412,26 @@ async def run_book_hunt(
 
     if progress_cb:
         progress_cb(20, f"Søger kandidater til '{hunt['name']}'...")
-    candidates, rejected_hallucinations = await _gather_hunt_candidates(
-        db,
-        hunt,
-        cfg,
-        max_candidates=max_candidates,
-        transport=transport,
-        llm_caller=llm_caller,
-    )
+    try:
+        candidates, rejected_hallucinations = await _gather_hunt_candidates(
+            db,
+            hunt,
+            cfg,
+            max_candidates=max_candidates,
+            transport=transport,
+            llm_caller=llm_caller,
+        )
+    except LLMRateLimitError as exc:
+        return {
+            "status": "rate_limited",
+            "hunt_id": hunt_id,
+            "mode": "llm",
+            "error": str(exc),
+            "evaluated": 0,
+            "matches_above_gate": 0,
+            "rejected_hallucinations": 0,
+            "warnings": [str(exc)],
+        }
 
     if not force and candidates:
         if llm_ready:
@@ -471,16 +490,42 @@ async def run_book_hunt(
 
     if progress_cb:
         progress_cb(55, f"Profilerer {len(candidates)} jagtkandidater...")
-    profiled = await profile_candidates_concurrently(
-        db, candidates, cfg, concurrency=4, transport=transport, llm_caller=llm_caller
-    )
+    try:
+        profiled = await profile_candidates_concurrently(
+            db, candidates, cfg, concurrency=4, transport=transport, llm_caller=llm_caller
+        )
+    except LLMRateLimitError as exc:
+        logger.warning("Hunt %s profiling stopped on HTTP 429: %s", hunt_id, exc)
+        return {
+            "status": "rate_limited",
+            "hunt_id": hunt_id,
+            "mode": "llm",
+            "error": str(exc),
+            "evaluated": 0,
+            "matches_above_gate": 0,
+            "rejected_hallucinations": rejected_hallucinations,
+            "warnings": [str(exc)],
+        }
 
     taste_summary = get_taste_summary(db) or {"core_summary": "", "hypotheses": []}
     if progress_cb:
         progress_cb(80, "Evaluerer koncept- og smagsmatch...")
-    eval_map, warnings = await evaluate_hunt_batches(
-        hunt, taste_summary, profiled, cfg, transport=transport, llm_caller=llm_caller
-    )
+    try:
+        eval_map, warnings = await evaluate_hunt_batches(
+            hunt, taste_summary, profiled, cfg, transport=transport, llm_caller=llm_caller
+        )
+    except LLMRateLimitError as exc:
+        logger.warning("Hunt %s evaluation stopped on HTTP 429: %s", hunt_id, exc)
+        return {
+            "status": "rate_limited",
+            "hunt_id": hunt_id,
+            "mode": "llm",
+            "error": str(exc),
+            "evaluated": 0,
+            "matches_above_gate": 0,
+            "rejected_hallucinations": rejected_hallucinations,
+            "warnings": [str(exc)],
+        }
 
     if not eval_map and warnings:
         logger.warning("Hunt %s returned 0 evaluations with warnings; returning partial_error.", hunt_id)

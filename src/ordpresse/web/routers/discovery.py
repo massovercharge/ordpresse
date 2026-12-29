@@ -468,6 +468,11 @@ async def api_calibration_generate():
             return {"status": "not_configured", "questions": []}
         try:
             return await generate_calibration_questions(db, cfg)
+        except LLMRateLimitError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail="LLM-kvote overskredet (HTTP 429) — skift model (fx gemini-3.5-flash-lite) eller prøv senere.",
+            ) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Kunne ikke generere A/B-kort: {exc}") from exc
 
@@ -481,23 +486,10 @@ async def api_calibration_respond(payload: CalibrationRespondBatch | Calibration
             else [payload.model_dump()]
         )
         res = save_calibration_responses(db, items)
-        cfg = get_discovery_config(db, include_secrets=True)
-        taste_update: Optional[dict[str, Any]] = None
-        if cfg["llm_configured"] and is_taste_summary_stale(db) and not _taste_recompute_lock.locked():
-            try:
-                await ensure_signal_profiles(db, cfg)
-            except Exception as exc:
-                logger.warning("Pre-profiling before calibration taste update failed: %s", exc)
-            if not _taste_recompute_lock.locked():
-                async with _taste_recompute_lock:
-                    try:
-                        taste_update = await synthesize_taste_summary(
-                            db, cfg, force_full=False, pre_profile=False
-                        )
-                    except Exception as exc:
-                        logger.warning("Taste auto-update after calibration failed: %s", exc)
-                        taste_update = {"status": "error", "error": str(exc)}
-        res["taste_update"] = taste_update
+        queued_job = _enqueue_taste_update_if_stale(db)
+        res["taste_queued"] = queued_job is not None
+        res["job"] = queued_job
+        res["taste_update"] = None
         return res
 
 
@@ -571,7 +563,9 @@ async def api_run_hunt(
 
         with Database() as run_db:
             res = await run_book_hunt(run_db, hunt_id, force=force, progress_cb=_cb)
-        if res.get("status") == "partial_error":
+        if res.get("status") == "rate_limited":
+            job.stage = "LLM-kvote overskredet (HTTP 429) — skift model (fx gemini-3.5-flash-lite) eller prøv senere."
+        elif res.get("status") == "partial_error":
             job.stage = "Midlertidig LLM-fejl — prøv igen senere."
         else:
             job.stage = f"Færdig — {res.get('matches_above_gate', 0)} matches i '{hunt['name']}'"

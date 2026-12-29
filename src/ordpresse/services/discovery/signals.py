@@ -258,7 +258,8 @@ async def sync_discovery_signals(
             sig_key = f"hc:{hc_id}"
         else:
             sig_key = f"norm:{norm_key}"
-        if sig_key not in existing_signals:
+        prior_sig = existing_signals.get(sig_key)
+        if prior_sig is None or prior_sig.get("signal_type") in ("read", "reading"):
             new_signals += 1
 
         raw_ctx: dict[str, Any] = {}
@@ -360,7 +361,7 @@ async def sync_discovery_signals(
                 continue
             if existing is not None:
                 sig_key = existing["signal_key"]
-            if sig_key not in existing_signals:
+            if existing is None or existing.get("signal_type") in ("read", "reading"):
                 new_signals += 1
             cand = upsert_book_candidate(
                 db,
@@ -416,7 +417,9 @@ async def sync_discovery_signals(
             else:
                 sig_key = f"hc:{hc_id}" if hc_id else f"norm:{norm_key}"
                 existing = existing_signals.get(sig_key) or existing_signals_by_norm.get(norm_key)
-                if existing is None:
+                if existing is None or existing.get("signal_type") == "reading":
+                    if existing is not None:
+                        sig_key = existing["signal_key"]
                     cand = upsert_book_candidate(
                         db,
                         {
@@ -484,8 +487,10 @@ async def sync_discovery_signals(
                     existing_signals_by_norm[norm_key] = sig
                 read_excluded_synced += 1
 
-    # Demote stale Hardcover-only TBR rows when remote Hardcover library succeeded
+    # Demote stale Hardcover TBR rows when remote Hardcover library succeeded.
+    # If Goodreads WTR wasn't freshly refreshed (e.g. HTTP 202), Hardcover is authoritative even for rows that also carry a CSV goodreads_id.
     if hc_status == "ok":
+        gr_guard = "AND (goodreads_id IS NULL OR goodreads_id = '')" if wtr_remote_refreshed else ""
         with db._write_lock:
             with db.cache_conn:
                 if current_hc_tbr_ids:
@@ -497,20 +502,20 @@ async def sync_discovery_signals(
                         WHERE source = 'tbr'
                           AND hardcover_id IS NOT NULL
                           AND hardcover_id != ''
-                          AND (goodreads_id IS NULL OR goodreads_id = '')
+                          {gr_guard}
                           AND hardcover_id NOT IN ({placeholders})
                         """,
                         list(current_hc_tbr_ids),
                     )
                 else:
                     db.cache_conn.execute(
-                        """
+                        f"""
                         UPDATE book_candidates
                         SET source = 'cf'
                         WHERE source = 'tbr'
                           AND hardcover_id IS NOT NULL
                           AND hardcover_id != ''
-                          AND (goodreads_id IS NULL OR goodreads_id = '')
+                          {gr_guard}
                         """
                     )
 

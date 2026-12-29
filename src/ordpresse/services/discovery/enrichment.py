@@ -464,7 +464,7 @@ async def fetch_hardcover_book(
 
 
 def _extract_hardcover_author(cached_contributors: Any) -> str:
-    """Extract primary author name from Hardcover book.cached_contributors (list or JSON string)."""
+    """Extract primary author name from Hardcover book.cached_contributors (preferring Author over Translator/Editor)."""
     data = cached_contributors
     if isinstance(data, str):
         try:
@@ -473,16 +473,25 @@ def _extract_hardcover_author(cached_contributors: Any) -> str:
             return ""
     if not isinstance(data, list):
         return ""
+    fallback = ""
     for entry in data:
         if isinstance(entry, dict):
             author_obj = entry.get("author")
+            name = ""
             if isinstance(author_obj, dict) and author_obj.get("name"):
-                return str(author_obj["name"]).strip()
-            if entry.get("name"):
-                return str(entry["name"]).strip()
+                name = str(author_obj["name"]).strip()
+            elif entry.get("name"):
+                name = str(entry["name"]).strip()
+            if not name:
+                continue
+            role = str(entry.get("contribution") or entry.get("contributor_role_name") or "").strip().lower()
+            if not role or role == "author":
+                return name
+            if not fallback:
+                fallback = name
         elif isinstance(entry, str) and entry.strip():
             return entry.strip()
-    return ""
+    return fallback
 
 
 async def fetch_hardcover_user_library(
@@ -501,7 +510,7 @@ async def fetch_hardcover_user_library(
       me {
         id
         username
-        user_books(limit: $limit, offset: $offset, order_by: {updated_at: desc}) {
+        user_books(limit: $limit, offset: $offset, order_by: [{updated_at: desc}, {id: asc}]) {
           id
           status_id
           rating
@@ -852,8 +861,10 @@ async def ensure_author_profile(
             "short_summary": str(raw.get("short_summary") or "").strip()[:320],
         })
         return upsert_author_profile(db, clean_author, profile.model_dump())
+    except LLMRateLimitError:
+        raise
     except Exception as exc:
-        logger.warning("Could not generate AuthorProfile for %s: %s", clean_author, exc)
+        logger.warning("Could not generate AuthorProfile for %s: %r", clean_author, exc)
         return None
     finally:
         if own_client:
@@ -1240,19 +1251,13 @@ async def profile_candidates_concurrently(
                 unprofiled_prepared.append(item)
 
         # Step 2: batch LLM profiling (up to batch_size books per call) with immediate 429 fast-fail
-        if len(unprofiled_prepared) == 1:
-            cand, _ctx, _meta = unprofiled_prepared[0]
-            res = await ensure_book_profile(
-                db, cand, cfg, client=client, transport=transport, llm_caller=None, fetch_external=False
+        # Also used for length 1 so freshly gathered (ctx, meta_updates) are preserved and saved!
+        for start in range(0, len(unprofiled_prepared), batch_size):
+            chunk = unprofiled_prepared[start : start + batch_size]
+            batch_res = await _profile_batch_in_one_call(
+                db, chunk, cfg, transport=transport, llm_caller=None
             )
-            out_by_id[int(cand["id"])] = res
-        else:
-            for start in range(0, len(unprofiled_prepared), batch_size):
-                chunk = unprofiled_prepared[start : start + batch_size]
-                batch_res = await _profile_batch_in_one_call(
-                    db, chunk, cfg, transport=transport, llm_caller=None
-                )
-                for updated in batch_res:
-                    out_by_id[int(updated["id"])] = updated
+            for updated in batch_res:
+                out_by_id[int(updated["id"])] = updated
 
         return [out_by_id.get(int(c["id"]), c) for c in candidates]

@@ -16,11 +16,13 @@ from starlette.testclient import TestClient
 from ordpresse import config as ordpresse_config
 from ordpresse.db import Database
 from ordpresse.services.discovery.enrichment import (
+    _extract_hardcover_author,
     _profile_batch_in_one_call,
     add_hardcover_want_to_read,
     ensure_author_profile,
     ensure_book_profile,
     fetch_hardcover_user_library,
+    profile_candidates_concurrently,
     verify_book_candidate_externally,
 )
 from ordpresse.services.discovery.hunts import run_book_hunt
@@ -1828,6 +1830,181 @@ def test_sync_signals_queues_taste_and_patch_uses_single_llm_call(tmp_path, monk
     assert patch_resp.status_code == 200
     assert llm_calls["n"] == 1
     assert patch_resp.json()["recompute_result"]["status"] == "completed"
+
+
+def test_rate_limit_propagates_cleanly_in_rerank_and_hunts(tmp_path, monkeypatch):
+    """LLMRateLimitError must fail fast (no retry, no next batch) in rerank_batches_blind, pipeline, and hunts."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cfg = {"llm_api_key": "k", "llm_api_base_url": "https://api.example.com/v1", "llm_model": "m"}
+    c1 = upsert_book_candidate(db, {"title": "A", "author": "Auth A", "source": "tbr"})
+    c2 = upsert_book_candidate(db, {"title": "B", "author": "Auth B", "source": "tbr"})
+
+    calls = {"n": 0}
+
+    async def always_429(**kwargs):
+        calls["n"] += 1
+        raise LLMRateLimitError("HTTP 429 quota exceeded")
+
+    # 1. rerank_batches_blind must re-raise on very first call (not retry or continue to batch 2)
+    with pytest.raises(LLMRateLimitError):
+        asyncio.run(rerank_batches_blind({"core_summary": "x", "hypotheses": []}, [[c1], [c2]], cfg, llm_caller=always_429))
+    assert calls["n"] == 1
+
+    # 2. run_discovery_pipeline returns status='rate_limited' immediately (production batch HTTP path)
+    calls["n"] = 0
+
+    def http_429_handler(request: httpx.Request) -> httpx.Response:
+        if "chat/completions" in str(request.url):
+            calls["n"] += 1
+            return httpx.Response(429, text='{"error":{"code":429,"message":"Quota exceeded"}}')
+        return httpx.Response(404)
+
+    transport_429 = httpx.MockTransport(http_429_handler)
+    pipe_res = asyncio.run(run_discovery_pipeline(db, feed_type="tbr", cfg=cfg, transport=transport_429))
+    assert pipe_res["status"] == "rate_limited"
+    assert calls["n"] == 1
+
+    # 3. run_book_hunt returns status='rate_limited' cleanly (production batch HTTP path)
+    hunt = create_hunt(db, name="Test Jagt", description="Historisk håndværk")
+    calls["n"] = 0
+    hunt_res = asyncio.run(run_book_hunt(db, hunt["id"], cfg=cfg, transport=transport_429))
+    assert hunt_res["status"] == "rate_limited"
+    assert calls["n"] == 1
+
+
+def test_single_book_profile_candidates_preserves_gathered_context(tmp_path, monkeypatch):
+    """Single-book path with llm_caller=None must keep freshly gathered blurb/raw_context."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    cand = upsert_book_candidate(db, {"title": "Solo Book", "author": "Solo Author", "source": "tbr"})
+
+    async def fake_gather(c, cfg, **kwargs):
+        return ({"description": "A rich craft novel about shipbuilding."}, {"pages": 420})
+
+    def fake_llm_http(request: httpx.Request) -> httpx.Response:
+        if "chat/completions" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps({
+                                    "profiles": [{
+                                        "index": 1,
+                                        "primary_driver": "ideas_craft",
+                                        "realism_level": "grounded_historical",
+                                        "pacing": "steady",
+                                        "prose_style": "Nøgtern",
+                                        "primary_themes": ["skibsbygning", "historie"],
+                                        "strengths": ["detaljeret"],
+                                        "common_criticisms": ["langsom"],
+                                        "summary_of_appeal": "Fin bog.",
+                                    }]
+                                })
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    import ordpresse.services.discovery.enrichment as enrich_mod
+
+    monkeypatch.setattr(enrich_mod, "gather_book_raw_context", fake_gather)
+    cfg = {"llm_api_key": "k", "llm_api_base_url": "https://api.example.com/v1", "llm_model": "m"}
+    out = asyncio.run(
+        profile_candidates_concurrently(db, [cand], cfg, transport=httpx.MockTransport(fake_llm_http))
+    )
+    assert len(out) == 1
+    assert out[0]["raw_context"]["description"] == "A rich craft novel about shipbuilding."
+    assert out[0]["pages"] == 420
+    assert out[0]["profile"]["primary_driver"] == "ideas_craft"
+
+
+def test_hardcover_author_prefers_author_and_status_transitions_and_tbr_demotion(tmp_path, monkeypatch):
+    """_extract_hardcover_author skips Translator; reading->read/favorite transitions & TBR demotion work."""
+    assert (
+        _extract_hardcover_author([
+            {"author": {"name": "Mirjana Cvekić"}, "contribution": "Translator"},
+            {"author": {"name": "Noah Gordon"}, "contribution": "Author"},
+        ])
+        == "Noah Gordon"
+    )
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    save_discovery_config(db, hardcover_api_token="hc_tok_trans")
+
+    # Seed a TBR book that also carries a legacy CSV goodreads_id
+    upsert_book_candidate(
+        db,
+        {"goodreads_id": "8888", "hardcover_id": "201", "title": "Removed From HC", "author": "Auth X", "source": "tbr"},
+    )
+    # Seed reading -> read and reading -> favorite transitions
+    for hid, title in (("202", "Reading To Read"), ("203", "Reading To Fav")):
+        c = upsert_book_candidate(db, {"hardcover_id": hid, "title": title, "author": "Auth", "source": "signal"})
+        upsert_signal(
+            db,
+            signal_key=f"hc:{hid}",
+            title=title,
+            author="Auth",
+            signal_type="reading",
+            weight=0.0,
+            source="hardcover_reading",
+            candidate_id=c["id"],
+        )
+
+    hc_transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200,
+            json={
+                "data": {
+                    "me": [{
+                        "id": 1,
+                        "username": "walnut",
+                        "user_books": [
+                            {
+                                "id": 2, "status_id": 3, "rating": None, "review_raw": None,
+                                "updated_at": "2026-12-29T09:00:00Z", "last_read_date": "2026-12-29",
+                                "book": {"id": 202, "title": "Reading To Read", "cached_contributors": [{"author": {"name": "Auth"}, "contribution": "Author"}], "cached_tags": []},
+                            },
+                            {
+                                "id": 3, "status_id": 3, "rating": 5.0, "review_raw": "Super",
+                                "updated_at": "2026-12-29T09:00:00Z", "last_read_date": "2026-12-29",
+                                "book": {"id": 203, "title": "Reading To Fav", "cached_contributors": [{"author": {"name": "Auth"}, "contribution": "Author"}], "cached_tags": []},
+                            },
+                        ],
+                    }]
+                }
+            },
+        )
+    )
+    res = asyncio.run(sync_discovery_signals(db, None, fetch_remote=True, hardcover_transport=hc_transport))
+    assert res["new_signals"] == 1  # reading -> favorite counted as new taste signal
+    sigs = {s["signal_key"]: s for s in list_signals(db, limit=20)}
+    assert sigs["hc:202"]["signal_type"] == "read"
+    assert sigs["hc:203"]["signal_type"] == "favorite"
+    cands = {c["hardcover_id"]: c for c in list_book_candidates(db, limit=20)}
+    assert cands["201"]["source"] == "cf"  # demoted even with legacy goodreads_id when GR WTR wasn't refreshed
+
+
+def test_calibration_generate_returns_429_on_rate_limit(tmp_path, monkeypatch):
+    """POST /api/discovery/calibration/generate must return HTTP 429 (not 502) on LLMRateLimitError."""
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    save_discovery_config(db, llm_api_key="k", llm_model="gemini-3.5-flash-lite")
+
+    import ordpresse.web.routers.discovery as disc_router
+
+    monkeypatch.setattr(
+        disc_router,
+        "generate_calibration_questions",
+        AsyncMock(side_effect=LLMRateLimitError("Quota exceeded")),
+    )
+    client = TestClient(app)
+    client.cookies.set("ordpresse_session", create_session_token(db))
+    resp = client.post("/api/discovery/calibration/generate")
+    assert resp.status_code == 429
+    assert "429" in resp.json()["detail"]
+
 
 
 

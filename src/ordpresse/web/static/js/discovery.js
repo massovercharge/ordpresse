@@ -421,6 +421,23 @@
     // Admin Smagsprofil & A/B Calibration
     // -----------------------------------------------------------------
 
+    function _formatTasteRecomputeStatus(rr, fallbackOk = 'Gemt!') {
+        if (!rr || !rr.status) return fallbackOk;
+        if (rr.status === 'rate_limited') {
+            return '⚠️ LLM-kvote overskredet (HTTP 429) — skift model eller prøv senere.';
+        }
+        if (rr.status === 'error') {
+            return `Fejl ved genberegning: ${rr.error || 'ukendt'}`;
+        }
+        if (rr.status === 'not_configured') {
+            return 'Gemt (tilføj LLM-nøgle for genberegning).';
+        }
+        if (rr.status === 'completed') {
+            return '✅ Smagsprofil opdateret!';
+        }
+        return rr.status;
+    }
+
     function _renderTasteState(data) {
         const countsEl = document.getElementById('disc-signal-counts');
         const summaryEl = document.getElementById('disc-taste-core-summary');
@@ -504,15 +521,7 @@
                     _renderTasteState(updated);
                     const rr = updated.recompute_result;
                     if (statusEl) {
-                        if (rr && rr.status === 'error') {
-                            statusEl.textContent = `Gemt (genberegning fejlede: ${rr.error || 'ukendt'})`;
-                        } else if (rr && rr.status === 'not_configured') {
-                            statusEl.textContent = 'Gemt (tilføj LLM-nøgle for genberegning).';
-                        } else if (rr && rr.status === 'completed') {
-                            statusEl.textContent = '✅ Gemt & smagsprofil opdateret!';
-                        } else {
-                            statusEl.textContent = 'Gemt!';
-                        }
+                        statusEl.textContent = _formatTasteRecomputeStatus(rr, 'Gemt!');
                     }
                 } catch (err) {
                     if (statusEl) statusEl.textContent = `Fejl: ${err.message}`;
@@ -997,9 +1006,7 @@
                 _renderTasteState(data);
                 const rr = data.recompute_result || {};
                 if (statusEl) {
-                    statusEl.textContent = rr.status === 'not_configured'
-                        ? 'Gemt (tilføj LLM-nøgle for genberegning).'
-                        : (rr.status === 'error' ? `Genberegning fejlede: ${rr.error || 'ukendt'}` : 'Opdateret!');
+                    statusEl.textContent = _formatTasteRecomputeStatus(rr, 'Opdateret!');
                 }
             } catch (err) {
                 decayToggle.checked = !decayToggle.checked;
@@ -1022,7 +1029,7 @@
                 if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
                 _renderTasteState(data);
                 const rr = data.recompute_result || {};
-                if (statusEl) statusEl.textContent = rr.status === 'completed' ? '✅ Smagsprofil opdateret!' : (rr.status || 'Klar');
+                if (statusEl) statusEl.textContent = _formatTasteRecomputeStatus(rr, 'Klar');
             } catch (err) {
                 if (statusEl) statusEl.textContent = `Fejl: ${err.message}`;
             } finally {
@@ -1091,6 +1098,10 @@
                 if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
                 closeCal();
                 await loadAdminDiscoverySection();
+                if (data.taste_queued && data.job) {
+                    if (typeof pollBookJobs === 'function') pollBookJobs();
+                    _pollUntilDiscoveryDone(data.job.id);
+                }
             } catch (err) {
                 st.textContent = `Fejl: ${err.message}`;
             } finally {

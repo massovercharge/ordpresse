@@ -13,7 +13,7 @@ import httpx
 
 from ordpresse.db import Database
 from ordpresse.services.discovery.enrichment import profile_candidates_concurrently
-from ordpresse.services.discovery.llm_client import LLMCaller, call_json_llm
+from ordpresse.services.discovery.llm_client import LLMCaller, LLMRateLimitError, call_json_llm
 from ordpresse.services.discovery.schemas import (
     CalibrationBatchOutput,
     TasteSummaryOutput,
@@ -410,6 +410,8 @@ async def synthesize_taste_summary(
                     llm_caller=llm_caller,
                     fetch_external=True,
                 )
+            except LLMRateLimitError:
+                raise
             except Exception as exc:
                 logger.warning("Signal BookProfile enrichment warning: %s", exc)
 

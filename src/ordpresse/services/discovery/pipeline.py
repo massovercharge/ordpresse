@@ -222,6 +222,8 @@ async def rerank_batches_blind(
                     raise ValueError("Reranker returnerede 0 gyldige elementer.")
                 last_err = None
                 break
+            except LLMRateLimitError:
+                raise
             except Exception as exc:
                 last_err = exc
                 if isinstance(exc, JSONParseError) and exc.raw_content:
@@ -285,6 +287,8 @@ async def generate_llm_seed_candidates(
             transport=transport,
             llm_caller=llm_caller,
         )
+    except LLMRateLimitError:
+        raise
     except Exception as exc:
         logger.warning("LLM seed candidate generation failed: %s", exc)
         return [], 0
@@ -508,13 +512,44 @@ async def run_discovery_pipeline(
             try:
                 if not taste_recompute_lock.locked():
                     async with taste_recompute_lock:
-                        await synthesize_taste_summary(db, cfg, transport=transport, llm_caller=llm_caller)
+                        await synthesize_taste_summary(
+                            db, cfg, pre_profile=False, transport=transport, llm_caller=llm_caller
+                        )
                 taste_summary = get_taste_summary(db)
+            except LLMRateLimitError as exc:
+                logger.warning("Taste synthesis during discovery run rate-limited: %s", exc)
+                return {
+                    "status": "rate_limited",
+                    "feed_type": feed_type,
+                    "mode": "llm",
+                    "error": str(exc),
+                    "batches": 0,
+                    "ranked": 0,
+                    "wildcards_selected": 0,
+                    "wildcards_rescued": 0,
+                    "rejected_hallucinations": 0,
+                    "warnings": [str(exc)],
+                }
             except Exception as exc:
                 logger.warning("Taste synthesis during discovery run failed: %s", exc)
-        safe_pool, wildcard_pool, rejected_hallucinations = await gather_for_you_candidates(
-            db, cfg, taste_summary, transport=transport, llm_caller=llm_caller, progress_cb=progress_cb
-        )
+        try:
+            safe_pool, wildcard_pool, rejected_hallucinations = await gather_for_you_candidates(
+                db, cfg, taste_summary, transport=transport, llm_caller=llm_caller, progress_cb=progress_cb
+            )
+        except LLMRateLimitError as exc:
+            logger.warning("Candidate generation stopped on HTTP 429: %s", exc)
+            return {
+                "status": "rate_limited",
+                "feed_type": feed_type,
+                "mode": "llm",
+                "error": str(exc),
+                "batches": 0,
+                "ranked": 0,
+                "wildcards_selected": 0,
+                "wildcards_rescued": 0,
+                "rejected_hallucinations": 0,
+                "warnings": [str(exc)],
+            }
 
     if not safe_pool and not wildcard_pool:
         return {
@@ -555,12 +590,28 @@ async def run_discovery_pipeline(
 
     taste_summary = get_taste_summary(db)
     if taste_summary is None:
-        # Attempt synthesis once if signals exist, otherwise minimal taste context
+        # Attempt single-call synthesis if signals exist (no 30-book pre-profiling!), else fast-fail on 429
         try:
             if not taste_recompute_lock.locked():
                 async with taste_recompute_lock:
-                    await synthesize_taste_summary(db, cfg, force_full=True, transport=transport, llm_caller=llm_caller)
+                    await synthesize_taste_summary(
+                        db, cfg, force_full=True, pre_profile=False, transport=transport, llm_caller=llm_caller
+                    )
             taste_summary = get_taste_summary(db)
+        except LLMRateLimitError as exc:
+            logger.warning("Initial taste synthesis stopped on HTTP 429: %s", exc)
+            return {
+                "status": "rate_limited",
+                "feed_type": feed_type,
+                "mode": "llm",
+                "error": str(exc),
+                "batches": 0,
+                "ranked": 0,
+                "wildcards_selected": len(wildcard_pool),
+                "wildcards_rescued": 0,
+                "rejected_hallucinations": rejected_hallucinations,
+                "warnings": [str(exc)],
+            }
         except Exception:
             taste_summary = None
     if taste_summary is None:
