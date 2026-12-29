@@ -18,11 +18,12 @@ def _reset_web_singletons() -> None:
         book_job_queue,
         crosspoint_service,
         goodreads_service,
+        hardcover_sync_service,
         metadata_enricher,
         mirror_prober,
     )
 
-    for svc in (goodreads_service, crosspoint_service):
+    for svc in (goodreads_service, crosspoint_service, hardcover_sync_service):
         default_db = getattr(svc, "_default_db", None)
         if default_db is not None:
             try:
@@ -31,6 +32,7 @@ def _reset_web_singletons() -> None:
                 pass
             svc._default_db = None
     goodreads_service.last_shelf_warning = ""
+    hardcover_sync_service.reset_cache()
 
     ACTIVE_BUILDS.clear()
     book_job_queue._jobs.clear()

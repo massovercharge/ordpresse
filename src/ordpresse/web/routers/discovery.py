@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
+import re
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
@@ -18,6 +20,7 @@ from ordpresse.services.discovery.pipeline import run_discovery_pipeline
 from ordpresse.services.discovery.schemas import (
     CalibrationRespondBatch,
     CalibrationRespondItem,
+    CandidateMarkReadPayload,
     DiscoveryConfigPatchPayload,
     HuntCreatePayload,
     HuntPatchPayload,
@@ -30,6 +33,7 @@ from ordpresse.services.discovery.store import (
     clear_auto_fetch_not_found,
     create_hunt,
     delete_hunt,
+    delete_recommendation_for_candidate,
     get_book_candidate,
     get_discovery_config,
     get_hunt,
@@ -56,7 +60,8 @@ from ordpresse.services.discovery.taste import (
     synthesize_taste_summary,
     taste_recompute_lock as _taste_recompute_lock,
 )
-from ordpresse.web.state import book_job_queue, goodreads_service, mirror_prober
+from ordpresse.services.hardcover_sync import mark_hardcover_book_read
+from ordpresse.web.state import book_job_queue, goodreads_service, hardcover_sync_service, mirror_prober
 
 logger = logging.getLogger(__name__)
 
@@ -439,6 +444,8 @@ async def api_candidate_want_to_read(candidate_id: int):
                 author=cand.get("author") or "",
             )
         hc_ok = bool(hc_res.get("synced"))
+        if hc_ok:
+            hardcover_sync_service.reset_cache()
         if hc_res.get("hardcover_id"):
             hc_id = str(hc_res["hardcover_id"])
         hc_detail = str(hc_res.get("detail") or "")
@@ -511,6 +518,227 @@ def api_candidate_dismiss(candidate_id: int):
             candidate_id=cand["id"],
         )
         return {"status": "dismissed", "signal": sig}
+
+
+def _validate_iso_date(raw: Optional[str], label: str) -> str:
+    clean = str(raw or "").strip()
+    if not clean:
+        return ""
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", clean):
+        raise HTTPException(status_code=400, detail=f"Ugyldig {label} (brug ÅÅÅÅ-MM-DD).")
+    try:
+        datetime.strptime(clean, "%Y-%m-%d")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Ugyldig {label}.") from exc
+    return clean
+
+
+def _resolve_mark_read_dates(payload: CandidateMarkReadPayload, today_str: str) -> dict[str, Any]:
+    mode = payload.date_mode
+    if mode == "unknown":
+        return {
+            "signal_date": "",
+            "gr_started_at": "",
+            "gr_finished_at": "",
+            "hc_started_at": None,
+            "hc_finished_at": None,
+            "hc_precision": None,
+        }
+    if mode == "today":
+        return {
+            "signal_date": today_str,
+            "gr_started_at": "",
+            "gr_finished_at": today_str,
+            "hc_started_at": None,
+            "hc_finished_at": today_str,
+            "hc_precision": None,
+        }
+    if mode == "year":
+        if payload.year is None:
+            raise HTTPException(status_code=400, detail="Angiv et årstal.")
+        y_str = f"{int(payload.year):04d}"
+        return {
+            "signal_date": y_str,
+            "gr_started_at": "",
+            "gr_finished_at": y_str,
+            "hc_started_at": None,
+            "hc_finished_at": f"{y_str}-01-01",
+            "hc_precision": None,
+        }
+    if mode == "month":
+        if payload.year is None or payload.month is None:
+            raise HTTPException(status_code=400, detail="Angiv både år og måned.")
+        ym_str = f"{int(payload.year):04d}-{int(payload.month):02d}"
+        return {
+            "signal_date": ym_str,
+            "gr_started_at": "",
+            "gr_finished_at": ym_str,
+            "hc_started_at": None,
+            "hc_finished_at": f"{ym_str}-01",
+            "hc_precision": None,
+        }
+    if mode == "date":
+        fin = _validate_iso_date(payload.finished_at, "slutdato")
+        if not fin:
+            raise HTTPException(status_code=400, detail="Vælg en slutdato.")
+        return {
+            "signal_date": fin,
+            "gr_started_at": "",
+            "gr_finished_at": fin,
+            "hc_started_at": None,
+            "hc_finished_at": fin,
+            "hc_precision": None,
+        }
+    # mode == "range"
+    start = _validate_iso_date(payload.started_at, "startdato")
+    fin = _validate_iso_date(payload.finished_at, "slutdato")
+    if not fin:
+        raise HTTPException(status_code=400, detail="Vælg en slutdato.")
+    if start and start > fin:
+        raise HTTPException(status_code=400, detail="Startdato må ikke være efter slutdato.")
+    return {
+        "signal_date": fin,
+        "gr_started_at": start,
+        "gr_finished_at": fin,
+        "hc_started_at": start or None,
+        "hc_finished_at": fin,
+        "hc_precision": None,
+    }
+
+
+@router.post("/candidates/{candidate_id}/mark-read")
+async def api_candidate_mark_read(candidate_id: int, payload: CandidateMarkReadPayload):
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    dates = _resolve_mark_read_dates(payload, today_str)
+
+    with Database() as db:
+        cand = get_book_candidate(db, candidate_id)
+        if cand is None:
+            raise HTTPException(status_code=404, detail="Bogkandidat ikke fundet.")
+        disc_cfg = get_discovery_config(db, include_secrets=True)
+        gr_cfg = db.get_goodreads_config()
+
+    hc_token = str(disc_cfg.get("hardcover_api_token") or "").strip()
+    gr_cookie = str(gr_cfg.get("cookie_header") or "").strip()
+
+    hc_ok = False
+    hc_id = str(cand.get("hardcover_id") or "").strip()
+    hc_detail = ""
+    if hc_token:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=8.0), follow_redirects=True) as client:
+            hc_res = await mark_hardcover_book_read(
+                client,
+                hc_token,
+                hardcover_id=hc_id,
+                title=cand.get("title") or "",
+                author=cand.get("author") or "",
+                rating=float(payload.rating) if payload.rating is not None else None,
+                started_at=dates["hc_started_at"],
+                finished_at=dates["hc_finished_at"],
+                finished_at_precision=dates["hc_precision"],
+            )
+        hc_ok = bool(hc_res.get("synced"))
+        if hc_ok:
+            hardcover_sync_service.reset_cache()
+        if hc_res.get("hardcover_id"):
+            hc_id = str(hc_res["hardcover_id"])
+        hc_detail = str(hc_res.get("detail") or "")
+
+    gr_ok = False
+    gr_id = str(cand.get("goodreads_id") or "").strip()
+    gr_detail = ""
+    if gr_cookie:
+        try:
+            gr_res = await goodreads_service.mark_book_read(
+                goodreads_book_id=gr_id,
+                title=cand.get("title") or "",
+                author=cand.get("author") or "",
+                isbn13=cand.get("isbn13") or "",
+                rating=payload.rating,
+                started_at=dates["gr_started_at"],
+                finished_at=dates["gr_finished_at"],
+            )
+            gr_ok = bool(gr_res.get("remote_synced"))
+            if gr_res.get("goodreads_book_id"):
+                gr_id = str(gr_res["goodreads_book_id"])
+            gr_detail = str(gr_res.get("detail") or "")
+        except Exception as exc:
+            gr_detail = f"Goodreads-synk fejlede: {exc}"
+            logger.warning("Best-effort Goodreads mark-read failed for candidate %s: %s", candidate_id, exc)
+
+    if payload.rating == 5:
+        sig_type, weight, int_rating = "favorite", 2.0, 5
+    elif payload.rating == 4:
+        sig_type, weight, int_rating = "like", 1.0, 4
+    elif payload.rating in (1, 2):
+        sig_type, weight, int_rating = "dislike", -1.0, int(payload.rating)
+    else:
+        sig_type, weight, int_rating = "read", 0.0, int(payload.rating or 0)
+
+    with Database() as db:
+        norm_key = cand.get("normalized_key") or db.normalize_book_key(cand["title"], cand.get("author") or "")
+        safe_gr = gr_id if (gr_id and gr_id.isdigit()) else ""
+        if safe_gr:
+            other = db.cache_conn.execute(
+                "SELECT id FROM book_candidates WHERE goodreads_id = ? AND id != ?",
+                (safe_gr, int(cand["id"])),
+            ).fetchone()
+            if other is not None:
+                safe_gr = ""
+        sig_key = f"gr:{safe_gr}" if safe_gr else (f"hc:{hc_id}" if hc_id else f"norm:{norm_key}")
+        sig = upsert_signal(
+            db,
+            signal_key=sig_key,
+            goodreads_id=safe_gr,
+            title=cand["title"],
+            author=cand.get("author") or "",
+            signal_type=sig_type,
+            weight=weight,
+            rating=int_rating,
+            source="user_mark_read",
+            signal_date=dates["signal_date"],
+            candidate_id=cand["id"],
+        )
+        # Keep external IDs and demote TBR entries out of the TBR pool
+        with db._write_lock:
+            with db.cache_conn:
+                db.cache_conn.execute(
+                    """
+                    UPDATE book_candidates SET
+                        source = CASE WHEN source = 'tbr' THEN 'signal' ELSE source END,
+                        hardcover_id = CASE WHEN ? != '' THEN ? ELSE hardcover_id END,
+                        goodreads_id = COALESCE(NULLIF(goodreads_id, ''), NULLIF(?, ''))
+                    WHERE id = ?
+                    """,
+                    (hc_id, hc_id, safe_gr, int(cand["id"])),
+                )
+        delete_recommendation_for_candidate(db, "for_you", int(cand["id"]))
+        delete_recommendation_for_candidate(db, "tbr", int(cand["id"]))
+        queued_job = _enqueue_taste_update_if_stale(db) if payload.rating is not None else None
+
+    remote_synced = hc_ok or gr_ok
+    if hc_ok and gr_ok:
+        detail = "Markeret som læst på både Hardcover og Goodreads!"
+    elif hc_ok:
+        detail = "Markeret som læst på Hardcover!"
+    elif gr_ok:
+        detail = "Markeret som læst på Goodreads!"
+    else:
+        detail = hc_detail or gr_detail or "Markeret som læst lokalt i Ordpresse."
+
+    return {
+        "status": "synced" if remote_synced else "local_only",
+        "remote_synced": remote_synced,
+        "hardcover_synced": hc_ok,
+        "goodreads_synced": gr_ok,
+        "hardcover_id": hc_id,
+        "goodreads_book_id": gr_id,
+        "signal": sig,
+        "signal_date": dates["signal_date"],
+        "taste_queued": queued_job is not None,
+        "job": queued_job,
+        "detail": detail,
+    }
 
 
 # ---------------------------------------------------------------------

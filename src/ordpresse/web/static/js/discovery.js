@@ -24,6 +24,8 @@
         autoFetchEnabled: false,
         autoFetchMinScore: 85,
         pollToken: 0,
+        markReadRating: null,
+        markReadDateMode: 'unknown',
     };
 
     function _syncLanguageFilterDropdown(huntOverride = null) {
@@ -297,6 +299,12 @@
                         class="px-2.5 py-1.5 bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/35 rounded-lg font-medium cursor-pointer tap-feedback">
                         Find og hent
                     </button>
+                    <button type="button" data-disc-action="mark-read" data-cid="${escapeHtml(item.id)}"
+                        data-title="${escapeHtml(item.title || '')}" data-author="${escapeHtml(item.author || '')}"
+                        data-tip="Markér som allerede læst (valgfri bedømmelse og dato) — synker til Hardcover og Goodreads."
+                        class="px-2.5 py-1.5 bg-[#221F1B] text-[#D4A359] border border-[#D4A359]/35 rounded-lg font-medium cursor-pointer tap-feedback">
+                        ✓ Læst
+                    </button>
                     <button type="button" data-disc-action="dismiss" data-cid="${escapeHtml(item.id)}"
                         data-tip="Fjern bogen og gem et negativt signal i din smagsprofil."
                         class="ml-auto px-2.5 py-1.5 bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded-lg font-medium cursor-pointer tap-feedback">
@@ -340,6 +348,12 @@
                         btn.textContent = '+ Want-to-Read';
                         _setBanner(`Fejl ved Want-to-Read: ${err.message}`, 'err');
                     }
+                } else if (action === 'mark-read' && cid) {
+                    _openMarkReadModal(
+                        cid,
+                        btn.getAttribute('data-title') || '',
+                        btn.getAttribute('data-author') || ''
+                    );
                 } else if (action === 'dismiss' && cid) {
                     try {
                         const r = await fetch(`/api/discovery/candidates/${cid}/dismiss`, { method: 'POST' });
@@ -507,6 +521,78 @@
                 window._discoveryOwnPollingActive = false;
             }
         }
+    }
+
+    function _removeCandidateCard(cid) {
+        const grid = document.getElementById('discovery-cards-grid');
+        const countEl = document.getElementById('discovery-feed-count');
+        if (grid) {
+            const card = grid.querySelector(`[data-candidate-card="${cid}"]`);
+            if (card) card.remove();
+        }
+        state.items = state.items.filter(x => Number(x.id) !== Number(cid));
+        if (countEl) countEl.textContent = `${state.items.length} bøger`;
+        if (state.activeMode === 'hunt' && state.activeHuntId) {
+            const badge = document.getElementById('discovery-hunt-count-badge');
+            if (badge) badge.textContent = `${state.items.length} matches`;
+            const hObj = state.hunts.find(h => Number(h.id) === Number(state.activeHuntId));
+            if (hObj && hObj.match_count > 0) {
+                hObj.match_count = Math.max(0, hObj.match_count - 1);
+                loadHunts();
+            }
+        }
+    }
+
+    function _syncMarkReadModalStyles() {
+        document.querySelectorAll('.mark-read-rating-btn').forEach(btn => {
+            const raw = btn.getAttribute('data-read-rating');
+            const val = raw ? Number(raw) : null;
+            const active = val === state.markReadRating;
+            btn.className = `mark-read-rating-btn ${val ? 'px-2.5' : 'px-3'} py-1.5 rounded-lg border text-xs font-medium cursor-pointer tap-feedback ${
+                active ? 'bg-[#D4A359] text-[#14110C] border-[#D4A359]' : 'bg-[#221F1B] text-[#EFECE6] border-[#2C2823]'
+            }`;
+        });
+        document.querySelectorAll('.mark-read-date-btn').forEach(btn => {
+            const mode = btn.getAttribute('data-read-date-mode');
+            const active = mode === state.markReadDateMode;
+            btn.className = `mark-read-date-btn px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer tap-feedback ${
+                active ? 'bg-[#D4A359] text-[#14110C] border-[#D4A359]' : 'bg-[#221F1B] text-[#EFECE6] border-[#2C2823]'
+            }`;
+        });
+        const ymBox = document.getElementById('mark-read-year-month-fields');
+        const drBox = document.getElementById('mark-read-date-range-fields');
+        const hintEl = document.getElementById('mark-read-unknown-hint');
+        if (ymBox) ymBox.classList.toggle('hidden', state.markReadDateMode !== 'year_month');
+        if (drBox) drBox.classList.toggle('hidden', state.markReadDateMode !== 'date_range');
+        if (hintEl) hintEl.classList.toggle('hidden', state.markReadDateMode !== 'unknown');
+    }
+
+    function _openMarkReadModal(cid, title, author) {
+        const modal = document.getElementById('discovery-mark-read-modal');
+        if (!modal) return;
+        state.markReadRating = null;
+        state.markReadDateMode = 'unknown';
+        const cidEl = document.getElementById('mark-read-candidate-id');
+        if (cidEl) cidEl.value = String(cid);
+        const metaEl = document.getElementById('mark-read-book-meta');
+        if (metaEl) metaEl.textContent = author ? `${title} — ${author}` : title;
+        const yearEl = document.getElementById('mark-read-year');
+        if (yearEl) yearEl.value = String(new Date().getFullYear());
+        const monthEl = document.getElementById('mark-read-month');
+        if (monthEl) monthEl.value = '';
+        const finEl = document.getElementById('mark-read-finished-at');
+        if (finEl) finEl.value = new Date().toISOString().slice(0, 10);
+        const startEl = document.getElementById('mark-read-started-at');
+        if (startEl) startEl.value = '';
+        const stEl = document.getElementById('mark-read-status');
+        if (stEl) stEl.textContent = '';
+        _syncMarkReadModalStyles();
+        modal.classList.remove('hidden');
+    }
+
+    function _closeMarkReadModal() {
+        const modal = document.getElementById('discovery-mark-read-modal');
+        if (modal) modal.classList.add('hidden');
     }
 
     function _openHuntModal(hunt = null) {
@@ -1413,6 +1499,103 @@
         if (calClose) calClose.addEventListener('click', closeCal);
         const calCancel = document.getElementById('disc-cal-cancel-btn');
         if (calCancel) calCancel.addEventListener('click', closeCal);
+
+        // Mark-read modal wiring
+        const mrClose = document.getElementById('mark-read-close-btn');
+        if (mrClose) mrClose.addEventListener('click', _closeMarkReadModal);
+        const mrCancel = document.getElementById('mark-read-cancel-btn');
+        if (mrCancel) mrCancel.addEventListener('click', _closeMarkReadModal);
+        document.querySelectorAll('.mark-read-rating-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const raw = btn.getAttribute('data-read-rating');
+                state.markReadRating = raw ? Number(raw) : null;
+                _syncMarkReadModalStyles();
+            });
+        });
+        document.querySelectorAll('.mark-read-date-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                state.markReadDateMode = btn.getAttribute('data-read-date-mode') || 'unknown';
+                const stEl = document.getElementById('mark-read-status');
+                if (stEl) stEl.textContent = '';
+                _syncMarkReadModalStyles();
+            });
+        });
+        const mrForm = document.getElementById('discovery-mark-read-form');
+        if (mrForm) mrForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const cid = (document.getElementById('mark-read-candidate-id') || {}).value;
+            const statusEl = document.getElementById('mark-read-status');
+            const submitBtn = document.getElementById('mark-read-submit-btn');
+            if (!cid) return;
+
+            const payload = { rating: state.markReadRating, date_mode: 'unknown' };
+            if (state.markReadDateMode === 'today') {
+                payload.date_mode = 'today';
+            } else if (state.markReadDateMode === 'year_month') {
+                const yr = Number((document.getElementById('mark-read-year') || {}).value || 0);
+                const mo = (document.getElementById('mark-read-month') || {}).value || '';
+                if (!yr || yr < 1900 || yr > 2100) {
+                    if (statusEl) statusEl.textContent = 'Angiv et gyldigt årstal (1900–2100).';
+                    return;
+                }
+                payload.year = yr;
+                if (mo) {
+                    payload.date_mode = 'month';
+                    payload.month = Number(mo);
+                } else {
+                    payload.date_mode = 'year';
+                }
+            } else if (state.markReadDateMode === 'date_range') {
+                const fin = ((document.getElementById('mark-read-finished-at') || {}).value || '').trim();
+                const start = ((document.getElementById('mark-read-started-at') || {}).value || '').trim();
+                if (!fin) {
+                    if (statusEl) statusEl.textContent = 'Vælg en slutdato.';
+                    return;
+                }
+                if (start && start > fin) {
+                    if (statusEl) statusEl.textContent = 'Startdato må ikke være efter slutdato.';
+                    return;
+                }
+                payload.finished_at = fin;
+                if (start) {
+                    payload.date_mode = 'range';
+                    payload.started_at = start;
+                } else {
+                    payload.date_mode = 'date';
+                }
+            }
+
+            const origLabel = submitBtn ? submitBtn.textContent : 'Gem som læst';
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.textContent = 'Gemmer...';
+            }
+            if (statusEl) statusEl.textContent = 'Registrerer bog som læst...';
+            try {
+                const r = await fetch(`/api/discovery/candidates/${cid}/mark-read`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok) throw new Error(_extractApiError(data, r.status));
+                _closeMarkReadModal();
+                _removeCandidateCard(cid);
+                const msg = data.detail || 'Markeret som læst!';
+                _setBanner(data.taste_queued ? `${msg} Opdaterer smagsprofil...` : msg, data.remote_synced ? 'ok' : 'warn');
+                if (data.taste_queued && data.job) {
+                    if (typeof pollBookJobs === 'function') pollBookJobs();
+                    _pollUntilDiscoveryDone(data.job.id);
+                }
+            } catch (err) {
+                if (statusEl) statusEl.textContent = `Fejl: ${err.message}`;
+            } finally {
+                if (submitBtn) {
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = origLabel;
+                }
+            }
+        });
 
         if (calSubmit) calSubmit.addEventListener('click', async () => {
             const responses = [];

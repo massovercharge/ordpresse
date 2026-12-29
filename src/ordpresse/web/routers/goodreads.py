@@ -28,7 +28,7 @@ from ordpresse.services.goodreads_sync import (
     evaluate_auto_sync_eligibility,
 )
 from ordpresse.web.routers.opds import _resolve_safe_base_url
-from ordpresse.web.state import crosspoint_service, goodreads_service
+from ordpresse.web.state import crosspoint_service, goodreads_service, hardcover_sync_service
 
 logger = logging.getLogger(__name__)
 
@@ -825,6 +825,19 @@ async def sync_unified_book_admin(payload: GoodreadsBookActionPayload):
     if res.get("status") == "synced" and snap:
         with Database() as db:
             db.upsert_crosspoint_snapshot({**snap, "synced_to_goodreads": 1})
+    try:
+        res["hardcover"] = await hardcover_sync_service.sync_reading_event(
+            partial_md5=md5,
+            title=title,
+            author=author,
+            percentage=100.0 if is_finished and pct < finish_thresh else pct,
+            is_close=True,
+            finished=is_finished,
+            force=True,
+            event_date=event_date,
+        )
+    except Exception as exc:
+        res["hardcover"] = {"status": "error", "detail": str(exc)[:200]}
     return res
 
 
@@ -953,7 +966,10 @@ async def save_crosspoint_config_admin(payload: CrossPointConfigPayload):
                 else:
                     db.save_goodreads_config(crosspoint_last_error="")
                     if payload.sync_now and saved.get("crosspoint_enabled"):
-                        poll_result = await crosspoint_service.poll_and_sync(goodreads_service)
+                        poll_result = await crosspoint_service.poll_and_sync(
+                            goodreads_service,
+                            hardcover_service=hardcover_sync_service,
+                        )
 
     return {
         "status": "ok",
@@ -964,10 +980,11 @@ async def save_crosspoint_config_admin(payload: CrossPointConfigPayload):
 
 @router.post("/api/v1/goodreads/crosspoint/sync")
 async def sync_crosspoint_now_admin(payload: Optional[CrossPointSyncPayload] = None):
-    """Trigger an immediate pull from CrossPoint Sync (sync.crosspointreader.com) to Goodreads."""
+    """Trigger an immediate pull from CrossPoint Sync (sync.crosspointreader.com) to Goodreads & Hardcover."""
     opts = payload or CrossPointSyncPayload()
     return await crosspoint_service.poll_and_sync(
         goodreads_service,
+        hardcover_service=hardcover_sync_service,
         include_old_finished=opts.include_old_finished,
         force_all=opts.force_all,
     )
@@ -1002,4 +1019,17 @@ async def sync_single_crosspoint_book_admin(document: str):
     if res.get("status") == "synced":
         with Database() as db:
             db.upsert_crosspoint_snapshot({**snap, "synced_to_goodreads": 1})
+    try:
+        res["hardcover"] = await hardcover_sync_service.sync_reading_event(
+            partial_md5=snap["document"],
+            title=snap.get("title", ""),
+            author=snap.get("authors", ""),
+            percentage=100.0 if is_finished and pct < finish_thresh else pct,
+            is_close=True,
+            finished=is_finished,
+            force=True,
+            event_date=event_date,
+        )
+    except Exception as exc:
+        res["hardcover"] = {"status": "error", "detail": str(exc)[:200]}
     return res

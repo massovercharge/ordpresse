@@ -243,17 +243,19 @@ class CrossPointSyncService:
         self,
         goodreads_service: GoodreadsSyncService,
         *,
+        hardcover_service: Optional[Any] = None,
         include_old_finished: bool = False,
         force_all: bool = False,
         now_ts: Optional[int] = None,
     ) -> dict:
         """
         Pull latest reading progress from CrossPoint Sync, update local Ordpresse progress,
-        and forward changed/active books to Goodreads.
+        and forward changed/active books to Goodreads and (when configured) Hardcover.
         """
         async with self._poll_lock:
             return await self._poll_and_sync_locked(
                 goodreads_service,
+                hardcover_service=hardcover_service,
                 include_old_finished=include_old_finished,
                 force_all=force_all,
                 now_ts=now_ts,
@@ -263,6 +265,7 @@ class CrossPointSyncService:
         self,
         goodreads_service: GoodreadsSyncService,
         *,
+        hardcover_service: Optional[Any] = None,
         include_old_finished: bool = False,
         force_all: bool = False,
         now_ts: Optional[int] = None,
@@ -289,8 +292,14 @@ class CrossPointSyncService:
         current_ts = int(now_ts if now_ts is not None else time.time())
         finish_thresh = float(cfg.get("finish_threshold_pct", 98.0))
         gr_enabled = bool(cfg.get("enabled"))
+        hc_enabled = False
+        if hardcover_service is not None:
+            from ordpresse.services.discovery.store import get_discovery_config
+
+            hc_enabled = bool(get_discovery_config(self.db, include_secrets=True).get("hardcover_api_token"))
 
         synced_count = 0
+        hc_synced_count = 0
         skipped_baseline = 0
         needs_review = 0
         needs_auth = 0
@@ -371,10 +380,25 @@ class CrossPointSyncService:
                     and not is_old_finished
                     and eligible
                 )
+                hc_needs_sync = (
+                    hc_enabled
+                    and not is_ignored
+                    and not is_old_finished
+                    and (eligible or pct >= 1.0)
+                    and hardcover_service.needs_sync(
+                        partial_md5=doc,
+                        title=title,
+                        author=author,
+                        percentage=pct,
+                        finished=is_finished,
+                        cfg=cfg,
+                    )
+                )
                 changed = (
                     force_all
                     or existing_snap is None
                     or needs_initial_gr_sync
+                    or hc_needs_sync
                     or remote_ts > int(existing_snap.get("remote_timestamp") or 0)
                     or abs(pct - float(existing_snap.get("percentage") or 0.0)) >= 0.5
                     or cp_status != str(existing_snap.get("status") or "")
@@ -446,6 +470,23 @@ class CrossPointSyncService:
                     else:
                         errors += 1
 
+                if hc_enabled and not is_ignored and (eligible or pct >= 1.0) and not (existing_snap is None and is_old_finished):
+                    try:
+                        hc_res = await hardcover_service.sync_reading_event(
+                            partial_md5=doc,
+                            title=title,
+                            author=author,
+                            percentage=100.0 if is_finished and pct < finish_thresh else pct,
+                            is_close=True,
+                            finished=is_finished,
+                            force=force_all,
+                            event_date=format_utc_date_from_timestamp(remote_ts),
+                        )
+                        if hc_res.get("status") == "synced" and hc_res.get("action") in ("progress", "finished"):
+                            hc_synced_count += 1
+                    except Exception as hc_exc:
+                        logger.warning(f"Hardcover hook fejl for '{title}': {hc_exc}")
+
                 self.db.upsert_crosspoint_snapshot({
                     "document": doc,
                     "title": title,
@@ -470,6 +511,7 @@ class CrossPointSyncService:
             "status": "ok",
             "total_items": len(items),
             "synced_to_goodreads": synced_count,
+            "synced_to_hardcover": hc_synced_count,
             "skipped_old_baseline": skipped_baseline,
             "unchanged": unchanged,
             "needs_review": needs_review,

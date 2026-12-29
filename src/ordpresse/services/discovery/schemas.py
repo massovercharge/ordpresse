@@ -160,3 +160,12 @@ class SignalPatchPayload(BaseModel):
 class SignalKeyPatchPayload(BaseModel):
     signal_key: str = Field(..., min_length=1, max_length=300)
     dnf_overridden: bool
+
+
+class CandidateMarkReadPayload(BaseModel):
+    rating: Optional[int] = Field(default=None, ge=1, le=5)
+    date_mode: Literal["unknown", "today", "year", "month", "date", "range"] = "unknown"
+    year: Optional[int] = Field(default=None, ge=1900, le=2100)
+    month: Optional[int] = Field(default=None, ge=1, le=12)
+    started_at: Optional[str] = None
+    finished_at: Optional[str] = None

@@ -110,7 +110,12 @@ async def _crosspoint_poll_loop():
             interval = max(30, int(cfg.get("crosspoint_poll_seconds") or 300))
             if now - last_run >= interval:
                 last_run = now
-                await crosspoint_service.poll_and_sync(goodreads_service)
+                from ordpresse.web.state import hardcover_sync_service
+
+                await crosspoint_service.poll_and_sync(
+                    goodreads_service,
+                    hardcover_service=hardcover_sync_service,
+                )
         except asyncio.CancelledError:
             break
         except Exception as exc:

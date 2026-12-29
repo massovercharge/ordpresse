@@ -314,3 +314,108 @@
         </div>
     </div>
 </div>
+
+<!-- Modal: Markér bog som allerede læst (Bottom sheet on mobile) -->
+<div id="discovery-mark-read-modal" class="hidden fixed inset-0 z-50 modal-overlay">
+    <div class="modal-sheet w-full max-w-md p-6 space-y-4">
+        <div class="flex items-center justify-between border-b border-[#2C2823] pb-3">
+            <div class="min-w-0 pr-2">
+                <h4 class="font-serif-title text-lg font-semibold text-[#EFECE6]">Markér som læst</h4>
+                <p id="mark-read-book-meta" class="text-[11px] text-[#9E978D] truncate mt-0.5"></p>
+            </div>
+            <button type="button" id="mark-read-close-btn" class="text-[#9E978D] text-lg px-2 cursor-pointer tap-feedback" aria-label="Luk">&times;</button>
+        </div>
+
+        <form id="discovery-mark-read-form" class="space-y-4 text-xs">
+            <input type="hidden" id="mark-read-candidate-id">
+
+            <div class="space-y-2">
+                <label class="block text-[#CFC9BF] font-medium">Din bedømmelse (valgfri)</label>
+                <div id="mark-read-rating-pills" class="flex flex-wrap gap-1.5">
+                    <button type="button" data-read-rating=""
+                        class="mark-read-rating-btn px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer tap-feedback bg-[#D4A359] text-[#14110C] border-[#D4A359]">Ingen</button>
+                    <button type="button" data-read-rating="1"
+                        class="mark-read-rating-btn px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer tap-feedback bg-[#221F1B] text-[#EFECE6] border-[#2C2823]">1★</button>
+                    <button type="button" data-read-rating="2"
+                        class="mark-read-rating-btn px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer tap-feedback bg-[#221F1B] text-[#EFECE6] border-[#2C2823]">2★</button>
+                    <button type="button" data-read-rating="3"
+                        class="mark-read-rating-btn px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer tap-feedback bg-[#221F1B] text-[#EFECE6] border-[#2C2823]">3★</button>
+                    <button type="button" data-read-rating="4"
+                        class="mark-read-rating-btn px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer tap-feedback bg-[#221F1B] text-[#EFECE6] border-[#2C2823]">4★</button>
+                    <button type="button" data-read-rating="5"
+                        class="mark-read-rating-btn px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer tap-feedback bg-[#221F1B] text-[#EFECE6] border-[#2C2823]">5★</button>
+                </div>
+            </div>
+
+            <div class="space-y-2">
+                <label class="block text-[#CFC9BF] font-medium">Hvornår blev du færdig?</label>
+                <div id="mark-read-date-mode-pills" class="flex flex-wrap gap-1.5">
+                    <button type="button" data-read-date-mode="unknown"
+                        class="mark-read-date-btn px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer tap-feedback bg-[#D4A359] text-[#14110C] border-[#D4A359]">Ved ikke</button>
+                    <button type="button" data-read-date-mode="today"
+                        class="mark-read-date-btn px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer tap-feedback bg-[#221F1B] text-[#EFECE6] border-[#2C2823]">I dag</button>
+                    <button type="button" data-read-date-mode="year_month"
+                        class="mark-read-date-btn px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer tap-feedback bg-[#221F1B] text-[#EFECE6] border-[#2C2823]">År / måned</button>
+                    <button type="button" data-read-date-mode="date_range"
+                        class="mark-read-date-btn px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer tap-feedback bg-[#221F1B] text-[#EFECE6] border-[#2C2823]">Dato / periode</button>
+                </div>
+                <p id="mark-read-unknown-hint" class="text-[11px] text-[#7D766D]">
+                    Gemmes uden læsedato, så din årsudfordring og 90-dages smagsprofil ikke påvirkes.
+                </p>
+            </div>
+
+            <div id="mark-read-year-month-fields" class="hidden grid grid-cols-2 gap-3">
+                <div>
+                    <label for="mark-read-year" class="block text-[#CFC9BF] font-medium mb-1">År</label>
+                    <input type="number" id="mark-read-year" inputmode="numeric" min="1900" max="2100" step="1"
+                        class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-xl text-[#EFECE6] focus:outline-none focus:border-[#D4A359]">
+                </div>
+                <div>
+                    <label for="mark-read-month" class="block text-[#CFC9BF] font-medium mb-1">Måned (valgfri)</label>
+                    <select id="mark-read-month"
+                        class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-xl text-[#EFECE6] focus:outline-none focus:border-[#D4A359]">
+                        <option value="">Kun år</option>
+                        <option value="1">Januar</option>
+                        <option value="2">Februar</option>
+                        <option value="3">Marts</option>
+                        <option value="4">April</option>
+                        <option value="5">Maj</option>
+                        <option value="6">Juni</option>
+                        <option value="7">Juli</option>
+                        <option value="8">August</option>
+                        <option value="9">September</option>
+                        <option value="10">Oktober</option>
+                        <option value="11">November</option>
+                        <option value="12">December</option>
+                    </select>
+                </div>
+            </div>
+
+            <div id="mark-read-date-range-fields" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                    <label for="mark-read-finished-at" class="block text-[#CFC9BF] font-medium mb-1">Slutdato</label>
+                    <input type="date" id="mark-read-finished-at"
+                        class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-xl text-[#EFECE6] focus:outline-none focus:border-[#D4A359]">
+                </div>
+                <div>
+                    <label for="mark-read-started-at" class="block text-[#CFC9BF] font-medium mb-1">Startdato (valgfri)</label>
+                    <input type="date" id="mark-read-started-at"
+                        class="w-full px-3 py-2 bg-[#12110F] border border-[#3C362E] rounded-xl text-[#EFECE6] focus:outline-none focus:border-[#D4A359]">
+                </div>
+            </div>
+
+            <div id="mark-read-status" class="text-[11px] text-[#9E978D]"></div>
+
+            <div class="flex items-center justify-end gap-2 pt-3 border-t border-[#2C2823]">
+                <button type="button" id="mark-read-cancel-btn"
+                    class="px-3.5 py-2 bg-[#221F1B] border border-[#2C2823] text-[#CFC9BF] rounded-xl text-xs font-medium cursor-pointer tap-feedback">
+                    Annuller
+                </button>
+                <button type="submit" id="mark-read-submit-btn"
+                    class="px-4 py-2 domain-primary-btn font-semibold rounded-xl text-xs cursor-pointer">
+                    Gem som læst
+                </button>
+            </div>
+        </form>
+    </div>
+</div>

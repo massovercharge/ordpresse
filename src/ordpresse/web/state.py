@@ -17,6 +17,7 @@ from ordpresse.services.crosspoint_sync import CrossPointSyncService
 from ordpresse.services.epub_laundry import EpubLaundryService
 from ordpresse.services.fxl_converter import FxlConverterService
 from ordpresse.services.goodreads_sync import GoodreadsSyncService
+from ordpresse.services.hardcover_sync import HardcoverProgressSyncService
 from ordpresse.services.metadata_enrichment import BookMetadataEnricher
 from ordpresse.services.mirror_prober import MirrorProberService
 
@@ -46,6 +47,7 @@ book_job_queue = BookJobQueueService(
 )
 goodreads_service = GoodreadsSyncService()
 crosspoint_service = CrossPointSyncService()
+hardcover_sync_service = HardcoverProgressSyncService()
 
 
 @dataclass

@@ -676,6 +676,22 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 evaluated_at TEXT NOT NULL,
                 PRIMARY KEY (hunt_id, candidate_id)
             );
+
+            CREATE TABLE IF NOT EXISTS hardcover_progress_sync (
+                book_key TEXT PRIMARY KEY,
+                normalized_key TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                author TEXT NOT NULL DEFAULT '',
+                hardcover_book_id TEXT NOT NULL DEFAULT '',
+                hardcover_user_book_id TEXT NOT NULL DEFAULT '',
+                hardcover_edition_id TEXT NOT NULL DEFAULT '',
+                hardcover_pages INTEGER NOT NULL DEFAULT 0,
+                last_synced_status_id INTEGER NOT NULL DEFAULT 0,
+                last_synced_pct REAL NOT NULL DEFAULT 0.0,
+                last_synced_at TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_hc_prog_norm ON hardcover_progress_sync(normalized_key);
             """
         )
         # Ensure CrossPoint columns exist on pre-existing goodreads_config tables
@@ -2709,6 +2725,79 @@ class Database:
         if row["source"] and not payload.get("source"):
             payload["source"] = row["source"]
         return payload
+
+    def get_hardcover_progress_sync(
+        self,
+        *,
+        book_key: str = "",
+        title: str = "",
+        author: str = "",
+    ) -> Optional[dict[str, Any]]:
+        """Look up cached Hardcover progress sync state by book_key or normalized_key."""
+        clean_key = (book_key or "").strip().lower()
+        row = None
+        if clean_key:
+            row = self.cache_conn.execute(
+                "SELECT * FROM hardcover_progress_sync WHERE book_key = ? LIMIT 1",
+                (clean_key,),
+            ).fetchone()
+        if row is None and title:
+            nk = self.normalize_book_key(title, author)
+            if nk:
+                row = self.cache_conn.execute(
+                    "SELECT * FROM hardcover_progress_sync WHERE normalized_key = ? LIMIT 1",
+                    (nk,),
+                ).fetchone()
+        if row is None:
+            return None
+        return dict(row)
+
+    def upsert_hardcover_progress_sync(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Insert or update cached Hardcover progress sync state for a book."""
+        title = str(data.get("title") or "").strip()
+        author = str(data.get("author") or "").strip()
+        nk = str(data.get("normalized_key") or "").strip() or (self.normalize_book_key(title, author) if title else "")
+        book_key = str(data.get("book_key") or "").strip().lower() or nk
+        if not book_key:
+            raise ValueError("hardcover_progress_sync requires book_key or title")
+        with self._write_lock:
+            with self.cache_conn as conn:
+                conn.execute(
+                    """
+                    INSERT INTO hardcover_progress_sync (
+                        book_key, normalized_key, title, author,
+                        hardcover_book_id, hardcover_user_book_id, hardcover_edition_id, hardcover_pages,
+                        last_synced_status_id, last_synced_pct, last_synced_at, last_error
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(book_key) DO UPDATE SET
+                        normalized_key = CASE WHEN excluded.normalized_key != '' THEN excluded.normalized_key ELSE hardcover_progress_sync.normalized_key END,
+                        title = CASE WHEN excluded.title != '' THEN excluded.title ELSE hardcover_progress_sync.title END,
+                        author = CASE WHEN excluded.author != '' THEN excluded.author ELSE hardcover_progress_sync.author END,
+                        hardcover_book_id = CASE WHEN excluded.hardcover_book_id != '' THEN excluded.hardcover_book_id ELSE hardcover_progress_sync.hardcover_book_id END,
+                        hardcover_user_book_id = CASE WHEN excluded.hardcover_user_book_id != '' THEN excluded.hardcover_user_book_id ELSE hardcover_progress_sync.hardcover_user_book_id END,
+                        hardcover_edition_id = CASE WHEN excluded.hardcover_edition_id != '' THEN excluded.hardcover_edition_id ELSE hardcover_progress_sync.hardcover_edition_id END,
+                        hardcover_pages = CASE WHEN excluded.hardcover_pages > 0 THEN excluded.hardcover_pages ELSE hardcover_progress_sync.hardcover_pages END,
+                        last_synced_status_id = excluded.last_synced_status_id,
+                        last_synced_pct = excluded.last_synced_pct,
+                        last_synced_at = excluded.last_synced_at,
+                        last_error = excluded.last_error
+                    """,
+                    (
+                        book_key,
+                        nk,
+                        title,
+                        author,
+                        str(data.get("hardcover_book_id") or "").strip(),
+                        str(data.get("hardcover_user_book_id") or "").strip(),
+                        str(data.get("hardcover_edition_id") or "").strip(),
+                        int(data.get("hardcover_pages") or 0),
+                        int(data.get("last_synced_status_id") or 0),
+                        float(data.get("last_synced_pct") or 0.0),
+                        str(data.get("last_synced_at") or "").strip(),
+                        str(data.get("last_error") or "").strip()[:240],
+                    ),
+                )
+        return self.get_hardcover_progress_sync(book_key=book_key) or {}
 
 
 

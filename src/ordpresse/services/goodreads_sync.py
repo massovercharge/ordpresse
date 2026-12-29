@@ -1658,6 +1658,115 @@ class GoodreadsSyncService:
             "detail": detail,
         }
 
+    async def mark_book_read(
+        self,
+        *,
+        goodreads_book_id: str = "",
+        title: str = "",
+        author: str = "",
+        isbn13: str = "",
+        rating: Optional[int] = None,
+        started_at: str = "",
+        finished_at: str = "",
+    ) -> dict:
+        """Mark a book as Read on Goodreads with optional rating (1-5) and full/partial dates (YYYY / YYYY-MM / YYYY-MM-DD)."""
+        cfg = self.db.get_goodreads_config()
+        cookie = cfg.get("cookie_header", "").strip()
+        gr_id = str(goodreads_book_id or "").strip()
+        remote_synced = False
+        status = "local_only"
+        detail = ""
+
+        if cookie:
+            try:
+                async with self._build_client(cookie) as client:
+                    if not gr_id and title:
+                        cands = await self._search_and_score_editions(
+                            client,
+                            query=f"{title} {author}".strip(),
+                            target_title=title,
+                            target_author=author,
+                            isbn13=isbn13,
+                        )
+                        if cands:
+                            gr_id = str(cands[0].get("goodreads_book_id") or "").strip()
+                    if gr_id:
+                        user_id = cfg.get("user_id", "").strip()
+                        csrf, _ = await self._fetch_remote_review_context(client, gr_id, user_id)
+                        await self._gr_post(
+                            client,
+                            "/shelf/add_to_shelf",
+                            {"book_id": gr_id, "name": "read"},
+                            csrf_token=csrf,
+                        )
+                        if rating in (1, 2, 3, 4, 5):
+                            try:
+                                await self._gr_post(
+                                    client,
+                                    f"/review/rate/{gr_id}",
+                                    {"rating": str(rating)},
+                                    csrf_token=csrf,
+                                )
+                            except GoodreadsAuthError:
+                                raise
+                            except Exception as rate_exc:
+                                logger.warning(f"Goodreads rating fejl for {gr_id}: {rate_exc}")
+                        if started_at or finished_at:
+                            sess_id = ""
+                            if user_id:
+                                try:
+                                    _, sess_id = await self._lookup_review_and_session_on_shelf(
+                                        client, user_id, gr_id, "read"
+                                    )
+                                except Exception:
+                                    sess_id = ""
+                            await self._post_reading_session_date(
+                                client,
+                                user_id,
+                                gr_id,
+                                sess_id,
+                                started_at=started_at,
+                                finished_at=finished_at,
+                                csrf_token=csrf,
+                            )
+                        self._persist_client_cookies(client, cookie)
+                        remote_synced = True
+                        status = "synced"
+                    else:
+                        detail = "Kunne ikke finde udgaven på Goodreads; gemt lokalt."
+            except GoodreadsAuthError as exc:
+                await self._mark_session_expired(str(exc))
+                status = "needs_auth"
+                detail = str(exc)
+            except Exception as exc:
+                status = "local_only"
+                detail = f"Goodreads-synk fejlede (gemt lokalt i Opdag): {exc}"
+
+        # Drop from local WTR cache when marked as read
+        try:
+            norm_key = self.db.normalize_book_key(title, author)
+            with self.db._write_lock:
+                with self.db.cache_conn:
+                    if gr_id and gr_id.isdigit():
+                        self.db.cache_conn.execute(
+                            "DELETE FROM goodreads_want_to_read WHERE goodreads_book_id = ?",
+                            (gr_id,),
+                        )
+                    if norm_key:
+                        self.db.cache_conn.execute(
+                            "DELETE FROM goodreads_want_to_read WHERE norm_key = ?",
+                            (norm_key,),
+                        )
+        except Exception:
+            pass
+
+        return {
+            "status": status,
+            "remote_synced": remote_synced,
+            "goodreads_book_id": gr_id if gr_id.isdigit() else "",
+            "detail": detail,
+        }
+
     def is_book_in_want_to_read_cache(self, *, isbn: str = "", title: str = "", author: str = "") -> bool:
         """Check locally cached Want-to-Read shelf without performing HTTP requests."""
         wtr_items = self.db.list_goodreads_want_to_read()
@@ -2252,11 +2361,19 @@ class GoodreadsSyncService:
         return csrf, review_state
 
     @staticmethod
+    @staticmethod
     def _split_ymd(date_str: str) -> Optional[tuple[str, str, str]]:
-        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", (date_str or "").strip())
-        if not m:
-            return None
-        return m.group(1), str(int(m.group(2))), str(int(m.group(3)))
+        raw = (date_str or "").strip()
+        m_full = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", raw)
+        if m_full:
+            return m_full.group(1), str(int(m_full.group(2))), str(int(m_full.group(3)))
+        m_ym = re.match(r"^(\d{4})-(\d{2})$", raw)
+        if m_ym:
+            return m_ym.group(1), str(int(m_ym.group(2))), ""
+        m_y = re.match(r"^(\d{4})$", raw)
+        if m_y:
+            return m_y.group(1), "", ""
+        return None
 
     async def _post_reading_session_date(
         self,

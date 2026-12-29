@@ -34,7 +34,7 @@ from ordpresse.web.plugin_store import (
     get_plugin_by_id,
     get_plugin_zip,
 )
-from ordpresse.web.state import book_job_queue, goodreads_service, laundry_service, metadata_enricher, mirror_prober
+from ordpresse.web.state import book_job_queue, goodreads_service, hardcover_sync_service, laundry_service, metadata_enricher, mirror_prober
 
 logger = logging.getLogger(__name__)
 
@@ -847,7 +847,24 @@ async def push_reading_progress_endpoint(payload: ProgressPushPayload, request: 
         logger.warning(f"Goodreads hook fejl under progress sync: {exc}")
         gr_result = {"status": "error", "detail": str(exc)}
 
-    return {"status": "ok", "timestamp": rec["updated_at"], "progress": rec, "goodreads": gr_result}
+    hc_result: dict[str, Any] = {"status": "disabled"}
+    try:
+        hc_result = await hardcover_sync_service.sync_reading_event(
+            partial_md5=payload.partial_md5,
+            title=payload.title,
+            author=payload.author,
+            isbn=payload.isbn,
+            percentage=payload.percentage,
+            session_seconds=payload.session_seconds,
+            is_close=payload.is_close,
+            finished=payload.finished,
+            rating=payload.rating,
+        )
+    except Exception as exc:
+        logger.warning(f"Hardcover hook fejl under progress sync: {exc}")
+        hc_result = {"status": "error", "detail": str(exc)}
+
+    return {"status": "ok", "timestamp": rec["updated_at"], "progress": rec, "goodreads": gr_result, "hardcover": hc_result}
 
 
 @router.get("/api/v1/koreader/sync/progress")
@@ -990,7 +1007,7 @@ async def koreader_goodreads_sync_endpoint(payload: GoodreadsKoreaderSyncPayload
     with Database() as db:
         verify_api_key(api_key, db, client_ip=get_client_ip(request))
 
-    return await goodreads_service.sync_reading_event(
+    res = await goodreads_service.sync_reading_event(
         partial_md5=payload.partial_md5,
         title=payload.title,
         author=payload.author,
@@ -998,16 +1015,28 @@ async def koreader_goodreads_sync_endpoint(payload: GoodreadsKoreaderSyncPayload
         percentage=payload.percentage,
         force=payload.force,
     )
+    try:
+        res["hardcover"] = await hardcover_sync_service.sync_reading_event(
+            partial_md5=payload.partial_md5,
+            title=payload.title,
+            author=payload.author,
+            isbn=payload.isbn,
+            percentage=payload.percentage,
+            force=payload.force,
+        )
+    except Exception as exc:
+        res["hardcover"] = {"status": "error", "detail": str(exc)[:200]}
+    return res
 
 
 @router.post("/api/v1/koreader/goodreads/finish")
 async def koreader_goodreads_finish_endpoint(payload: GoodreadsKoreaderFinishPayload, request: Request):
-    """Markerer en bog som færdig på Goodreads med dags dato og valgfri 1-5 stjerner."""
+    """Markerer en bog som færdig på Goodreads og Hardcover med dags dato og valgfri 1-5 stjerner."""
     api_key = extract_request_api_key(request)
     with Database() as db:
         verify_api_key(api_key, db, client_ip=get_client_ip(request))
 
-    return await goodreads_service.sync_reading_event(
+    res = await goodreads_service.sync_reading_event(
         partial_md5=payload.partial_md5,
         title=payload.title,
         author=payload.author,
@@ -1018,6 +1047,21 @@ async def koreader_goodreads_finish_endpoint(payload: GoodreadsKoreaderFinishPay
         rating=payload.rating,
         force=True,
     )
+    try:
+        res["hardcover"] = await hardcover_sync_service.sync_reading_event(
+            partial_md5=payload.partial_md5,
+            title=payload.title,
+            author=payload.author,
+            isbn=payload.isbn,
+            percentage=payload.percentage,
+            is_close=True,
+            finished=True,
+            rating=payload.rating,
+            force=True,
+        )
+    except Exception as exc:
+        res["hardcover"] = {"status": "error", "detail": str(exc)[:200]}
+    return res
 
 
 def _find_latest_dictionary_zip() -> Optional[Path]:

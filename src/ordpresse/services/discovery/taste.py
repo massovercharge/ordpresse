@@ -50,6 +50,17 @@ def _parse_iso_dt(raw: str | None) -> Optional[datetime]:
     s = (raw or "").strip()
     if not s:
         return None
+    if re.match(r"^\d{4}$", s):
+        try:
+            return datetime(int(s), 6, 15, tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    if re.match(r"^\d{4}-\d{2}$", s):
+        try:
+            y, m = s.split("-", 1)
+            return datetime(int(y), int(m), 15, tzinfo=timezone.utc)
+        except ValueError:
+            return None
     try:
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         if dt.tzinfo is None:
