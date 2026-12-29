@@ -80,6 +80,16 @@ def test_index_page_contains_five_domains_and_subtabs(auth_client):
     assert css_resp.status_code == 200
     assert ".modal-overlay.hidden" in css_resp.text
     assert ".ord-tooltip-popover.hidden" in css_resp.text
+    # iOS layout/overflow regression assertions
+    assert "overflow-x: clip;" in css_resp.text
+    tray_match = re.search(r'<div[^>]*id="book-jobs-tray"[^>]*>', html)
+    assert tray_match and "overflow-hidden" in tray_match.group(0)
+    assert 'id="discovery-hunt-pills" class="contents"' in html
+    store_resp = auth_client.get("/static/js/store.js")
+    assert store_resp.status_code == 200
+    assert "break-words ${stageColor}" in store_resp.text
+    assert "const isWarn = isDone &&" in store_resp.text
+    assert "rate_limited" in store_resp.text
     assert "toggleArchiveDrawer('upload')" in html
     assert "toggleArchiveDrawer('opds')" in html
     upload_btn_match = re.search(r'<button[^>]*id="btn-toggle-archive-upload"[^>]*>', html)

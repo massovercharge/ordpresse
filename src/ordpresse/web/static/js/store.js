@@ -1375,10 +1375,10 @@ window.loadGoodreadsStatus = loadGoodreadsStatus;
 function _setGoodreadsActionStatus(text, tone = 'muted') {
     const el = document.getElementById('archive-cp-action-status');
     if (!el) return;
-    if (tone === 'ok') el.className = 'text-[11px] text-emerald-400 shrink-0';
-    else if (tone === 'warn') el.className = 'text-[11px] text-amber-300 shrink-0';
-    else if (tone === 'err') el.className = 'text-[11px] text-red-400 shrink-0';
-    else el.className = 'text-[11px] text-[#9E978D] shrink-0';
+    if (tone === 'ok') el.className = 'text-[11px] text-emerald-400 break-words';
+    else if (tone === 'warn') el.className = 'text-[11px] text-amber-300 break-words';
+    else if (tone === 'err') el.className = 'text-[11px] text-red-400 break-words';
+    else el.className = 'text-[11px] text-[#9E978D] break-words';
     el.textContent = text || '';
 }
 
@@ -2110,21 +2110,20 @@ window.pollBookJobs = async function (force = false) {
             const fmtBadge = isDiscovery
                 ? 'opdag'
                 : (j.convert_to ? `${j.target_format || 'epub'} → ${j.convert_to}` : (j.target_format || ''));
-            const barClass = isFailed ? 'bg-red-500' : (isDone ? 'bg-[#6BA384]' : 'bg-[#D4A359]');
-            const stageColor = isFailed ? 'text-red-400' : (isDone ? 'text-[#8DC3A5]' : 'text-[#D4A359]');
+            const isWarn = isDone && Boolean((j.result_meta && j.result_meta.status === 'rate_limited') || /kvote|429/i.test(String(j.stage || '')));
+            const barClass = isFailed ? 'bg-red-500' : (isWarn ? 'bg-[#D4A359]' : (isDone ? 'bg-[#6BA384]' : 'bg-[#D4A359]'));
+            const stageColor = isFailed ? 'text-red-400' : (isWarn ? 'text-[#E2A16F]' : (isDone ? 'text-[#8DC3A5]' : 'text-[#D4A359]'));
             return `
-                <div class="p-2.5 rounded-xl bg-[#12110F]/80 border border-[#2C2823] space-y-1.5">
-                    <div class="flex items-center justify-between gap-2">
-                        <div class="flex items-center gap-2 min-w-0">
-                            <span>${icon}</span>
-                            <span class="font-semibold text-[#EFECE6] truncate">${escapeHtml(j.title)}</span>
-                            <span class="px-1.5 py-0.5 rounded font-mono text-[9px] uppercase bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823]">${escapeHtml(fmtBadge)}</span>
+                <div class="p-2.5 rounded-xl bg-[#12110F]/80 border border-[#2C2823] space-y-1.5 overflow-hidden">
+                    <div class="flex items-start justify-between gap-2 min-w-0">
+                        <div class="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap">
+                            <span class="shrink-0">${icon}</span>
+                            <span class="font-semibold text-[#EFECE6] break-words min-w-0">${escapeHtml(j.title)}</span>
+                            <span class="px-1.5 py-0.5 rounded font-mono text-[9px] uppercase bg-[#221F1B] text-[#CFC9BF] border border-[#2C2823] shrink-0">${escapeHtml(fmtBadge)}</span>
                         </div>
-                        <div class="flex items-center gap-2 shrink-0">
-                            <span class="text-[11px] ${stageColor}">${escapeHtml(j.stage || j.status)}</span>
-                            ${(isDone || isFailed) ? `<button type="button" onclick="dismissBookJob('${escapeHtml(j.id)}')" class="text-[#9E978D] px-1 cursor-pointer" aria-label="Fjern">&times;</button>` : ''}
-                        </div>
+                        ${(isDone || isFailed) ? `<button type="button" onclick="dismissBookJob('${escapeHtml(j.id)}')" class="text-[#9E978D] min-w-[28px] min-h-[28px] inline-flex items-center justify-center rounded-md cursor-pointer shrink-0 -mr-1 -mt-0.5" aria-label="Fjern">&times;</button>` : ''}
                     </div>
+                    <div class="text-[11px] leading-snug break-words ${stageColor}">${escapeHtml(j.stage || j.status)}</div>
                     <div class="w-full h-1.5 bg-[#2C2823] rounded-full overflow-hidden">
                         <div class="${barClass} h-full transition-all duration-300" style="width: ${pct}%"></div>
                     </div>

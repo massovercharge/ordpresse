@@ -476,23 +476,23 @@
                     ? 'bg-red-500/15 text-red-300 border-red-500/30'
                     : 'bg-[#6E9BC0]/15 text-[#9AC0DE] border-[#6E9BC0]/30';
             const statusTxt = h.status === 'confirmed' ? 'Bekræftet' : (h.status === 'rejected' ? 'Afvist' : 'Udledt');
-            return `<div class="flex items-start justify-between gap-3 hairline-box rounded-xl px-3.5 py-2.5">
-                <div class="space-y-1 min-w-0">
-                    <div class="text-[#EFECE6] leading-snug ${h.status === 'rejected' ? 'line-through opacity-60' : ''}">${escapeHtml(h.statement)}</div>
+            return `<div class="hairline-box rounded-xl px-3.5 py-3 space-y-2.5">
+                <div class="text-[13px] text-[#EFECE6] leading-relaxed break-words ${h.status === 'rejected' ? 'line-through opacity-60' : ''}">${escapeHtml(h.statement)}</div>
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#2C2823]/60">
                     <div class="flex items-center gap-1.5 text-[10px]">
                         <span class="px-1.5 py-0.5 rounded border ${polCls}">${escapeHtml(h.polarity)}</span>
                         <span class="text-[#9E978D]">${escapeHtml(statusTxt)}</span>
                     </div>
-                </div>
-                <div class="flex items-center gap-1.5 shrink-0">
-                    <button type="button" data-hyp-action="confirm" data-hid="${escapeHtml(h.id)}" data-tip="Bekræft" aria-label="Bekræft hypotese"
-                        class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] border border-[#2C2823] text-[#8DC3A5] rounded-lg cursor-pointer">✓</button>
-                    <button type="button" data-hyp-action="reject" data-hid="${escapeHtml(h.id)}" data-tip="Afvis" aria-label="Afvis hypotese"
-                        class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] border border-[#2C2823] text-red-300 rounded-lg cursor-pointer">✕</button>
-                    <button type="button" data-hyp-action="edit" data-hid="${escapeHtml(h.id)}" data-stmt="${escapeHtml(h.statement)}" data-tip="Redigér" aria-label="Redigér hypotese"
-                        class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] border border-[#2C2823] text-[#D4A359] rounded-lg cursor-pointer">✎</button>
-                    <button type="button" data-hyp-action="delete" data-hid="${escapeHtml(h.id)}" data-tip="Slet" aria-label="Slet hypotese"
-                        class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] border border-[#2C2823] text-[#9E978D] rounded-lg cursor-pointer">🗑</button>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                        <button type="button" data-hyp-action="confirm" data-hid="${escapeHtml(h.id)}" data-tip="Bekræft" aria-label="Bekræft hypotese"
+                            class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] border border-[#2C2823] text-[#8DC3A5] rounded-lg cursor-pointer">✓</button>
+                        <button type="button" data-hyp-action="reject" data-hid="${escapeHtml(h.id)}" data-tip="Afvis" aria-label="Afvis hypotese"
+                            class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] border border-[#2C2823] text-red-300 rounded-lg cursor-pointer">✕</button>
+                        <button type="button" data-hyp-action="edit" data-hid="${escapeHtml(h.id)}" data-stmt="${escapeHtml(h.statement)}" data-tip="Redigér" aria-label="Redigér hypotese"
+                            class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] border border-[#2C2823] text-[#D4A359] rounded-lg cursor-pointer">✎</button>
+                        <button type="button" data-hyp-action="delete" data-hid="${escapeHtml(h.id)}" data-tip="Slet" aria-label="Slet hypotese"
+                            class="min-w-[36px] min-h-[36px] inline-flex items-center justify-center bg-[#221F1B] border border-[#2C2823] text-[#9E978D] rounded-lg cursor-pointer">🗑</button>
+                    </div>
                 </div>
             </div>`;
         }).join('');
@@ -544,14 +544,14 @@
             }
             listEl.innerHTML = items.map(s => {
                 const overridden = !!s.dnf_overridden;
-                return `<div class="flex items-center justify-between gap-3 hairline-box rounded-xl px-3.5 py-2.5">
+                return `<div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 hairline-box rounded-xl px-3.5 py-2.5">
                     <div class="min-w-0">
-                        <div class="font-medium text-[#EFECE6] truncate ${overridden ? 'line-through opacity-60' : ''}">${escapeHtml(s.title)}</div>
+                        <div class="font-medium text-[#EFECE6] break-words ${overridden ? 'line-through opacity-60' : ''}">${escapeHtml(s.title)}</div>
                         <div class="text-[10px] text-[#9E978D]">${escapeHtml(s.author || '')} · Stoppet ved ${Math.round(Number(s.progress_pct || 0))} % · ${escapeHtml(s.signal_date || '')}</div>
                     </div>
                     <button type="button" data-dnf-key="${escapeHtml(s.signal_key)}" data-dnf-override="${overridden ? '0' : '1'}"
                         data-tip="${overridden ? 'Aktivér igen som negativt DNF-signal i smagsprofilen.' : 'Ignorér dette DNF-signal (f.eks. hvis du blot holder en læsepause).'}"
-                        class="px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer shrink-0 ${overridden ? 'bg-[#221F1B] text-[#CFC9BF] border-[#2C2823]' : 'bg-[#C9875B]/15 text-[#E0AA84] border-[#C9875B]/35'}">
+                        class="self-start sm:self-auto px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer shrink-0 ${overridden ? 'bg-[#221F1B] text-[#CFC9BF] border-[#2C2823]' : 'bg-[#C9875B]/15 text-[#E0AA84] border-[#C9875B]/35'}">
                         ${overridden ? 'Gendan DNF' : 'Tilsidesæt'}
                     </button>
                 </div>`;

@@ -57,6 +57,7 @@ body[data-domain="settings"] {
 html {
     background-color: var(--bg-ink);
     color-scheme: dark;
+    overflow-x: clip;
     -webkit-tap-highlight-color: transparent;
     -webkit-text-size-adjust: 100%;
 }
@@ -67,6 +68,7 @@ body {
     background-image: radial-gradient(ellipse 68% 240px at 50% 0%, var(--domain-soft), transparent 72%);
     background-repeat: no-repeat;
     color: var(--text-main);
+    overflow-x: clip;
     min-height: 100vh;
     min-height: 100dvh;
 }
