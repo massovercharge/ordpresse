@@ -421,6 +421,16 @@
     // Admin Smagsprofil & A/B Calibration
     // -----------------------------------------------------------------
 
+    function _extractApiError(data, status) {
+        if (data && typeof data.detail === 'string' && data.detail.trim()) {
+            return data.detail.trim();
+        }
+        if (data && Array.isArray(data.detail) && data.detail.length) {
+            return data.detail.map(d => (d && d.msg) ? d.msg : JSON.stringify(d)).join('; ');
+        }
+        return `HTTP ${status}`;
+    }
+
     function _formatTasteRecomputeStatus(rr, fallbackOk = 'Gemt!') {
         if (!rr || !rr.status) return fallbackOk;
         if (rr.status === 'rate_limited') {
@@ -669,7 +679,7 @@
                             class="px-3 py-1 rounded-lg border text-xs cursor-pointer transition-colors ${btnCls(v)}">${lbl}</button>`
                     ).join('')}
                 </div>
-                <input type="text" data-cal-note="${idx}" value="${escapeHtml(cur.optional_note || '')}"
+                <input type="text" data-cal-note="${idx}" maxlength="240" value="${escapeHtml(cur.optional_note || '')}"
                     placeholder="Valgfri kort note..."
                     class="w-full px-3 py-1.5 bg-[#12110F] border border-[#3C362E] rounded-lg text-xs text-[#EFECE6]">
             </div>`;
@@ -678,9 +688,21 @@
         box.querySelectorAll('button[data-cal-choice]').forEach(btn => {
             btn.addEventListener('click', () => {
                 const idx = Number(btn.getAttribute('data-cal-idx'));
+                const val = btn.getAttribute('data-cal-choice');
                 state.calibrationChoices[idx] = state.calibrationChoices[idx] || {};
-                state.calibrationChoices[idx].choice = btn.getAttribute('data-cal-choice');
-                _renderCalibrationModal();
+                state.calibrationChoices[idx].choice = val;
+                box.querySelectorAll(`button[data-cal-idx="${idx}"]`).forEach(sibling => {
+                    const isSelected = sibling.getAttribute('data-cal-choice') === val;
+                    sibling.className = `px-3 py-1 rounded-lg border text-xs cursor-pointer transition-colors ${
+                        isSelected
+                            ? 'bg-[#D4A359] text-[#14110C] border-[#D4A359] font-semibold'
+                            : 'bg-[#221F1B] text-[#EFECE6] border-[#2C2823]'
+                    }`;
+                });
+                const st = document.getElementById('disc-cal-status');
+                if (st && st.textContent.includes('Vælg mindst ét')) {
+                    st.textContent = '';
+                }
             });
         });
         box.querySelectorAll('input[data-cal-note]').forEach(inp => {
@@ -1040,17 +1062,32 @@
         // A/B Calibration Modal
         const calModal = document.getElementById('discovery-calibration-modal');
         const closeCal = () => calModal && calModal.classList.add('hidden');
+        const _setCalStatus = (msg, tone = 'muted') => {
+            const st = document.getElementById('disc-cal-status');
+            if (!st) return;
+            const tones = {
+                muted: 'text-[11px] text-[#9E978D]',
+                warn: 'text-[11px] text-[#D4A359]',
+                err: 'text-[11px] text-red-400',
+                ok: 'text-[11px] text-[#8DC3A5]',
+            };
+            st.className = tones[tone] || tones.muted;
+            st.textContent = msg || '';
+        };
         const calOpenBtn = document.getElementById('disc-calibrate-btn');
+        const calSubmit = document.getElementById('disc-cal-submit-btn');
         if (calOpenBtn) calOpenBtn.addEventListener('click', async () => {
             calModal.classList.remove('hidden');
             const box = document.getElementById('disc-cal-cards');
-            const st = document.getElementById('disc-cal-status');
-            st.textContent = '';
+            state.calibrationQuestions = [];
+            state.calibrationChoices = {};
+            if (calSubmit) calSubmit.disabled = true;
+            _setCalStatus('', 'muted');
             box.innerHTML = '<div class="text-[#9E978D] italic py-4 text-center">Genererer 3–5 A/B-kort ud fra din smagsprofil...</div>';
             try {
                 const r = await fetch('/api/discovery/calibration/generate', { method: 'POST' });
-                const data = await r.json();
-                if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok) throw new Error(_extractApiError(data, r.status));
                 if (data.status === 'not_configured') {
                     box.innerHTML = '<div class="text-[#D4A359] py-4">Konfigurér en LLM-API-nøgle under Opsætning → Integrationer &amp; AI for at generere A/B-kalibreringskort.</div>';
                     return;
@@ -1058,6 +1095,7 @@
                 state.calibrationQuestions = data.questions || [];
                 state.calibrationChoices = {};
                 _renderCalibrationModal();
+                if (calSubmit) calSubmit.disabled = false;
             } catch (err) {
                 box.innerHTML = `<div class="text-red-400 py-4">Kunne ikke generere A/B-kort: ${escapeHtml(err.message)}</div>`;
             }
@@ -1067,9 +1105,7 @@
         const calCancel = document.getElementById('disc-cal-cancel-btn');
         if (calCancel) calCancel.addEventListener('click', closeCal);
 
-        const calSubmit = document.getElementById('disc-cal-submit-btn');
         if (calSubmit) calSubmit.addEventListener('click', async () => {
-            const st = document.getElementById('disc-cal-status');
             const responses = [];
             state.calibrationQuestions.forEach((q, idx) => {
                 const cur = state.calibrationChoices[idx] || {};
@@ -1084,28 +1120,41 @@
                 }
             });
             if (!responses.length) {
-                st.textContent = 'Vælg mindst ét A/B-svar før du gemmer.';
+                _setCalStatus('Vælg mindst ét A/B-svar før du gemmer.', 'warn');
                 return;
             }
+            const origLabel = calSubmit.textContent;
             calSubmit.disabled = true;
+            calSubmit.textContent = 'Gemmer...';
+            _setCalStatus('Gemmer dine A/B-svar...', 'muted');
             try {
                 const r = await fetch('/api/discovery/calibration/respond', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ responses }),
                 });
-                const data = await r.json();
-                if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok) throw new Error(_extractApiError(data, r.status));
                 closeCal();
-                await loadAdminDiscoverySection();
+                state.calibrationQuestions = [];
+                state.calibrationChoices = {};
+                const savedCount = Number(data.saved || responses.length);
+                const savedMsg = data.taste_queued
+                    ? `✅ ${savedCount} A/B-svar gemt! Opdaterer smagsprofil i baggrunden...`
+                    : `✅ ${savedCount} A/B-svar gemt!`;
+                _setBanner(savedMsg, 'ok');
+                const tasteStatusEl = document.getElementById('disc-taste-status');
+                if (tasteStatusEl) tasteStatusEl.textContent = savedMsg;
+                await loadDiscoveryTasteSection();
                 if (data.taste_queued && data.job) {
                     if (typeof pollBookJobs === 'function') pollBookJobs();
                     _pollUntilDiscoveryDone(data.job.id);
                 }
             } catch (err) {
-                st.textContent = `Fejl: ${err.message}`;
+                _setCalStatus(`Kunne ikke gemme: ${err.message}`, 'err');
             } finally {
                 calSubmit.disabled = false;
+                calSubmit.textContent = origLabel;
             }
         });
     }

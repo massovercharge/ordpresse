@@ -90,6 +90,12 @@ def test_index_page_contains_five_domains_and_subtabs(auth_client):
     assert "break-words ${stageColor}" in store_resp.text
     assert "const isWarn = isDone &&" in store_resp.text
     assert "rate_limited" in store_resp.text
+    disc_resp = auth_client.get("/static/js/discovery.js")
+    assert disc_resp.status_code == 200
+    assert 'maxlength="240"' in disc_resp.text
+    assert "_extractApiError" in disc_resp.text
+    assert "Gemmer..." in disc_resp.text
+    assert "A/B-svar gemt!" in disc_resp.text
     assert "toggleArchiveDrawer('upload')" in html
     assert "toggleArchiveDrawer('opds')" in html
     upload_btn_match = re.search(r'<button[^>]*id="btn-toggle-archive-upload"[^>]*>', html)
