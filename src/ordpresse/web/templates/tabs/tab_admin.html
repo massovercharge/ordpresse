@@ -325,6 +325,26 @@
                                 <span>Bog-jagter</span>
                             </label>
                         </div>
+                        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#2C2823]/70">
+                            <button type="button" id="disc-autofetch-run-now-btn"
+                                data-tip="Søger og henter top-matches fra de valgte feeds uden at bruge AI-/LLM-kvote."
+                                class="px-3 py-1.5 bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/35 rounded-lg text-[11px] font-medium cursor-pointer tap-feedback">
+                                ⚡ Kør Auto-hent nu (0 AI-kald)
+                            </button>
+                            <button type="button" id="disc-autofetch-clear-btn"
+                                data-tip="Rydder 14-dages cooldown for bøger der ikke blev fundet eller fejlede, så de kan prøves igen."
+                                class="px-3 py-1.5 bg-[#221F1B] border border-[#2C2823] text-[#CFC9BF] rounded-lg text-[11px] font-medium cursor-pointer tap-feedback">
+                                Nulstil ikke-fundne / fejlede
+                            </button>
+                        </div>
+                        <details id="disc-autofetch-history-details" class="text-[11px] text-[#9E978D] pt-1">
+                            <summary class="cursor-pointer font-medium text-[#CFC9BF] select-none">
+                                Auto-hent historik &amp; cooldown
+                            </summary>
+                            <div id="disc-autofetch-history-list" class="mt-2 space-y-1.5 max-h-56 overflow-y-auto">
+                                <div class="text-[#7D766D] italic">Ingen auto-hent forsøg endnu.</div>
+                            </div>
+                        </details>
                     </div>
 
                     <div class="flex items-center justify-between gap-2 pt-2 border-t border-[#2C2823]">

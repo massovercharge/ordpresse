@@ -1153,6 +1153,34 @@ _EDITION_SUFFIX_RE = re.compile(
     r"\s+\b(?:illustrated|anniversary|revised|unabridged|complete|special|deluxe|collectors?|expanded|new|\d+(?:st|nd|rd|th))?\s*edition\b$|\s+\bunabridged\b$",
     re.IGNORECASE,
 )
+_GENERIC_SUBTITLE_RE = re.compile(
+    r"^(?:(?:a\s+)?(?:novel|thriller|memoir|biography|history|story|tale|romance|mystery|fantasy|sci\s*fi|roman|novelle|fortaelling|spændingsroman|krimi|annotated|illustrated|unabridged|revised|anniversary|special|deluxe|expanded|collectors?|complete|edition|book\s*\d+|vol(?:ume)?\.?\s*\d+|bind\s*\d+|del\s*\d+|part\s*\d+)|(?:18|19|20)\d{2}(?:\s+edition)?|\d+(?:st|nd|rd|th)\s+edition)(?:\s+.*)?$",
+    re.IGNORECASE,
+)
+_ROMAN_MAP = {
+    "i": 1,
+    "ii": 2,
+    "iii": 3,
+    "iv": 4,
+    "v": 5,
+    "vi": 6,
+    "vii": 7,
+    "viii": 8,
+    "ix": 9,
+    "x": 10,
+    "xi": 11,
+    "xii": 12,
+}
+_ARABIC_ORD_RE = re.compile(r"\b(\d+)\b")
+_ROMAN_WORD_RE = re.compile(r"\b(ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii)\b", re.IGNORECASE)
+_ROMAN_ONE_RE = re.compile(
+    r"(?:\b(?:part|book|vol|volume|bind|del)\s+i\b|\bi\s*$)",
+    re.IGNORECASE,
+)
+_PAREN_VOL_RE = re.compile(
+    r"[\(\[]\s*(?:book|vol(?:ume)?\.?|part|bind|del|#)\s*(\d+|i|ii|iii|iv|v|vi|vii|viii|ix|x|xi|xii)\b[^\)\]]*[\)\]]",
+    re.IGNORECASE,
+)
 _UNKNOWN_AUTHORS = {"", "ukendt", "ukendt forfatter", "unknown", "unknown author"}
 
 
@@ -1165,14 +1193,54 @@ def _fold_text(value: str) -> str:
     return " ".join(s.split())
 
 
+def _split_title_subtitle(title: str) -> tuple[str, str]:
+    """Strip parenthetical/bracket tags and split into (main_title, subtitle)."""
+    raw = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(title or "").strip())
+    parts = re.split(r"\s*(?::|\s[—–-]\s)\s*", raw, maxsplit=1)
+    main = parts[0].strip() if parts else ""
+    sub = parts[1].strip() if len(parts) > 1 else ""
+    return main, sub
+
+
+def _has_distinct_subtitle(subtitle: str) -> bool:
+    folded = _fold_text(subtitle)
+    if not folded:
+        return False
+    return _GENERIC_SUBTITLE_RE.match(folded) is None
+
+
+def _extract_title_ordinals(title: str) -> list[int]:
+    """Extract Arabic numbers and Roman volume numerals so 'Foundation I' != 'Foundation II'."""
+    main, sub = _split_title_subtitle(title)
+    text = f"{main} {sub}".strip() if _has_distinct_subtitle(sub) else main
+    # Strip edition numbers like "1st Edition", "2nd Edition" and trailing year when preceded by words
+    text = re.sub(r"\b\d+(?:st|nd|rd|th)\s+edition\b", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?<=\w)\s+(?:18|19|20)\d{2}\s*$", "", text)
+    tokens: list[tuple[int, int]] = []
+    for m in _ARABIC_ORD_RE.finditer(text):
+        tokens.append((m.start(), int(m.group(1))))
+    for m in _ROMAN_WORD_RE.finditer(text):
+        val = _ROMAN_MAP.get(m.group(1).lower())
+        if val is not None:
+            tokens.append((m.start(), val))
+    for m in _ROMAN_ONE_RE.finditer(text):
+        tokens.append((m.start(), 1))
+    tokens.sort(key=lambda pair: pair[0])
+    ordinals = [val for _, val in tokens]
+    for pm in _PAREN_VOL_RE.finditer(str(title or "")):
+        raw_num = pm.group(1).lower()
+        val = int(raw_num) if raw_num.isdigit() else _ROMAN_MAP.get(raw_num)
+        if val is not None and val not in ordinals:
+            ordinals.append(val)
+    return ordinals
+
+
 def _archive_title_norm(title: str) -> str:
-    """Normalize a book title for edition-/format-/subtitle-independent archive matching."""
-    raw = str(title or "").strip()
-    if not raw:
+    """Normalize a book's main title for edition-/format-independent matching."""
+    main, _ = _split_title_subtitle(title)
+    if not main:
         return ""
-    raw = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", raw)
-    raw = re.split(r"\s*(?::|\s[—–-]\s)\s*", raw, maxsplit=1)[0]
-    norm = _fold_text(raw)
+    norm = _fold_text(main)
     norm = _LEADING_ARTICLE_RE.sub("", norm).strip()
     prev = None
     while prev != norm:
@@ -1181,30 +1249,76 @@ def _archive_title_norm(title: str) -> str:
     return norm
 
 
-def _author_tokens_match(a: str, b: str) -> bool:
-    """Match author names including 'Last, First' vs 'First Last'."""
-    ra = str(a or "").strip()
-    rb = str(b or "").strip()
-    ta = {t for t in _fold_text(ra).split() if len(t) > 1}
-    tb = {t for t in _fold_text(rb).split() if len(t) > 1}
-    if not ta or not tb:
+def titles_represent_same_work(title_a: str, title_b: str, *, min_ratio: float = 0.90) -> bool:
+    """Strict work-level title comparison without substring shortcuts or series collisions."""
+    main_a, sub_a = _split_title_subtitle(title_a)
+    main_b, sub_b = _split_title_subtitle(title_b)
+    core_a = _archive_title_norm(title_a)
+    core_b = _archive_title_norm(title_b)
+    if not core_a or not core_b:
         return False
-    if ta == tb:
+
+    ord_a = _extract_title_ordinals(title_a)
+    ord_b = _extract_title_ordinals(title_b)
+    if (ord_a or ord_b) and ord_a != ord_b:
+        return False
+
+    distinct_a = _has_distinct_subtitle(sub_a)
+    distinct_b = _has_distinct_subtitle(sub_b)
+    if distinct_a and distinct_b:
+        cmp_a = f"{core_a} {_fold_text(sub_a)}".strip()
+        cmp_b = f"{core_b} {_fold_text(sub_b)}".strip()
+    else:
+        cmp_a = core_a
+        cmp_b = core_b
+
+    if cmp_a == cmp_b:
         return True
-    overlap = len(ta & tb) / max(len(ta), len(tb))
-    if overlap >= 0.65:
+    return SequenceMatcher(None, cmp_a, cmp_b).ratio() >= min_ratio
+
+
+def _split_author_parts(raw: str) -> tuple[list[str], str]:
+    """Return (first_tokens, surname) handling both 'Last, First' and 'First Last'."""
+    s = str(raw or "").strip()
+    if not s:
+        return [], ""
+    if "," in s:
+        last_part, first_part = s.split(",", 1)
+        last_toks = _fold_text(last_part).split()
+        first_toks = _fold_text(first_part).split()
+        return first_toks, (last_toks[-1] if last_toks else "")
+    toks = _fold_text(s).split()
+    if not toks:
+        return [], ""
+    if len(toks) == 1:
+        return [], toks[0]
+    return toks[:-1], toks[-1]
+
+
+def _author_tokens_match(a: str, b: str) -> bool:
+    """Strict author matching: prevents 'Brandon Sanderson' matching 'John Sanderson' or 'John Robert Smith' matching 'John Robert Jones'."""
+    ta = {t for t in _fold_text(a).split() if len(t) > 1}
+    tb = {t for t in _fold_text(b).split() if len(t) > 1}
+    if not ta and not tb:
+        return False
+    if ta and tb and ta == tb:
         return True
 
-    def _surname(raw: str) -> str:
-        if "," in raw:
-            parts = _fold_text(raw.split(",", 1)[0]).split()
-            return parts[-1] if parts else ""
-        parts = _fold_text(raw).split()
-        return parts[-1] if parts else ""
+    first_a, sur_a = _split_author_parts(a)
+    first_b, sur_b = _split_author_parts(b)
+    if not sur_a or not sur_b:
+        return False
+    surname_ok = (sur_a == sur_b) or (len(sur_a) > 1 and sur_a in tb) or (len(sur_b) > 1 and sur_b in ta)
+    if not surname_ok:
+        return False
 
-    sa = _surname(ra)
-    sb = _surname(rb)
-    return bool((sa and len(sa) > 1 and sa in tb) or (sb and len(sb) > 1 and sb in ta))
+    if first_a and first_b:
+        if set(first_a) & set(first_b):
+            return True
+        if first_a[0][:1] and first_a[0][:1] == first_b[0][:1]:
+            return True
+        return False
+    return True
 
 
 def _is_known_author(author: str) -> bool:
@@ -1307,29 +1421,17 @@ def find_archive_book_match(
     na = _archive_title_norm(title)
     if not na:
         return None
-    nums_a = re.findall(r"\d+", na)
     cand_has_author = _is_known_author(author)
     cand_surname = ""
     if cand_has_author:
-        raw_a = str(author or "").strip()
-        surname_part = raw_a.split(",", 1)[0] if "," in raw_a else raw_a
-        sp_tokens = _fold_text(surname_part).split()
-        cand_surname = sp_tokens[-1] if sp_tokens else ""
+        _, cand_surname = _split_author_parts(author)
 
     for e in entries:
+        entry_title = str(e.get("title") or "")
         nb = str(e.get("norm_title") or "")
         if not nb:
             continue
-        nums_b = re.findall(r"\d+", nb)
-        if (nums_a or nums_b) and nums_a != nums_b:
-            continue
-        if na == nb:
-            title_ok = True
-        elif SequenceMatcher(None, na, nb).ratio() >= 0.90:
-            title_ok = True
-        else:
-            title_ok = False
-        if not title_ok:
+        if not titles_represent_same_work(title, entry_title, min_ratio=0.90):
             continue
 
         entry_author = str(e.get("author") or "")
@@ -1349,7 +1451,7 @@ def find_archive_book_match(
     return None
 
 
-def _get_wtr_and_archive_sets(db: Database) -> tuple[set[str], set[str], set[str]]:
+def _get_wtr_sets(db: Database) -> tuple[set[str], set[str]]:
     wtr_gr: set[str] = set()
     wtr_norm: set[str] = set()
     for r in db.cache_conn.execute(
@@ -1366,7 +1468,11 @@ def _get_wtr_and_archive_sets(db: Database) -> tuple[set[str], set[str], set[str
             wtr_gr.add(str(r["goodreads_id"]).strip())
         if r["normalized_key"]:
             wtr_norm.add(str(r["normalized_key"]).strip())
+    return wtr_gr, wtr_norm
 
+
+def _get_wtr_and_archive_sets(db: Database) -> tuple[set[str], set[str], set[str]]:
+    wtr_gr, wtr_norm = _get_wtr_sets(db)
     arch_norm: set[str] = set()
     for r in db.cache_conn.execute("SELECT title, author FROM downloaded_books").fetchall():
         nk = db.normalize_book_key(r["title"], r["author"])
@@ -1458,7 +1564,13 @@ def get_queued_auto_fetch_norm_keys(db: Database) -> set[str]:
     return {str(r[0]).strip() for r in rows if r[0]}
 
 
-def list_auto_fetch_history(db: Database, limit: int = 50) -> list[dict[str, Any]]:
+def list_auto_fetch_history(
+    db: Database,
+    limit: int = 50,
+    *,
+    active_jobs: Optional[list[dict[str, Any]]] = None,
+) -> list[dict[str, Any]]:
+    archive_index = build_archive_index(db)
     rows = db.cache_conn.execute(
         """
         SELECT a.*, c.title AS candidate_title, c.author AS candidate_author
@@ -1469,31 +1581,134 @@ def list_auto_fetch_history(db: Database, limit: int = 50) -> list[dict[str, Any
         """,
         (int(limit),),
     ).fetchall()
-    return [
-        {
-            "candidate_id": int(r["candidate_id"]),
-            "title": str(r["candidate_title"] or r["matched_title"] or ""),
-            "author": str(r["candidate_author"] or r["matched_author"] or ""),
-            "feed_source": str(r["feed_source"] or ""),
-            "score": round(float(r["score"] or 0.0), 1),
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        title = str(r["candidate_title"] or r["matched_title"] or "")
+        author = str(r["candidate_author"] or r["matched_author"] or "")
+        raw_af = {
             "status": str(r["status"] or ""),
             "md5": str(r["md5"] or ""),
             "job_id": str(r["job_id"] or ""),
-            "matched_title": str(r["matched_title"] or ""),
-            "matched_author": str(r["matched_author"] or ""),
-            "matched_format": str(r["matched_format"] or ""),
-            "note": str(r["note"] or ""),
-            "attempted_at": str(r["attempted_at"] or ""),
         }
-        for r in rows
-    ]
+        in_archive = find_archive_book_match(
+            archive_index,
+            md5=raw_af["md5"],
+            title=title,
+            author=author,
+        ) is not None
+        eff_status = _reconcile_auto_fetch_status(
+            raw_af, in_archive=in_archive, active_jobs=active_jobs
+        )
+        out.append(
+            {
+                "candidate_id": int(r["candidate_id"]),
+                "title": title,
+                "author": author,
+                "feed_source": str(r["feed_source"] or ""),
+                "score": round(float(r["score"] or 0.0), 1),
+                "status": eff_status,
+                "md5": raw_af["md5"],
+                "job_id": raw_af["job_id"],
+                "matched_title": str(r["matched_title"] or ""),
+                "matched_author": str(r["matched_author"] or ""),
+                "matched_format": str(r["matched_format"] or ""),
+                "note": str(r["note"] or ""),
+                "attempted_at": str(r["attempted_at"] or ""),
+            }
+        )
+    return out
 
 
-def clear_auto_fetch_not_found(db: Database) -> int:
+def update_auto_fetch_by_job_id(
+    db: Database,
+    job_id: str,
+    *,
+    status: str,
+    note: str = "",
+) -> int:
+    """Sync background download job completion/failure back to discovery_auto_fetches."""
+    clean_job_id = str(job_id or "").strip()
+    if not clean_job_id:
+        return 0
+    now = utc_now_iso()
     with db._write_lock:
         with db.cache_conn:
             cur = db.cache_conn.execute(
-                "DELETE FROM discovery_auto_fetches WHERE status IN ('not_found', 'error')"
+                """
+                UPDATE discovery_auto_fetches
+                SET status = ?, note = ?, attempted_at = ?
+                WHERE job_id = ?
+                """,
+                (str(status or "failed").strip(), str(note or "").strip()[:240], now, clean_job_id),
+            )
+            return int(cur.rowcount or 0)
+
+
+def _is_job_actively_queued(af: dict[str, Any], active_jobs: Optional[list[dict[str, Any]]]) -> bool:
+    if active_jobs is None:
+        return True
+    job_id = str(af.get("job_id") or "").strip()
+    md5 = str(af.get("md5") or "").strip().lower()
+    for j in active_jobs:
+        if not isinstance(j, dict):
+            continue
+        if str(j.get("job_type") or "") not in ("download", "convert"):
+            continue
+        if str(j.get("status") or "") not in ("queued", "running"):
+            continue
+        if job_id and str(j.get("id") or "").strip() == job_id:
+            return True
+        if md5 and str(j.get("md5") or "").strip().lower() == md5:
+            return True
+    return False
+
+
+def _reconcile_auto_fetch_status(
+    af: Optional[dict[str, Any]],
+    *,
+    in_archive: bool,
+    active_jobs: Optional[list[dict[str, Any]]],
+) -> str:
+    if not af:
+        return ""
+    raw_status = str(af.get("status") or "").strip()
+    if in_archive and raw_status in ("queued", "downloaded"):
+        return "downloaded"
+    if raw_status == "queued" and active_jobs is not None and not _is_job_actively_queued(af, active_jobs):
+        return "failed"
+    return raw_status
+
+
+def clear_auto_fetch_not_found(
+    db: Database,
+    *,
+    active_jobs: Optional[list[dict[str, Any]]] = None,
+) -> int:
+    archive_index = build_archive_index(db)
+    rows = db.cache_conn.execute("SELECT * FROM discovery_auto_fetches").fetchall()
+    delete_ids: list[int] = []
+    for r in rows:
+        st = str(r["status"] or "")
+        if st in ("not_found", "error", "failed"):
+            delete_ids.append(int(r["candidate_id"]))
+        elif st == "queued" and active_jobs is not None:
+            af_dict = {"job_id": str(r["job_id"] or ""), "md5": str(r["md5"] or "")}
+            in_arch = find_archive_book_match(
+                archive_index,
+                md5=str(r["md5"] or ""),
+                title=str(r["matched_title"] or ""),
+                author=str(r["matched_author"] or ""),
+            ) is not None
+            if not in_arch and not _is_job_actively_queued(af_dict, active_jobs):
+                delete_ids.append(int(r["candidate_id"]))
+    if not delete_ids:
+        return 0
+    placeholders = ",".join("?" for _ in delete_ids)
+    with db._write_lock:
+        with db.cache_conn:
+            cur = db.cache_conn.execute(
+                f"DELETE FROM discovery_auto_fetches WHERE candidate_id IN ({placeholders})",
+                tuple(delete_ids),
             )
             return int(cur.rowcount or 0)
 
@@ -1505,12 +1720,13 @@ def get_recommendation_feed(
     language: Optional[str] = None,
     max_pages: Optional[int] = None,
     limit: int = 60,
+    active_jobs: Optional[list[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     cfg = get_discovery_config(db, include_secrets=False)
     blocked_authors = {a.lower() for a in cfg["blocked_authors"]}
     blocked_genres = {g.lower() for g in cfg["blocked_genres"]}
     excl_gr, excl_norm = get_excluded_book_keys(db)
-    wtr_gr, wtr_norm, _ = _get_wtr_and_archive_sets(db)
+    wtr_gr, wtr_norm = _get_wtr_sets(db)
     archive_index = build_archive_index(db)
     af_map = get_auto_fetch_map(db)
     lang_filter = normalize_lang_code(language) if language and language.lower() != "all" else ""
@@ -1546,11 +1762,14 @@ def get_recommendation_feed(
         cand["is_wildcard_rescue"] = bool(row["is_wildcard_rescue"])
         cand["updated_at"] = str(row["rec_updated_at"] or cand["updated_at"])
         cand["in_want_to_read"] = bool((gr_id and gr_id in wtr_gr) or (nk and nk in wtr_norm))
-        cand["in_archive"] = find_archive_book_match(
-            archive_index, title=cand.get("title", ""), author=cand.get("author", "")
-        ) is not None
         af = af_map.get(int(cand["id"]))
-        cand["auto_fetch_status"] = str(af["status"]) if af else ""
+        af_md5 = str(af["md5"]) if af else ""
+        cand["in_archive"] = find_archive_book_match(
+            archive_index, md5=af_md5, title=cand.get("title", ""), author=cand.get("author", "")
+        ) is not None
+        cand["auto_fetch_status"] = _reconcile_auto_fetch_status(
+            af, in_archive=cand["in_archive"], active_jobs=active_jobs
+        )
         cand["auto_fetch_at"] = str(af["attempted_at"]) if af else ""
         cand.pop("raw_context", None)
         items.append(cand)
@@ -1783,12 +2002,13 @@ def get_hunt_feed(
     max_pages: Optional[int] = None,
     min_concept_score: float = 60.0,
     limit: int = 60,
+    active_jobs: Optional[list[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     cfg = get_discovery_config(db, include_secrets=False)
     blocked_authors = {a.lower() for a in cfg["blocked_authors"]}
     blocked_genres = {g.lower() for g in cfg["blocked_genres"]}
     excl_gr, excl_norm = get_excluded_book_keys(db)
-    wtr_gr, wtr_norm, _ = _get_wtr_and_archive_sets(db)
+    wtr_gr, wtr_norm = _get_wtr_sets(db)
     archive_index = build_archive_index(db)
     af_map = get_auto_fetch_map(db)
     lang_filter = normalize_lang_code(language) if language and language.lower() != "all" else ""
@@ -1829,11 +2049,14 @@ def get_hunt_feed(
         cand["match_reason"] = cand["evidence_summary"] or cand["taste_match_reason"]
         cand["evaluated_at"] = str(row["evaluated_at"] or "")
         cand["in_want_to_read"] = bool((gr_id and gr_id in wtr_gr) or (nk and nk in wtr_norm))
-        cand["in_archive"] = find_archive_book_match(
-            archive_index, title=cand.get("title", ""), author=cand.get("author", "")
-        ) is not None
         af = af_map.get(int(cand["id"]))
-        cand["auto_fetch_status"] = str(af["status"]) if af else ""
+        af_md5 = str(af["md5"]) if af else ""
+        cand["in_archive"] = find_archive_book_match(
+            archive_index, md5=af_md5, title=cand.get("title", ""), author=cand.get("author", "")
+        ) is not None
+        cand["auto_fetch_status"] = _reconcile_auto_fetch_status(
+            af, in_archive=cand["in_archive"], active_jobs=active_jobs
+        )
         cand["auto_fetch_at"] = str(af["attempted_at"]) if af else ""
         cand.pop("raw_context", None)
         items.append(cand)

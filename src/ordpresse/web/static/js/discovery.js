@@ -220,12 +220,16 @@
                             ${metaBits.map(b => `<span class="px-1.5 py-0.5 bg-[#12110F] border border-[#2C2823] rounded">${b}</span>`).join('')}
                             ${item.is_wildcard_rescue ? '<span data-tip="Wildcard-redning: Et utraditionelt AI-forslag der slog batch-medianen og scorede mindst 70." class="px-1.5 py-0.5 bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/30 rounded font-medium">✨ Uden for boksen</span>' : ''}
                             ${item.in_archive
-                                ? (item.auto_fetch_status === 'queued'
+                                ? ((item.auto_fetch_status === 'downloaded' || item.auto_fetch_status === 'queued')
                                     ? '<span data-tip="Bogen blev automatisk hentet til dit lokale Ordpresse-bibliotek." class="px-1.5 py-0.5 bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/35 rounded font-medium">⚡ Auto-hentet</span>'
                                     : '<span data-tip="Bogen findes allerede i dit lokale Ordpresse-bibliotek." class="px-1.5 py-0.5 bg-[#6BA384]/15 text-[#8DC3A5] border border-[#6BA384]/30 rounded">I biblioteket</span>')
                                 : (item.auto_fetch_status === 'queued'
                                     ? '<span data-tip="Bogen er sat i baggrundskø til automatisk download." class="px-1.5 py-0.5 bg-[#D4A359]/15 text-[#D4A359] border border-[#D4A359]/30 rounded font-medium">⚡ Auto-hent i kø</span>'
-                                    : '')}
+                                    : item.auto_fetch_status === 'not_found'
+                                        ? '<span data-tip="Ikke fundet som strengt match på spejlene (14 dages cooldown før nyt forsøg)." class="px-1.5 py-0.5 bg-[#221F1B] text-[#9E978D] border border-[#2C2823] rounded">Ikke fundet automatisk</span>'
+                                        : (item.auto_fetch_status === 'failed' || item.auto_fetch_status === 'error')
+                                            ? '<span data-tip="Sidste auto-hent forsøg fejlede (prøves igen efter kort cooldown eller nulstil i Opsætning)." class="px-1.5 py-0.5 bg-[#C9875B]/15 text-[#E0AA84] border border-[#C9875B]/35 rounded">Auto-hent fejlede</span>'
+                                            : '')}
                         </div>
                         ${reasonHtml}
                         ${profileHtml}
@@ -325,6 +329,13 @@
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
                 state.items = data.items || [];
+                if (typeof data.auto_fetch_enabled === 'boolean') {
+                    state.autoFetchEnabled = data.auto_fetch_enabled;
+                }
+                if (data.auto_fetch_min_score != null) {
+                    state.autoFetchMinScore = Number(data.auto_fetch_min_score || 85);
+                }
+                _updateAutoFetchBadge();
                 _renderHuntInfo(data.hunt);
                 _renderCards(state.items, true);
             } catch (err) {
@@ -401,6 +412,7 @@
                         await loadHunts();
                         await loadActiveFeed();
                         await loadDiscoveryTasteSection();
+                        await loadAutoFetchHistory();
                         if (target && target.status === 'failed') {
                             _setBanner(`Opdag-kørsel fejlede: ${target.error || target.stage || 'ukendt fejl'}`, 'err');
                         } else if (target && target.result_meta && target.result_meta.status === 'rate_limited') {
@@ -700,8 +712,43 @@
         }
     }
 
+    async function loadAutoFetchHistory() {
+        const listEl = document.getElementById('disc-autofetch-history-list');
+        if (!listEl) return;
+        try {
+            const res = await fetch('/api/discovery/auto-fetch/history?limit=40');
+            if (!res.ok) return;
+            const data = await res.json();
+            const items = Array.isArray(data.items) ? data.items : [];
+            if (!items.length) {
+                listEl.innerHTML = '<div class="text-[#7D766D] italic">Ingen auto-hent forsøg endnu.</div>';
+                return;
+            }
+            const labelMap = {
+                downloaded: ['Hentet', 'bg-[#6BA384]/15 text-[#8DC3A5] border-[#6BA384]/30'],
+                queued: ['I kø', 'bg-[#D4A359]/15 text-[#D4A359] border-[#D4A359]/35'],
+                not_found: ['Ikke fundet', 'bg-[#221F1B] text-[#9E978D] border-[#2C2823]'],
+                failed: ['Fejlede', 'bg-red-500/15 text-red-300 border-red-500/30'],
+                error: ['Fejl', 'bg-[#C9875B]/15 text-[#E0AA84] border-[#C9875B]/35'],
+            };
+            listEl.innerHTML = items.map(it => {
+                const [lbl, cls] = labelMap[it.status] || [it.status || 'ukendt', 'bg-[#221F1B] text-[#9E978D] border-[#2C2823]'];
+                return `<div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#12110F]/70 border border-[#2C2823]">
+                    <div class="min-w-0 flex-1">
+                        <span class="text-[#EFECE6] font-medium break-words">${escapeHtml(it.title || 'Ukendt')}</span>
+                        <span class="text-[#7D766D]"> · ${escapeHtml(it.feed_source || '')} (${Math.round(Number(it.score || 0))})</span>
+                        ${it.note ? `<div class="text-[10px] text-[#7D766D] break-words">${escapeHtml(it.note)}</div>` : ''}
+                    </div>
+                    <span class="px-1.5 py-0.5 rounded border text-[10px] shrink-0 ${cls}">${escapeHtml(lbl)}</span>
+                </div>`;
+            }).join('');
+        } catch (err) {
+            console.error('Kunne ikke indlæse auto-hent historik:', err);
+        }
+    }
+
     async function loadAdminDiscoverySection() {
-        await Promise.all([loadDiscoveryTasteSection(), loadDiscoveryConfigSection()]);
+        await Promise.all([loadDiscoveryTasteSection(), loadDiscoveryConfigSection(), loadAutoFetchHistory()]);
     }
 
     async function loadDiscoveryTab() {
@@ -1066,11 +1113,82 @@
                 if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
                 document.getElementById('disc-llm-api-key').value = '';
                 document.getElementById('disc-hardcover-token').value = '';
-                if (statusEl) statusEl.textContent = '✅ AI-konfiguration gemt!';
+                if (statusEl) {
+                    statusEl.textContent = (payload.auto_fetch_enabled && Array.isArray(payload.auto_fetch_feeds) && payload.auto_fetch_feeds.length === 0)
+                        ? '⚠️ Auto-hent er slået til, men ingen feeds er valgt.'
+                        : '✅ AI-konfiguration gemt!';
+                }
                 await loadAdminDiscoverySection();
             } catch (err) {
                 if (statusEl) statusEl.textContent = `Fejl: ${err.message}`;
             }
+        });
+
+        const afRunNowBtn = document.getElementById('disc-autofetch-run-now-btn');
+        if (afRunNowBtn) afRunNowBtn.addEventListener('click', async () => {
+            const statusEl = document.getElementById('disc-config-status');
+            afRunNowBtn.disabled = true;
+            try {
+                const afEnEl = document.getElementById('disc-autofetch-enabled');
+                if (afEnEl && afEnEl.checked) {
+                    const afFeeds = [];
+                    if (document.getElementById('disc-autofetch-feed-for-you')?.checked) afFeeds.push('for_you');
+                    if (document.getElementById('disc-autofetch-feed-tbr')?.checked) afFeeds.push('tbr');
+                    if (document.getElementById('disc-autofetch-feed-hunt')?.checked) afFeeds.push('hunt');
+                    if (!afFeeds.length) {
+                        if (statusEl) statusEl.textContent = '⚠️ Vælg mindst ét feed til Auto-hent før du kører.';
+                        return;
+                    }
+                    const cfgSave = await fetch('/api/discovery/config', {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            auto_fetch_enabled: true,
+                            auto_fetch_min_score: Number(document.getElementById('disc-autofetch-min-score')?.value || 85),
+                            auto_fetch_max_per_run: Number(document.getElementById('disc-autofetch-max-per-run')?.value || 2),
+                            auto_fetch_format: document.getElementById('disc-autofetch-format')?.value || 'epub',
+                            auto_fetch_feeds: afFeeds,
+                        }),
+                    });
+                    const cfgData = await cfgSave.json().catch(() => ({}));
+                    if (!cfgSave.ok) throw new Error(_extractApiError(cfgData, cfgSave.status));
+                    state.autoFetchEnabled = !!cfgData.auto_fetch_enabled;
+                    state.autoFetchMinScore = Number(cfgData.auto_fetch_min_score || 85);
+                    _updateAutoFetchBadge();
+                }
+                const r = await fetch('/api/discovery/auto-fetch/run', { method: 'POST' });
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok) throw new Error(_extractApiError(data, r.status));
+                if (statusEl) statusEl.textContent = '⚡ Auto-hent sat i baggrundskø (0 AI-kald)...';
+                if (typeof pollBookJobs === 'function') pollBookJobs(true);
+                _pollUntilDiscoveryDone(data.job && data.job.id);
+            } catch (err) {
+                if (statusEl) statusEl.textContent = `Fejl: ${err.message}`;
+            } finally {
+                afRunNowBtn.disabled = false;
+            }
+        });
+
+        const afClearBtn = document.getElementById('disc-autofetch-clear-btn');
+        if (afClearBtn) afClearBtn.addEventListener('click', async () => {
+            const statusEl = document.getElementById('disc-config-status');
+            afClearBtn.disabled = true;
+            try {
+                const r = await fetch('/api/discovery/auto-fetch/history', { method: 'DELETE' });
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok) throw new Error(_extractApiError(data, r.status));
+                if (statusEl) statusEl.textContent = `Nulstillede ${Number(data.cleared || 0)} ikke-fundne/fejlede forsøg.`;
+                await loadAutoFetchHistory();
+            } catch (err) {
+                if (statusEl) statusEl.textContent = `Fejl: ${err.message}`;
+            } finally {
+                afClearBtn.disabled = false;
+            }
+        });
+
+        const afHistDetails = document.getElementById('disc-autofetch-history-details');
+        if (afHistDetails) afHistDetails.addEventListener('toggle', () => {
+            if (afHistDetails.open) loadAutoFetchHistory();
         });
 
         const clearLlmBtn = document.getElementById('disc-clear-llm-key-btn');

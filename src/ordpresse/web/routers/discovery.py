@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 import httpx
 
 from ordpresse.db import Database
-from ordpresse.services.discovery.autofetch import run_auto_fetch_for_feed
+from ordpresse.services.discovery.autofetch import run_auto_fetch_across_feeds, run_auto_fetch_for_feed
 from ordpresse.services.discovery.enrichment import add_hardcover_want_to_read
 from ordpresse.services.discovery.hunts import run_book_hunt
 from ordpresse.services.discovery.llm_client import LLMRateLimitError, validate_llm_base_url
@@ -124,13 +124,75 @@ def api_patch_discovery_config(payload: DiscoveryConfigPatchPayload):
 @router.get("/auto-fetch/history")
 def api_get_auto_fetch_history(limit: int = Query(default=50, ge=1, le=200)):
     with Database() as db:
-        return {"items": list_auto_fetch_history(db, limit=limit)}
+        return {"items": list_auto_fetch_history(db, limit=limit, active_jobs=book_job_queue.list_jobs(limit=50))}
 
 
 @router.delete("/auto-fetch/history")
 def api_clear_auto_fetch_not_found():
     with Database() as db:
-        return {"cleared": clear_auto_fetch_not_found(db)}
+        return {"cleared": clear_auto_fetch_not_found(db, active_jobs=book_job_queue.list_jobs(limit=50))}
+
+
+@router.post("/auto-fetch/run")
+async def api_run_auto_fetch_manual(sync: bool = Query(default=False)):
+    """Run Auto-hent across selected feeds without making any LLM/AI calls."""
+    with Database() as db:
+        cfg = get_discovery_config(db, include_secrets=False)
+        if not cfg["auto_fetch_enabled"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Auto-hent er slået fra. Slå det til først for at køre manuelt.",
+            )
+        selected_feeds = list(cfg.get("auto_fetch_feeds") or [])
+        if not selected_feeds:
+            raise HTTPException(
+                status_code=400,
+                detail="Ingen feeds er valgt til Auto-hent.",
+            )
+        hunts = list_hunts(db) if "hunt" in selected_feeds else []
+
+    async def _run_all(run_db: Database, progress_cb=None) -> dict[str, Any]:
+        run_cfg = get_discovery_config(run_db, include_secrets=False)
+        targets: list[tuple[Literal["for_you", "tbr", "hunt"], Optional[int]]] = []
+        for f in ("for_you", "tbr"):
+            if f in selected_feeds:
+                targets.append((f, None))
+        if "hunt" in selected_feeds:
+            for h in hunts:
+                targets.append(("hunt", int(h["id"])))
+
+        af_summary = await run_auto_fetch_across_feeds(
+            run_db,
+            targets=targets,
+            search_fn=mirror_prober.search_books,
+            enqueue_fn=book_job_queue.enqueue_download,
+            cfg=run_cfg,
+            active_jobs=book_job_queue.list_jobs(limit=50),
+            progress_cb=progress_cb,
+        )
+        return {"status": "completed", "auto_fetch": af_summary}
+
+    if sync:
+        with Database() as db:
+            res = await _run_all(db)
+            return {"status": "done", "result": res}
+
+    async def _runner(job):
+        def _cb(pct: int, msg: str) -> None:
+            job.progress_pct = pct
+            job.stage = msg
+
+        with Database() as run_db:
+            res = await _run_all(run_db, progress_cb=_cb)
+        af = res.get("auto_fetch") or {}
+        if int(af.get("queued") or 0) > 0:
+            job.stage = f"Færdig — {af['queued']} sat i auto-hent (0 AI-kald)!"
+        else:
+            job.stage = f"Færdig — 0 nye hentet ({af.get('checked', 0)} tjekket, 0 AI-kald)."
+        return res
+
+    job = book_job_queue.enqueue_discovery("autofetch:manual", "Auto-hent fra Opdag", _runner)
+    return JSONResponse(status_code=202, content={"status": "queued", "job": job.to_dict()})
 
 
 # ---------------------------------------------------------------------
@@ -327,6 +389,7 @@ def api_get_discovery_feed(
             language=language,
             max_pages=max_pages,
             limit=limit,
+            active_jobs=book_job_queue.list_jobs(limit=50),
         )
         return {
             "feed": feed,
@@ -676,6 +739,7 @@ def api_get_hunt_feed(
         hunt = get_hunt(db, hunt_id)
         if hunt is None:
             raise HTTPException(status_code=404, detail="Bog-jagt blev ikke fundet.")
+        cfg = get_discovery_config(db, include_secrets=False)
         items = get_hunt_feed(
             db,
             hunt_id,
@@ -683,9 +747,12 @@ def api_get_hunt_feed(
             max_pages=max_pages,
             min_concept_score=min_concept_score,
             limit=limit,
+            active_jobs=book_job_queue.list_jobs(limit=50),
         )
         return {
             "hunt": hunt,
+            "auto_fetch_enabled": bool(cfg["auto_fetch_enabled"]),
+            "auto_fetch_min_score": cfg["auto_fetch_min_score"],
             "count": len(items),
             "items": items,
         }

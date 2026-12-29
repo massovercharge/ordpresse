@@ -353,6 +353,15 @@ class BookJobQueueService:
                 try:
                     if job.job_type == "download":
                         await self._run_download_job(job)
+                        try:
+                            from ordpresse.services.discovery.store import update_auto_fetch_by_job_id
+
+                            with Database() as af_db:
+                                update_auto_fetch_by_job_id(
+                                    af_db, job.id, status="downloaded", note="Gemt i arkivet"
+                                )
+                        except Exception:
+                            pass
                     elif job.job_type == "convert":
                         await self._run_convert_job(job)
                     elif job.job_type == "discovery":
@@ -375,6 +384,16 @@ class BookJobQueueService:
                     job.error = str(exc)
                     job.stage = f"Fejlede: {exc}"
                     job.finished_at = _now_iso()
+                    if job.job_type == "download":
+                        try:
+                            from ordpresse.services.discovery.store import update_auto_fetch_by_job_id
+
+                            with Database() as af_db:
+                                update_auto_fetch_by_job_id(
+                                    af_db, job.id, status="failed", note=str(exc)[:240]
+                                )
+                        except Exception:
+                            pass
             finally:
                 target_q.task_done()
 

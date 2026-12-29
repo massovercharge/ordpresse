@@ -2214,7 +2214,17 @@ def test_run_auto_fetch_respects_gates_dedup_cooldown_and_history_endpoints(tmp_
     assert res_again["checked"] == 0
     assert searched == []
 
-    # History endpoints: GET lists attempts, DELETE clears only not_found/error
+    # History endpoints: GET lists attempts, DELETE clears only not_found/error while keeping actively queued jobs
+    import ordpresse.web.routers.discovery as disc_router
+
+    monkeypatch.setattr(
+        disc_router.book_job_queue,
+        "list_jobs",
+        lambda limit=50: [
+            {"id": "job-1", "job_type": "download", "status": "running", "md5": "11111111111111111111111111111111"},
+            {"id": "job-2", "job_type": "download", "status": "queued", "md5": "22222222222222222222222222222222"},
+        ],
+    )
     client = TestClient(app)
     client.cookies.set("ordpresse_session", create_session_token(db))
     r_hist = client.get("/api/discovery/auto-fetch/history")
@@ -2366,5 +2376,331 @@ def test_archive_duplicate_guards_across_editions_formats_active_jobs_and_no_fal
     assert enqueued == ["Dune Messiah", "Mistborn 2"]
     assert res["queued"] == 2
     assert res["skipped_in_archive"] == 3
+
+
+def test_autofetch_review_fixes_series_roman_author_orphaned_jobs_offline_and_manual_run(tmp_path, monkeypatch):
+    """Regression tests for all adversarial review findings on Auto-hent."""
+    from ordpresse.services.discovery.autofetch import pick_best_search_match, run_auto_fetch_for_feed
+    from ordpresse.services.discovery.store import (
+        build_archive_index,
+        clear_auto_fetch_not_found,
+        find_archive_book_match,
+        get_recommendation_feed,
+        record_auto_fetch_attempt,
+        replace_or_upsert_recommendations,
+        titles_represent_same_work,
+    )
+
+    # 1. pick_best_search_match rejects Dune sequels, box sets, Roman numeral mismatches, and same-surname wrong author
+    dune = {"title": "Dune", "author": "Frank Herbert", "language": "en"}
+    bad_dune_results = [
+        {"md5": "1" * 32, "title": "Dune Messiah", "author": "Frank Herbert", "format": "epub", "language": "en", "source": "libgen"},
+        {"md5": "2" * 32, "title": "Dune 6-Book Box Set", "author": "Frank Herbert", "format": "epub", "language": "en", "source": "libgen"},
+        {"md5": "3" * 32, "title": "Children of Dune", "author": "Frank Herbert", "format": "epub", "language": "en", "source": "libgen"},
+    ]
+    assert pick_best_search_match(dune, bad_dune_results, allowed_formats=["epub"]) is None
+
+    found1 = {"title": "Foundation I", "author": "Isaac Asimov", "language": "en"}
+    found2 = [{"md5": "4" * 32, "title": "Foundation II", "author": "Isaac Asimov", "format": "epub", "language": "en", "source": "libgen"}]
+    assert pick_best_search_match(found1, found2, allowed_formats=["epub"]) is None
+
+    bs = {"title": "Mistborn", "author": "Brandon Sanderson", "language": "en"}
+    wrong_author = [{"md5": "5" * 32, "title": "Mistborn", "author": "John Sanderson", "format": "epub", "language": "en", "source": "libgen"}]
+    assert pick_best_search_match(bs, wrong_author, allowed_formats=["epub"]) is None
+
+    # 2. Subtitle series & Roman numerals & same-surname in archive matching
+    assert titles_represent_same_work("Star Wars: Thrawn", "Star Wars: Heir to the Empire") is False
+    assert titles_represent_same_work("Foundation I", "Foundation II") is False
+    assert titles_represent_same_work("Project Hail Mary: A Novel", "Project Hail Mary") is True
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    db.save_downloaded_book(
+        md5="f" * 32,
+        title="Star Wars: Thrawn",
+        author="Timothy Zahn",
+        filename="thrawn.epub",
+        size_bytes=1234,
+        format="epub",
+    )
+    db.save_downloaded_book(
+        md5="e" * 32,
+        title="Different OPF Title",
+        author="Some Translator",
+        filename="opf.epub",
+        size_bytes=1234,
+        format="epub",
+    )
+    arch_idx = build_archive_index(db)
+    assert find_archive_book_match(arch_idx, title="Star Wars: Heir to the Empire", author="Timothy Zahn") is None
+    assert find_archive_book_match(arch_idx, title="Star Wars: Thrawn", author="Timothy Zahn") is not None
+
+    # 3. Orphaned 'queued' row reconciles to 'failed' (not stuck forever) & OPF mismatch still resolves in_archive via af['md5']
+    c_orphan = upsert_book_candidate(db, {"title": "Orphaned Download", "author": "Orphan Author", "language": "en", "source": "cf"})
+    c_opf = upsert_book_candidate(db, {"title": "Original English Title", "author": "Orig Author", "language": "en", "source": "cf"})
+    c_offline = upsert_book_candidate(db, {"title": "Mirror Down Book", "author": "Down Author", "language": "en", "source": "cf"})
+    replace_or_upsert_recommendations(
+        db,
+        "for_you",
+        [
+            {"candidate_id": c_orphan["id"], "rerank_score": 95, "match_reason": "Match"},
+            {"candidate_id": c_opf["id"], "rerank_score": 94, "match_reason": "Match"},
+            {"candidate_id": c_offline["id"], "rerank_score": 93, "match_reason": "Match"},
+        ],
+    )
+    record_auto_fetch_attempt(
+        db,
+        candidate_id=c_orphan["id"],
+        normalized_key=c_orphan["normalized_key"],
+        feed_source="for_you",
+        score=95,
+        status="queued",
+        md5="9" * 32,
+        job_id="gone-job-1",
+    )
+    record_auto_fetch_attempt(
+        db,
+        candidate_id=c_opf["id"],
+        normalized_key=c_opf["normalized_key"],
+        feed_source="for_you",
+        score=94,
+        status="queued",
+        md5="e" * 32,
+        job_id="done-opf-job",
+    )
+
+    feed = {it["title"]: it for it in get_recommendation_feed(db, "for_you", active_jobs=[])}
+    assert feed["Orphaned Download"]["auto_fetch_status"] == "failed"
+    assert feed["Original English Title"]["in_archive"] is True
+    assert feed["Original English Title"]["auto_fetch_status"] == "downloaded"
+
+    # clear_auto_fetch_not_found clears orphaned 'queued' row too
+    cleared = clear_auto_fetch_not_found(db, active_jobs=[])
+    assert cleared == 1
+
+    # 4. Offline mirrors store status='error' (short cooldown), NOT 14-day 'not_found'
+    save_discovery_config(
+        db,
+        auto_fetch_enabled=True,
+        auto_fetch_min_score=85.0,
+        auto_fetch_max_per_run=1,
+        auto_fetch_feeds=["for_you"],
+        auto_fetch_format="epub",
+    )
+
+    async def offline_search(query, category="all_books", languages=None, formats=None):
+        return {"results": [], "source_status": {"libgen": "offline", "annas": "ddg"}}
+
+    res_off = asyncio.run(
+        run_auto_fetch_for_feed(
+            db,
+            feed_type="for_you",
+            search_fn=offline_search,
+            enqueue_fn=lambda **kw: {"id": "never"},
+            active_jobs=[],
+        )
+    )
+    assert res_off["not_found"] == 0
+    feed2 = {it["title"]: it for it in get_recommendation_feed(db, "for_you", active_jobs=[])}
+    assert feed2["Mirror Down Book"]["auto_fetch_status"] == "error"
+
+    # 5. Manual run endpoint (0 LLM calls) respects global max_per_run=1
+    import ordpresse.web.routers.discovery as disc_router
+
+    c_m1 = upsert_book_candidate(db, {"title": "Manual One", "author": "Author M", "language": "en", "source": "cf"})
+    c_m2 = upsert_book_candidate(db, {"title": "Manual Two", "author": "Author M", "language": "en", "source": "cf"})
+    replace_or_upsert_recommendations(
+        db,
+        "for_you",
+        [
+            {"candidate_id": c_m1["id"], "rerank_score": 99, "match_reason": "Match"},
+            {"candidate_id": c_m2["id"], "rerank_score": 98, "match_reason": "Match"},
+        ],
+    )
+    enq_titles: list[str] = []
+
+    async def ok_search(query, category="all_books", languages=None, formats=None):
+        t = "Manual One" if "Manual One" in query else "Manual Two"
+        m = "a" * 32 if t == "Manual One" else "b" * 32
+        return {"results": [{"md5": m, "title": t, "author": "Author M", "format": "epub", "language": "en", "source": "libgen"}], "source_status": {"libgen": "ok"}}
+
+    monkeypatch.setattr(disc_router.mirror_prober, "search_books", ok_search)
+    monkeypatch.setattr(disc_router.book_job_queue, "enqueue_download", lambda **kw: (enq_titles.append(kw["title"]), {"id": f"j-{len(enq_titles)}"})[1])
+    monkeypatch.setattr(disc_router.book_job_queue, "list_jobs", lambda limit=50: [])
+
+    client = TestClient(app)
+    client.cookies.set("ordpresse_session", create_session_token(db))
+    r_run = client.post("/api/discovery/auto-fetch/run?sync=true")
+    assert r_run.status_code == 200
+    assert r_run.json()["result"]["auto_fetch"]["queued"] == 1
+    assert enq_titles == ["Manual One"]
+
+
+def test_autofetch_round2_history_reconciliation_year_subtitle_author_and_global_caps(tmp_path, monkeypatch):
+    """Round 2 adversarial fixes: history reconciliation, year subtitles, 1984 ordinal, strict 3-token author, cross-candidate downloaded dedup, and global check cap."""
+    from ordpresse.services.discovery.autofetch import run_auto_fetch_across_feeds, run_auto_fetch_for_feed
+    from ordpresse.services.discovery.store import (
+        _author_tokens_match,
+        _extract_title_ordinals,
+        create_hunt,
+        list_auto_fetch_history,
+        record_auto_fetch_attempt,
+        replace_or_upsert_recommendations,
+        titles_represent_same_work,
+        upsert_hunt_match,
+    )
+
+    # 1. Year subtitles & '1984' ordinal preservation
+    assert titles_represent_same_work("The Martian", "The Martian - 2014") is True
+    assert titles_represent_same_work("Project Hail Mary", "Project Hail Mary: 1st Edition") is True
+    assert _extract_title_ordinals("1984") == [1984]
+    assert _extract_title_ordinals("Animal Farm 1945") == []
+
+    # 2. Strict 3-token author matching prevents wrong surname even with 2 shared given names
+    assert _author_tokens_match("John Robert Smith", "John Robert Jones") is False
+    assert _author_tokens_match("Weir, Andy", "Andy Weir") is True
+    assert _author_tokens_match("A. Weir", "Andy Weir") is True
+
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    save_discovery_config(
+        db,
+        auto_fetch_enabled=True,
+        auto_fetch_min_score=85.0,
+        auto_fetch_max_per_run=1,
+        auto_fetch_feeds=["for_you", "hunt"],
+        auto_fetch_format="epub",
+    )
+
+    # 3. list_auto_fetch_history reconciles queued -> downloaded (via md5) and queued -> failed (orphan)
+    db.save_downloaded_book(
+        md5="1" * 32,
+        title="Archived Under OPF",
+        author="OPF Author",
+        filename="opf.epub",
+        size_bytes=1234,
+        format="epub",
+    )
+    c_done = upsert_book_candidate(db, {"title": "Fetched Earlier", "author": "Author Done", "language": "en", "source": "cf"})
+    c_gone = upsert_book_candidate(db, {"title": "Gone Job", "author": "Author Gone", "language": "en", "source": "cf"})
+    record_auto_fetch_attempt(db, candidate_id=c_done["id"], normalized_key=c_done["normalized_key"], feed_source="for_you", score=95, status="queued", md5="1" * 32, job_id="j-done")
+    record_auto_fetch_attempt(db, candidate_id=c_gone["id"], normalized_key=c_gone["normalized_key"], feed_source="for_you", score=94, status="queued", md5="2" * 32, job_id="j-gone")
+
+    hist = {it["title"]: it for it in list_auto_fetch_history(db, active_jobs=[])}
+    assert hist["Fetched Earlier"]["status"] == "downloaded"
+    assert hist["Gone Job"]["status"] == "failed"
+
+    # 4. Cross-candidate downloaded dedup (same normalized_key, different candidate_id, file deleted from archive)
+    c_dup_a = upsert_book_candidate(db, {"goodreads_id": "1001", "title": "Deleted After Fetch", "author": "Dedup Author", "language": "en", "source": "cf"})
+    c_dup_b = upsert_book_candidate(db, {"goodreads_id": "1002", "title": "Deleted After Fetch", "author": "Dedup Author", "language": "en", "source": "hunt"})
+    if c_dup_a["id"] == c_dup_b["id"]:
+        # Force a distinct candidate row with the same normalized_key to simulate legacy duplicate rows
+        with db._write_lock, db.cache_conn:
+            cur = db.cache_conn.execute(
+                "INSERT INTO book_candidates (goodreads_id, normalized_key, title, author, language, source) VALUES (?, ?, ?, ?, ?, ?)",
+                ("1002", c_dup_a["normalized_key"], "Deleted After Fetch", "Dedup Author", "en", "hunt"),
+            )
+            c_dup_b = {"id": int(cur.lastrowid), "normalized_key": c_dup_a["normalized_key"]}
+    assert c_dup_a["id"] != c_dup_b["id"]
+    record_auto_fetch_attempt(db, candidate_id=c_dup_a["id"], normalized_key=c_dup_a["normalized_key"], feed_source="for_you", score=96, status="downloaded", md5="3" * 32, job_id="j-old")
+    hunt = create_hunt(db, name="Dup Hunt", description="Test", languages=["en"])
+    upsert_hunt_match(db, hunt_id=hunt["id"], candidate_id=c_dup_b["id"], concept_score=95, taste_score=95, reasoning="ok", evidence_summary="ok", taste_match_reason="ok")
+
+    searched: list[str] = []
+
+    async def miss_search(query, category="all_books", languages=None, formats=None):
+        searched.append(query)
+        return {"results": [], "source_status": {"libgen": "ok"}}
+
+    res_dup = asyncio.run(
+        run_auto_fetch_for_feed(db, feed_type="hunt", hunt_id=hunt["id"], search_fn=miss_search, enqueue_fn=lambda **kw: {"id": "never"}, active_jobs=[])
+    )
+    assert res_dup["checked"] == 0
+    assert searched == []
+
+    # 5. Global max_checks cap across multiple feeds/hunts (max_per_run=1 -> max_checks=8)
+    for i in range(12):
+        c = upsert_book_candidate(db, {"title": f"Rare Miss {i}", "author": f"Author {i}", "language": "en", "source": "cf"})
+        replace_or_upsert_recommendations(db, "for_you", [{"candidate_id": c["id"], "rerank_score": 90 + (i % 5), "match_reason": "Match"}], replace=False)
+
+    res_cap = asyncio.run(
+        run_auto_fetch_across_feeds(
+            db,
+            targets=[("for_you", None), ("hunt", hunt["id"])],
+            search_fn=miss_search,
+            enqueue_fn=lambda **kw: {"id": "never"},
+            active_jobs=[],
+        )
+    )
+    assert res_cap["checked"] == 8
+
+
+def test_autofetch_round3_paren_volumes_and_cross_feed_active_jobs(tmp_path, monkeypatch):
+    """Round 3 adversarial fixes: parenthetical volume guards and cross-feed active_jobs propagation."""
+    from ordpresse.services.discovery.autofetch import pick_best_search_match, run_auto_fetch_across_feeds
+    from ordpresse.services.discovery.store import (
+        create_hunt,
+        replace_or_upsert_recommendations,
+        titles_represent_same_work,
+        upsert_hunt_match,
+    )
+
+    # 1. Parenthetical volume/part markers prevent false matches; edition/year parentheticals still match
+    assert titles_represent_same_work("Mistborn", "Mistborn (Book 2)") is False
+    assert titles_represent_same_work("Dune", "Dune (Vol. 2)") is False
+    assert titles_represent_same_work("Foundation", "Foundation (Part II)") is False
+    assert titles_represent_same_work("Project Hail Mary", "Project Hail Mary (1st Edition)") is True
+    assert titles_represent_same_work("The Martian", "The Martian (2014)") is True
+
+    cand_mist = {"title": "Mistborn", "author": "Brandon Sanderson", "language": "en"}
+    vol2 = [{"md5": "7" * 32, "title": "Mistborn (Book 2)", "author": "Brandon Sanderson", "format": "epub", "language": "en", "source": "libgen"}]
+    assert pick_best_search_match(cand_mist, vol2, allowed_formats=["epub"]) is None
+
+    # 2. Cross-feed active_jobs propagation prevents re-searching/double-enqueueing same work in Feed 2
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    save_discovery_config(
+        db,
+        auto_fetch_enabled=True,
+        auto_fetch_min_score=85.0,
+        auto_fetch_max_per_run=3,
+        auto_fetch_feeds=["for_you", "hunt"],
+        auto_fetch_format="epub",
+    )
+    c1 = upsert_book_candidate(db, {"goodreads_id": "2001", "title": "Shared Hit", "author": "Shared Author", "language": "en", "source": "cf"})
+    with db._write_lock, db.cache_conn:
+        cur = db.cache_conn.execute(
+            "INSERT INTO book_candidates (goodreads_id, normalized_key, title, author, language, source) VALUES (?, ?, ?, ?, ?, ?)",
+            ("2002", c1["normalized_key"], "Shared Hit", "Shared Author", "en", "hunt"),
+        )
+        c2_id = int(cur.lastrowid)
+
+    replace_or_upsert_recommendations(db, "for_you", [{"candidate_id": c1["id"], "rerank_score": 96, "match_reason": "Match"}])
+    hunt = create_hunt(db, name="Shared Hunt", description="Test", languages=["en"])
+    upsert_hunt_match(db, hunt_id=hunt["id"], candidate_id=c2_id, concept_score=95, taste_score=95, reasoning="ok", evidence_summary="ok", taste_match_reason="ok")
+
+    searched: list[str] = []
+    enqueued: list[str] = []
+
+    async def ok_search(query, category="all_books", languages=None, formats=None):
+        searched.append(query)
+        return {"results": [{"md5": "8" * 32, "title": "Shared Hit", "author": "Shared Author", "format": "epub", "language": "en", "source": "libgen"}], "source_status": {"libgen": "ok"}}
+
+    def ok_enqueue(md5, title="", author="", target_format="epub"):
+        enqueued.append(title)
+        return {"id": f"job-{len(enqueued)}"}
+
+    res = asyncio.run(
+        run_auto_fetch_across_feeds(
+            db,
+            targets=[("for_you", None), ("hunt", hunt["id"])],
+            search_fn=ok_search,
+            enqueue_fn=ok_enqueue,
+            active_jobs=[],
+        )
+    )
+    assert len(searched) == 1
+    assert enqueued == ["Shared Hit"]
+    assert res["queued"] == 1
+
+
+
 
 

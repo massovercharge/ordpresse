@@ -99,6 +99,9 @@ def test_index_page_contains_five_domains_and_subtabs(auth_client):
     assert 'id="disc-autofetch-enabled"' in html
     assert 'id="disc-autofetch-min-score"' in html
     assert 'id="discovery-autofetch-badge"' in html
+    assert 'id="disc-autofetch-run-now-btn"' in html
+    assert 'id="disc-autofetch-history-list"' in html
+    assert 'id="disc-autofetch-clear-btn"' in html
     assert "toggleArchiveDrawer('upload')" in html
     assert "toggleArchiveDrawer('opds')" in html
     upload_btn_match = re.search(r'<button[^>]*id="btn-toggle-archive-upload"[^>]*>', html)

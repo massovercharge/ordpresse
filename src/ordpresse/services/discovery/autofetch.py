@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
 import logging
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from ordpresse.db import Database
-from ordpresse.services.discovery.enrichment import _author_match_score, _title_similarity
 from ordpresse.services.discovery.store import (
     _archive_title_norm,
+    _author_tokens_match,
+    _is_job_actively_queued,
+    _split_title_subtitle,
     build_archive_index,
     find_archive_book_match,
     get_auto_fetch_map,
@@ -19,11 +23,16 @@ from ordpresse.services.discovery.store import (
     get_recommendation_feed,
     normalize_lang_code,
     record_auto_fetch_attempt,
+    titles_represent_same_work,
 )
 
 logger = logging.getLogger(__name__)
 
+# Process-wide lock preventing concurrent auto-fetch runs from exceeding max_per_run or double-queueing
+auto_fetch_lock = asyncio.Lock()
+
 AUTO_FETCH_RETRY_COOLDOWN_DAYS = 14
+AUTO_FETCH_ERROR_COOLDOWN_HOURS = 1
 _METADATA_ONLY_HUNT_REASON = "Metadata-match (tilføj LLM-nøgle for smagsscoring)"
 _SOURCE_PRIORITY = {
     "libgen": 0,
@@ -34,12 +43,29 @@ _SOURCE_PRIORITY = {
 }
 _SUMMARY_NOISE_PATTERNS = (
     "summary of",
+    "summary:",
     "study guide",
     "workbook",
     "reading guide",
     "book summary",
     "companion to",
     "analysis of",
+    "key takeaways",
+    "trivia",
+    "quiz",
+    "coloring book",
+    "abridged",
+    "box set",
+    "boxed set",
+    "boxset",
+    "omnibus",
+    "trilogy",
+    "complete series",
+    "complete collection",
+    "anthology",
+    "2-in-1",
+    "3-in-1",
+    "books 1-",
 )
 
 
@@ -49,7 +75,12 @@ def _allowed_formats_for_cfg(fmt_setting: str) -> list[str]:
     return ["epub"]
 
 
-def _is_within_cooldown(attempted_at: str, *, cooldown_days: int = AUTO_FETCH_RETRY_COOLDOWN_DAYS) -> bool:
+def _is_within_cooldown(
+    attempted_at: str,
+    *,
+    cooldown_days: int = 0,
+    cooldown_hours: int = 0,
+) -> bool:
     raw = str(attempted_at or "").strip()
     if not raw:
         return False
@@ -57,7 +88,8 @@ def _is_within_cooldown(attempted_at: str, *, cooldown_days: int = AUTO_FETCH_RE
         dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - dt) < timedelta(days=cooldown_days)
+        delta = timedelta(days=cooldown_days, hours=cooldown_hours)
+        return (datetime.now(timezone.utc) - dt) < delta
     except ValueError:
         return False
 
@@ -66,6 +98,27 @@ def _is_metadata_only_item(item: dict[str, Any], feed_type: str) -> bool:
     if feed_type == "hunt":
         return str(item.get("taste_match_reason") or "").strip() == _METADATA_ONLY_HUNT_REASON
     return str(item.get("match_reason") or "").strip().startswith("Metadata-forslag")
+
+
+def _build_clean_search_query(title: str, author: str) -> str:
+    """Strip parentheticals and very long subtitles so shadow-library search gets hits."""
+    main, sub = _split_title_subtitle(title)
+    if main and len(sub) > 55:
+        clean_title = main
+    elif main and sub:
+        clean_title = f"{main} {sub}".strip()
+    else:
+        clean_title = main or str(title or "").strip()
+    return f"{clean_title} {str(author or '').strip()}".strip()
+
+
+def _all_sources_unavailable(search_res: Optional[dict[str, Any]], raw_results: list[dict[str, Any]]) -> bool:
+    if raw_results or not isinstance(search_res, dict):
+        return False
+    source_status = search_res.get("source_status")
+    if not isinstance(source_status, dict) or not source_status:
+        return False
+    return not any(str(v or "").strip().lower() == "ok" for v in source_status.values())
 
 
 def pick_best_search_match(
@@ -83,6 +136,7 @@ def pick_best_search_match(
     if not cand_title or not allowed:
         return None
 
+    cand_core = _archive_title_norm(cand_title)
     best_rank: Optional[tuple[int, float, int]] = None
     best_item: Optional[dict[str, Any]] = None
 
@@ -109,18 +163,18 @@ def pick_best_search_match(
         if cand_lang and res_lang and res_lang != cand_lang:
             continue
 
-        title_sim = _title_similarity(cand_title, res_title)
+        if not titles_represent_same_work(cand_title, res_title, min_ratio=0.88):
+            continue
+
         if cand_author:
-            author_sim = _author_match_score(cand_author, res_author) if res_author else 0.0
-            if title_sim < 0.78 or author_sim < 0.65:
-                continue
-        else:
-            author_sim = 0.0
-            if title_sim < 0.90:
+            if not res_author or not _author_tokens_match(cand_author, res_author):
                 continue
 
+        res_core = _archive_title_norm(res_title)
+        title_sim = 1.0 if (cand_core and cand_core == res_core) else SequenceMatcher(None, cand_core, res_core).ratio()
+        author_sim = 1.0 if cand_author else 0.0
         fmt_rank = 0 if fmt == "epub" else 1
-        combined_sim = (title_sim * 0.6 + author_sim * 0.4) if cand_author else title_sim
+        combined_sim = (title_sim * 0.7 + author_sim * 0.3) if cand_author else title_sim
         src_rank = _SOURCE_PRIORITY.get(str(res.get("source") or "").strip().lower(), 9)
         rank = (fmt_rank, -combined_sim, src_rank)
         if best_rank is None or rank < best_rank:
@@ -135,18 +189,19 @@ def pick_best_search_match(
     return best_item
 
 
-async def run_auto_fetch_for_feed(
+async def _run_auto_fetch_unlocked(
     db: Database,
     *,
     feed_type: Literal["for_you", "tbr", "hunt"],
-    hunt_id: Optional[int] = None,
+    hunt_id: Optional[int],
     search_fn: Callable[..., Awaitable[dict[str, Any]]],
     enqueue_fn: Callable[..., Any],
-    cfg: Optional[dict[str, Any]] = None,
-    active_jobs: Optional[list[dict[str, Any]]] = None,
-    progress_cb: Optional[Callable[[int, str], None]] = None,
+    cfg: Optional[dict[str, Any]],
+    active_jobs: Optional[list[dict[str, Any]]],
+    max_per_run_override: Optional[int],
+    max_checks_override: Optional[int],
+    progress_cb: Optional[Callable[[int, str], None]],
 ) -> dict[str, Any]:
-    """Search shadow libraries for high-scoring Opdag/Hunt items and enqueue strict matches."""
     eff_cfg = cfg or get_discovery_config(db, include_secrets=False)
     enabled = bool(eff_cfg.get("auto_fetch_enabled"))
     allowed_feeds = set(eff_cfg.get("auto_fetch_feeds") or [])
@@ -163,9 +218,35 @@ async def run_auto_fetch_for_feed(
         }
 
     min_score = float(eff_cfg.get("auto_fetch_min_score", 85.0))
-    max_per_run = max(1, int(eff_cfg.get("auto_fetch_max_per_run", 2)))
+    if max_per_run_override is not None:
+        max_per_run = max(0, int(max_per_run_override))
+    else:
+        max_per_run = max(1, int(eff_cfg.get("auto_fetch_max_per_run", 2)))
+    if max_per_run == 0:
+        return {
+            "enabled": True,
+            "feed_type": feed_type,
+            "checked": 0,
+            "queued": 0,
+            "not_found": 0,
+            "skipped_in_archive": 0,
+            "jobs": [],
+            "items": [],
+        }
+
     allowed_formats = _allowed_formats_for_cfg(str(eff_cfg.get("auto_fetch_format") or "epub"))
-    max_checks = max(max_per_run * 3, 6)
+    max_checks = max(0, int(max_checks_override)) if max_checks_override is not None else max(max_per_run * 3, 6)
+    if max_checks == 0:
+        return {
+            "enabled": True,
+            "feed_type": feed_type,
+            "checked": 0,
+            "queued": 0,
+            "not_found": 0,
+            "skipped_in_archive": 0,
+            "jobs": [],
+            "items": [],
+        }
 
     if feed_type == "hunt":
         if hunt_id is None:
@@ -179,20 +260,26 @@ async def run_auto_fetch_for_feed(
                 "jobs": [],
                 "items": [],
             }
-        feed_items = get_hunt_feed(db, hunt_id, min_concept_score=60.0, limit=60)
+        feed_items = get_hunt_feed(db, hunt_id, min_concept_score=60.0, limit=60, active_jobs=active_jobs)
     else:
-        feed_items = get_recommendation_feed(db, feed_type, limit=60)
+        feed_items = get_recommendation_feed(db, feed_type, limit=60, active_jobs=active_jobs)
 
     attempts = get_auto_fetch_map(db)
     queued_norm_keys = get_queued_auto_fetch_norm_keys(db)
     archive_index = build_archive_index(db, active_jobs=active_jobs)
+    downloaded_only_index = build_archive_index(db)
 
     eligible: list[tuple[float, dict[str, Any]]] = []
     skipped_in_archive = 0
     for item in feed_items:
         cid = int(item["id"])
+        prev = attempts.get(cid)
+        prev_md5 = str(prev.get("md5") or "") if prev else ""
         if item.get("in_archive") or find_archive_book_match(
-            archive_index, title=str(item.get("title") or ""), author=str(item.get("author") or "")
+            archive_index,
+            md5=prev_md5,
+            title=str(item.get("title") or ""),
+            author=str(item.get("author") or ""),
         ) is not None:
             skipped_in_archive += 1
             continue
@@ -206,14 +293,42 @@ async def run_auto_fetch_for_feed(
         if score < min_score:
             continue
         nk = str(item.get("normalized_key") or "").strip()
-        prev = attempts.get(cid)
         if prev:
             prev_status = str(prev.get("status") or "")
+            if prev_status == "downloaded":
+                skipped_in_archive += 1
+                continue
             if prev_status == "queued":
-                continue
-            if prev_status in ("not_found", "error") and _is_within_cooldown(prev.get("attempted_at", "")):
-                continue
+                in_downloaded = (
+                    find_archive_book_match(
+                        downloaded_only_index,
+                        md5=prev_md5,
+                        title=str(item.get("title") or ""),
+                        author=str(item.get("author") or ""),
+                    )
+                    is not None
+                )
+                if in_downloaded:
+                    skipped_in_archive += 1
+                    continue
+                if _is_job_actively_queued(prev, active_jobs):
+                    continue
+                # Orphaned 'queued' row (not in archive & not in active_jobs) -> 1h cooldown before retry
+                if _is_within_cooldown(prev.get("attempted_at", ""), cooldown_hours=AUTO_FETCH_ERROR_COOLDOWN_HOURS):
+                    continue
+            elif prev_status == "not_found":
+                if _is_within_cooldown(prev.get("attempted_at", ""), cooldown_days=AUTO_FETCH_RETRY_COOLDOWN_DAYS):
+                    continue
+            elif prev_status in ("error", "failed"):
+                if _is_within_cooldown(prev.get("attempted_at", ""), cooldown_hours=AUTO_FETCH_ERROR_COOLDOWN_HOURS):
+                    continue
         if nk and nk in queued_norm_keys:
+            # Skip only if the row still corresponds to an active job or archived book
+            matching_prev = next((a for a in attempts.values() if a.get("normalized_key") == nk and a.get("status") == "queued"), None)
+            if matching_prev and _is_job_actively_queued(matching_prev, active_jobs):
+                continue
+        if nk and any(a.get("normalized_key") == nk and a.get("status") == "downloaded" for a in attempts.values()):
+            skipped_in_archive += 1
             continue
         eligible.append((score, item))
 
@@ -232,7 +347,7 @@ async def run_auto_fetch_for_feed(
         author = str(cand.get("author") or "").strip()
         nk = str(cand.get("normalized_key") or "").strip()
         lang = normalize_lang_code(str(cand.get("language") or ""))
-        query = f"{title} {author}".strip()
+        query = _build_clean_search_query(title, author)
         if not query:
             continue
 
@@ -248,6 +363,15 @@ async def run_auto_fetch_for_feed(
                 formats=allowed_formats,
             )
             raw_results = list((search_res or {}).get("results") or [])
+            # One fallback search without language filter if mirrors answered ok with 0 hits
+            if lang and not raw_results and not _all_sources_unavailable(search_res, raw_results):
+                search_res = await search_fn(
+                    query=query,
+                    category="all_books",
+                    languages=None,
+                    formats=allowed_formats,
+                )
+                raw_results = list((search_res or {}).get("results") or [])
         except Exception as exc:
             logger.warning("Auto-fetch search failed for '%s': %s", query, exc)
             record_auto_fetch_attempt(
@@ -260,6 +384,19 @@ async def run_auto_fetch_for_feed(
                 note=str(exc)[:240],
             )
             outcomes.append({"candidate_id": cid, "title": title, "status": "error", "error": str(exc)[:240]})
+            continue
+
+        if _all_sources_unavailable(search_res, raw_results):
+            record_auto_fetch_attempt(
+                db,
+                candidate_id=cid,
+                normalized_key=nk,
+                feed_source=feed_source,
+                score=score,
+                status="error",
+                note="Spejle midlertidigt utilgængelige — prøver igen senere",
+            )
+            outcomes.append({"candidate_id": cid, "title": title, "status": "error", "error": "mirrors_unavailable"})
             continue
 
         match = pick_best_search_match(cand, raw_results, allowed_formats=allowed_formats)
@@ -372,3 +509,121 @@ async def run_auto_fetch_for_feed(
         "jobs": jobs,
         "items": outcomes,
     }
+
+
+async def run_auto_fetch_for_feed(
+    db: Database,
+    *,
+    feed_type: Literal["for_you", "tbr", "hunt"],
+    hunt_id: Optional[int] = None,
+    search_fn: Callable[..., Awaitable[dict[str, Any]]],
+    enqueue_fn: Callable[..., Any],
+    cfg: Optional[dict[str, Any]] = None,
+    active_jobs: Optional[list[dict[str, Any]]] = None,
+    max_per_run_override: Optional[int] = None,
+    max_checks_override: Optional[int] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> dict[str, Any]:
+    """Process-locked wrapper around _run_auto_fetch_unlocked."""
+    async with auto_fetch_lock:
+        return await _run_auto_fetch_unlocked(
+            db,
+            feed_type=feed_type,
+            hunt_id=hunt_id,
+            search_fn=search_fn,
+            enqueue_fn=enqueue_fn,
+            cfg=cfg,
+            active_jobs=active_jobs,
+            max_per_run_override=max_per_run_override,
+            max_checks_override=max_checks_override,
+            progress_cb=progress_cb,
+        )
+
+
+async def run_auto_fetch_across_feeds(
+    db: Database,
+    *,
+    targets: list[tuple[Literal["for_you", "tbr", "hunt"], Optional[int]]],
+    search_fn: Callable[..., Awaitable[dict[str, Any]]],
+    enqueue_fn: Callable[..., Any],
+    cfg: Optional[dict[str, Any]] = None,
+    active_jobs: Optional[list[dict[str, Any]]] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> dict[str, Any]:
+    """Atomically run Auto-hent across multiple feeds/hunts under one lock and global caps."""
+    async with auto_fetch_lock:
+        eff_cfg = cfg or get_discovery_config(db, include_secrets=False)
+        max_per_run = max(1, int(eff_cfg.get("auto_fetch_max_per_run", 2)))
+        remaining_queued = max_per_run
+        remaining_checks = max(max_per_run * 4, 8)
+        total_checked = 0
+        total_queued = 0
+        total_not_found = 0
+        total_skipped = 0
+        per_feed: list[dict[str, Any]] = []
+
+        effective_active_jobs: Optional[list[dict[str, Any]]] = (
+            list(active_jobs) if active_jobs is not None else None
+        )
+        for feed_kind, hid in targets:
+            if remaining_queued <= 0 or remaining_checks <= 0:
+                break
+            af = await _run_auto_fetch_unlocked(
+                db,
+                feed_type=feed_kind,
+                hunt_id=hid,
+                search_fn=search_fn,
+                enqueue_fn=enqueue_fn,
+                cfg=eff_cfg,
+                active_jobs=effective_active_jobs,
+                max_per_run_override=remaining_queued,
+                max_checks_override=remaining_checks,
+                progress_cb=progress_cb,
+            )
+            if effective_active_jobs is not None:
+                seen_job_ids = {str(j.get("id") or "") for j in effective_active_jobs if isinstance(j, dict) and j.get("id")}
+                for j in af.get("jobs") or []:
+                    if isinstance(j, dict):
+                        jid = str(j.get("id") or "")
+                        entry = dict(j)
+                        entry.setdefault("job_type", "download")
+                        entry.setdefault("status", "queued")
+                        if not jid or jid not in seen_job_ids:
+                            effective_active_jobs.append(entry)
+                            if jid:
+                                seen_job_ids.add(jid)
+                for it in af.get("items") or []:
+                    if isinstance(it, dict) and it.get("status") == "queued":
+                        jid = str(it.get("job_id") or "")
+                        if not jid or jid not in seen_job_ids:
+                            effective_active_jobs.append(
+                                {
+                                    "id": jid,
+                                    "job_type": "download",
+                                    "status": "queued",
+                                    "md5": str(it.get("md5") or "").strip().lower(),
+                                    "title": str(it.get("title") or ""),
+                                    "author": str(it.get("author") or ""),
+                                    "target_format": str(it.get("format") or "epub"),
+                                }
+                            )
+                            if jid:
+                                seen_job_ids.add(jid)
+            checked_i = int(af.get("checked") or 0)
+            queued_i = int(af.get("queued") or 0)
+            total_checked += checked_i
+            total_queued += queued_i
+            total_not_found += int(af.get("not_found") or 0)
+            total_skipped += int(af.get("skipped_in_archive") or 0)
+            remaining_queued = max(0, remaining_queued - queued_i)
+            remaining_checks = max(0, remaining_checks - checked_i)
+            per_feed.append(af)
+
+        return {
+            "enabled": True,
+            "checked": total_checked,
+            "queued": total_queued,
+            "not_found": total_not_found,
+            "skipped_in_archive": total_skipped,
+            "feeds": per_feed,
+        }
