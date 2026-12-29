@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
+import urllib.parse
 from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 import zipfile
 
@@ -37,11 +38,11 @@ from ordpresse.sources.nordic_1800s import get_nordic_1800s_entry
 
 logger = logging.getLogger("ordpresse.laundry")
 
-MAX_RAW_EPUB_BYTES = 50 * 1024 * 1024
+MAX_RAW_EPUB_BYTES = 100 * 1024 * 1024
 MAX_ZIP_ENTRIES = 2000
 MAX_TEXT_ENTRY_BYTES = 15 * 1024 * 1024
 MAX_IMAGE_ENTRY_BYTES = 25 * 1024 * 1024
-MAX_TOTAL_UNCOMPRESSED_BYTES = 150 * 1024 * 1024
+MAX_TOTAL_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
 MAX_IMAGE_PIXELS = 25_000_000
 
 _DETECTOR: Any = None
@@ -196,13 +197,7 @@ class DefaultHistoricalDictionaryService:
     def __init__(self, db: Optional[Database] = None):
         self._db = db
 
-    @property
-    def db(self) -> Database:
-        if self._db is None:
-            self._db = Database()
-        return self._db
-
-    def lookup_historical_only(self, word: str) -> Optional[dict]:
+    def lookup_historical_only(self, word: str, db: Optional[Database] = None) -> Optional[dict]:
         w_lower = word.lower().strip()
         # 1. Nordic 1800s opslag (højeste historiske prioritet)
         try:
@@ -220,9 +215,14 @@ class DefaultHistoricalDictionaryService:
         except Exception as e:
             logger.debug(f"Nordic 1800s lookup error for {word}: {e}")
 
-        # 2. Opslag i definitionscache
+        # 2. Opslag i definitionscache (brug lånt db eller åbn/luk kortlivet lokal forbindelse)
+        active_db = db if db is not None else self._db
         try:
-            cached = self.db.get_cached_definition(w_lower)
+            if active_db is not None:
+                cached = active_db.get_cached_definition(w_lower)
+            else:
+                with Database() as local_db:
+                    cached = local_db.get_cached_definition(w_lower)
             if cached:
                 if cached.get("senses"):
                     def_text = "; ".join(
@@ -328,7 +328,7 @@ class EpubLaundryService:
     ) -> LaundryResult:
         t0 = time.monotonic()
         if len(raw_bytes) > MAX_RAW_EPUB_BYTES:
-            raise ValueError("EPUB-filen overstiger den maksimale tilladte størrelse (50 MB).")
+            raise ValueError("EPUB-filen overstiger den maksimale tilladte størrelse (100 MB).")
         orig_kb = max(1, len(raw_bytes) // 1024)
 
         from ordpresse.services.fxl_converter import is_fixed_layout_epub
@@ -372,6 +372,7 @@ class EpubLaundryService:
                 needs_toc_rebuild = (
                     opts.rebuild_missing_toc and self._check_if_toc_is_sparse(zin)
                 )
+                spine_order = self._extract_spine_order(zin) if needs_toc_rebuild else {}
 
                 seen_names: Set[str] = {"mimetype"}
                 total_uncompressed = 0
@@ -442,8 +443,16 @@ class EpubLaundryService:
 
                         zout.writestr(item.filename, data)
 
-            # 2b. Hvis TOC var tom/defekt og vi fandt kapitler, opdateres toc.ncx
+            # 2b. Hvis TOC var tom/defekt og vi fandt kapitler, sortér i OPF <spine>-rækkefølge og opdatér toc.ncx
             if needs_toc_rebuild and len(discovered_chapters) >= 2:
+                if spine_order:
+                    discovered_chapters = [
+                        ch
+                        for _idx, ch in sorted(
+                            enumerate(discovered_chapters),
+                            key=lambda pair: (spine_order.get(posixpath.normpath(pair[1][0]), 10**9), pair[0]),
+                        )
+                    ]
                 toc_rebuilt_count = self._inject_rebuilt_toc_ncx(
                     stage1_epub, discovered_chapters
                 )
@@ -752,12 +761,22 @@ class EpubLaundryService:
                         curr_p.append(anchor_span)
 
                     if last_char == "-":
-                        # Fjern bindestreg fra orddelt linjeskift
-                        # Find den sidste tekstnode i curr_p og strip det afsluttende bindestregstegn
+                        # Fjern kun én afsluttende bindestreg fra orddelt linjeskift
                         for descendant in reversed(list(curr_p.descendants)):
                             if type(descendant) is NavigableString and descendant.strip().endswith("-"):
-                                descendant.replace_with(NavigableString(str(descendant).rstrip().rstrip("-")))
+                                raw_s = str(descendant)
+                                rstripped = raw_s.rstrip()
+                                descendant.replace_with(NavigableString(rstripped[:-1]))
                                 break
+                        # Fjern ledende whitespace i next_p's første tekstnode så "hånd-" + "\n  værk" -> "håndværk"
+                        for descendant in list(next_p.descendants):
+                            if type(descendant) is NavigableString and not isinstance(descendant, IGNORED_STRING_TYPES):
+                                raw_next = str(descendant)
+                                stripped_next = raw_next.lstrip()
+                                if stripped_next != raw_next:
+                                    descendant.replace_with(NavigableString(stripped_next))
+                                if stripped_next:
+                                    break
                     else:
                         curr_p.append(" ")
 
@@ -859,6 +878,61 @@ class EpubLaundryService:
         # 4. Krøllede apostroffer
         text = re.sub(r"(?<=\w)'(?=\w|\s|$)", "’", text)
         return text, in_quote_state
+
+    def _extract_spine_order(self, zin: zipfile.ZipFile) -> Dict[str, int]:
+        """Returnér mapping {normaliseret_zip_sti: spine_indeks} fra OPF <manifest>/<spine>."""
+        info_by_name = {
+            i.filename: i
+            for i in zin.infolist()
+            if not i.is_dir() and _is_safe_zip_member(i.filename)
+        }
+        opf_name: Optional[str] = None
+        container_info = info_by_name.get("META-INF/container.xml")
+        if container_info is not None:
+            try:
+                cont_txt = _read_zip_member_bounded(
+                    zin, container_info, min(container_info.file_size or 256_000, 256_000)
+                ).decode("utf-8", errors="ignore")
+                m = re.search(r'full-path=["\']([^"\']+\.opf)["\']', cont_txt, re.IGNORECASE)
+                if m:
+                    cand = posixpath.normpath(m.group(1).strip())
+                    if cand in info_by_name:
+                        opf_name = cand
+            except Exception:
+                pass
+        if not opf_name:
+            opf_name = next((n for n in info_by_name if n.lower().endswith(".opf")), None)
+        if not opf_name:
+            return {}
+        try:
+            opf_info = info_by_name[opf_name]
+            opf_str = _decode_xml_bytes(
+                _read_zip_member_bounded(zin, opf_info, min(opf_info.file_size or 2_000_000, 2_000_000))
+            )
+            _assert_no_xml_entities(opf_str)
+            opf_soup = BeautifulSoup(opf_str, "lxml-xml")
+            opf_dir = posixpath.dirname(opf_name)
+            id_to_path: Dict[str, str] = {}
+            for item_el in opf_soup.find_all("item"):
+                item_id = str(item_el.get("id") or "").strip()
+                href = urllib.parse.unquote(str(item_el.get("href") or "").strip()).split("#", 1)[0]
+                if not item_id or not href:
+                    continue
+                resolved = (
+                    posixpath.normpath(posixpath.join(opf_dir, href))
+                    if opf_dir
+                    else posixpath.normpath(href)
+                )
+                id_to_path[item_id] = resolved
+            order: Dict[str, int] = {}
+            for idx, itemref in enumerate(opf_soup.find_all("itemref")):
+                idref = str(itemref.get("idref") or "").strip()
+                path = id_to_path.get(idref)
+                if path and path not in order:
+                    order[path] = idx
+            return order
+        except Exception:
+            return {}
 
     def _check_if_toc_is_sparse(self, zin: zipfile.ZipFile) -> bool:
         """Returnerer True hvis hverken toc.ncx eller EPUB 3 nav har mindst 2 punkter."""
@@ -1004,12 +1078,14 @@ class EpubLaundryService:
                             nav_map.clear()
                             for idx, (chap_file, anchor_id, title) in enumerate(chapters, start=1):
                                 rel_src = posixpath.relpath(chap_file, ncx_dir) if ncx_dir else chap_file
+                                encoded_src = urllib.parse.quote(rel_src, safe="/")
+                                encoded_anchor = urllib.parse.quote(anchor_id, safe=":-_.")
                                 nav_pt = ncx_soup.new_tag("navPoint", id=f"navPoint-{idx}", playOrder=str(idx))
                                 nav_lbl = ncx_soup.new_tag("navLabel")
                                 txt_tag = ncx_soup.new_tag("text")
                                 txt_tag.string = title
                                 nav_lbl.append(txt_tag)
-                                content_tag = ncx_soup.new_tag("content", src=f"{rel_src}#{anchor_id}")
+                                content_tag = ncx_soup.new_tag("content", src=f"{encoded_src}#{encoded_anchor}")
                                 nav_pt.append(nav_lbl)
                                 nav_pt.append(content_tag)
                                 nav_map.append(nav_pt)
@@ -1028,7 +1104,9 @@ class EpubLaundryService:
                     ]
                     for idx, (chap_file, anchor_id, title) in enumerate(chapters, start=1):
                         rel_src = posixpath.relpath(chap_file, ncx_dir) if ncx_dir else chap_file
-                        src_attr = xml_quoteattr(f"{rel_src}#{anchor_id}")
+                        encoded_src = urllib.parse.quote(rel_src, safe="/")
+                        encoded_anchor = urllib.parse.quote(anchor_id, safe=":-_.")
+                        src_attr = xml_quoteattr(f"{encoded_src}#{encoded_anchor}")
                         new_ncx_content.append(
                             f'  <navPoint id="navPoint-{idx}" playOrder="{idx}">'
                             f'<navLabel><text>{xml_escape(title)}</text></navLabel>'
@@ -1062,9 +1140,14 @@ class EpubLaundryService:
                     logger.warning(f"Billede {filename} overstiger pixel-grænsen ({orig_w}x{orig_h}), springes over.")
                     return img_bytes, False
 
-                if orig_w > max_w:
-                    ratio = max_w / float(orig_w)
-                    new_h = max(1, int(orig_h * ratio))
+                try:
+                    img = ImageOps.exif_transpose(img)
+                except Exception:
+                    pass
+
+                if img.width > max_w:
+                    ratio = max_w / float(img.width)
+                    new_h = max(1, int(img.height * ratio))
                     img = img.resize(
                         (max_w, new_h), Image.Resampling.LANCZOS
                     )
@@ -1122,6 +1205,17 @@ class EpubLaundryService:
             w for w, count in word_frequencies.items() if 1 <= count <= 3 and len(w) >= 6
         ]
         cache: Dict[str, dict] = {}
+        is_default_svc = (
+            isinstance(self.dictionary_service, DefaultHistoricalDictionaryService)
+            and self.dictionary_service._db is None
+        )
+        if is_default_svc:
+            with Database() as shared_db:
+                for word in candidates[:max_entries]:
+                    entry = self.dictionary_service.lookup_historical_only(word, db=shared_db)
+                    if entry:
+                        cache[word] = entry
+            return cache
         for word in candidates[:max_entries]:
             if hasattr(self.dictionary_service, "lookup_historical_only"):
                 entry = self.dictionary_service.lookup_historical_only(word)
@@ -1149,6 +1243,8 @@ class EpubLaundryService:
                 zout.writestr("mimetype", zin.read("mimetype"), compress_type=zipfile.ZIP_STORED)
 
             for item in zin.infolist():
+                if item.is_dir() or not _is_safe_zip_member(item.filename):
+                    continue
                 if item.filename in ("mimetype", "META-INF/ordpresse_lexcache.json"):
                     continue
                 zout.writestr(item.filename, zin.read(item.filename))

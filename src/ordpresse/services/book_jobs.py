@@ -7,6 +7,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import io
 import logging
 import os
 from pathlib import Path
@@ -331,6 +332,16 @@ class BookJobQueueService:
             job.finished_at = _now_iso()
             self._custom_runners.pop(job_id, None)
             self._jobs.pop(job_id, None)
+            if job.job_type == "download":
+                try:
+                    from ordpresse.services.discovery.store import update_auto_fetch_by_job_id
+
+                    with Database() as af_db:
+                        update_auto_fetch_by_job_id(
+                            af_db, job.id, status="failed", note="Annulleret af bruger"
+                        )
+                except Exception:
+                    pass
             return True
         if job.status in ("done", "failed"):
             self._custom_runners.pop(job_id, None)
@@ -474,7 +485,6 @@ class BookJobQueueService:
     async def _run_download_job(self, job: BookJob) -> None:
         from ordpresse.web.routers.books import extract_epub_cover_bytes, extract_epub_metadata
 
-        db = Database()
         books_dir = get_books_dir()
         books_root = books_dir.resolve()
         ext = job.target_format
@@ -488,7 +498,7 @@ class BookJobQueueService:
                 pct_end=50,
                 stage_prefix="Downloader EPUB",
             )
-            if not raw_bytes.startswith(b"PK\x03\x04"):
+            if not raw_bytes.startswith(b"PK\x03\x04") or not zipfile.is_zipfile(io.BytesIO(raw_bytes)):
                 raise ValueError("Downloadet fil er ikke en gyldig EPUB-arkivfil.")
 
             final_title = normalize_book_title(job.title)
@@ -507,30 +517,31 @@ class BookJobQueueService:
             conv_res = await self.fxl_converter.convert_epub(raw_bytes, output_format=conv_fmt)
 
             out_md5 = hashlib.md5(conv_res.output_bytes).hexdigest()
-            out_fn = _collision_free_filename(db, final_title, final_author, conv_fmt, out_md5)
-            out_target = (books_dir / out_fn).resolve()
-            if not out_target.is_relative_to(books_root):
-                raise ValueError("Ugyldigt målfilnavn.")
+            with Database() as db:
+                out_fn = _collision_free_filename(db, final_title, final_author, conv_fmt, out_md5)
+                out_target = (books_dir / out_fn).resolve()
+                if not out_target.is_relative_to(books_root):
+                    raise ValueError("Ugyldigt målfilnavn.")
 
-            job.progress_pct = 90
-            job.stage = "Gemmer i arkiv og OPDS..."
-            tmp_out = books_dir / f".{out_fn}.{uuid.uuid4().hex[:8]}.tmp"
-            try:
-                tmp_out.write_bytes(conv_res.output_bytes)
-                os.replace(tmp_out, out_target)
-            except Exception:
-                tmp_out.unlink(missing_ok=True)
-                raise
+                job.progress_pct = 90
+                job.stage = "Gemmer i arkiv og OPDS..."
+                tmp_out = books_dir / f".{out_fn}.{uuid.uuid4().hex[:8]}.tmp"
+                try:
+                    tmp_out.write_bytes(conv_res.output_bytes)
+                    os.replace(tmp_out, out_target)
+                except Exception:
+                    tmp_out.unlink(missing_ok=True)
+                    raise
 
-            db.save_downloaded_book(
-                md5=out_md5,
-                title=final_title,
-                author=final_author,
-                filename=out_fn,
-                size_bytes=len(conv_res.output_bytes),
-                format=conv_fmt,
-                download_source=f"fxl_convert:{job.md5}",
-            )
+                db.save_downloaded_book(
+                    md5=out_md5,
+                    title=final_title,
+                    author=final_author,
+                    filename=out_fn,
+                    size_bytes=len(conv_res.output_bytes),
+                    format=conv_fmt,
+                    download_source=f"fxl_convert:{job.md5}",
+                )
 
             try:
                 from ordpresse.web.state import metadata_enricher
@@ -606,29 +617,30 @@ class BookJobQueueService:
 
         job.progress_pct = 90
         job.stage = "Gemmer i arkiv og OPDS..."
-        final_fn = _collision_free_filename(db, final_title, final_author, ext, job.md5)
-        target_path = (books_dir / final_fn).resolve()
-        if not target_path.is_relative_to(books_root):
-            raise ValueError("Ugyldigt målfilnavn.")
+        with Database() as db:
+            final_fn = _collision_free_filename(db, final_title, final_author, ext, job.md5)
+            target_path = (books_dir / final_fn).resolve()
+            if not target_path.is_relative_to(books_root):
+                raise ValueError("Ugyldigt målfilnavn.")
 
-        tmp_path = books_dir / f".{final_fn}.{uuid.uuid4().hex[:8]}.tmp"
-        try:
-            tmp_path.write_bytes(final_bytes)
-            if is_archive_fmt and not zipfile.is_zipfile(tmp_path):
-                raise ValueError(f"Beskadiget {ext.upper()}-ZIP efter behandling.")
-            os.replace(tmp_path, target_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+            tmp_path = books_dir / f".{final_fn}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                tmp_path.write_bytes(final_bytes)
+                if is_archive_fmt and not zipfile.is_zipfile(tmp_path):
+                    raise ValueError(f"Beskadiget {ext.upper()}-ZIP efter behandling.")
+                os.replace(tmp_path, target_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
 
-        db.save_downloaded_book(
-            md5=job.md5,
-            title=final_title,
-            author=final_author,
-            filename=final_fn,
-            size_bytes=len(final_bytes),
-            format=ext,
-        )
+            db.save_downloaded_book(
+                md5=job.md5,
+                title=final_title,
+                author=final_author,
+                filename=final_fn,
+                size_bytes=len(final_bytes),
+                format=ext,
+            )
 
         job.title = final_title
         job.author = final_author
@@ -648,12 +660,12 @@ class BookJobQueueService:
     async def _run_convert_job(self, job: BookJob) -> None:
         from ordpresse.web.routers.books import extract_epub_metadata
 
-        db = Database()
         books_dir = get_books_dir()
         books_root = books_dir.resolve()
         fmt = job.target_format
 
-        book = db.get_downloaded_book(job.md5)
+        with Database() as db:
+            book = db.get_downloaded_book(job.md5)
         if not book:
             raise ValueError("Bogen blev ikke fundet i arkivet.")
         if str(book.get("format") or "epub").strip().lower() != "epub":
@@ -680,6 +692,8 @@ class BookJobQueueService:
             tmp_src = books_dir / f".{safe_fn}.{uuid.uuid4().hex[:8]}.tmp"
             try:
                 tmp_src.write_bytes(raw_bytes)
+                if not zipfile.is_zipfile(tmp_src):
+                    raise ValueError("Genhentning gav en beskadiget eller afbrudt EPUB-fil.")
                 os.replace(tmp_src, src_path)
             except Exception:
                 tmp_src.unlink(missing_ok=True)
@@ -694,15 +708,16 @@ class BookJobQueueService:
         author = opf_author if opf_author != "Ukendt forfatter" else normalize_author_name(author)
 
         if job.refetch_source:
-            db.save_downloaded_book(
-                md5=job.md5,
-                title=title,
-                author=author,
-                filename=safe_fn,
-                size_bytes=len(raw_bytes),
-                format="epub",
-                download_source=str(book.get("download_source") or "mirror_refetch"),
-            )
+            with Database() as db:
+                db.save_downloaded_book(
+                    md5=job.md5,
+                    title=title,
+                    author=author,
+                    filename=safe_fn,
+                    size_bytes=len(raw_bytes),
+                    format="epub",
+                    download_source=str(book.get("download_source") or "mirror_refetch"),
+                )
 
         job.title = title
         job.author = author
@@ -712,30 +727,31 @@ class BookJobQueueService:
         conv = await self.fxl_converter.convert_epub(raw_bytes, output_format=fmt)
 
         out_md5 = hashlib.md5(conv.output_bytes).hexdigest()
-        out_fn = _collision_free_filename(db, title, author, fmt, out_md5)
-        out_target = (books_dir / out_fn).resolve()
-        if not out_target.is_relative_to(books_root):
-            raise ValueError("Ugyldigt output-filnavn.")
+        with Database() as db:
+            out_fn = _collision_free_filename(db, title, author, fmt, out_md5)
+            out_target = (books_dir / out_fn).resolve()
+            if not out_target.is_relative_to(books_root):
+                raise ValueError("Ugyldigt output-filnavn.")
 
-        job.progress_pct = 90
-        job.stage = "Gemmer i arkiv og OPDS..."
-        tmp_out = books_dir / f".{out_fn}.{uuid.uuid4().hex[:8]}.tmp"
-        try:
-            tmp_out.write_bytes(conv.output_bytes)
-            os.replace(tmp_out, out_target)
-        except Exception:
-            tmp_out.unlink(missing_ok=True)
-            raise
+            job.progress_pct = 90
+            job.stage = "Gemmer i arkiv og OPDS..."
+            tmp_out = books_dir / f".{out_fn}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                tmp_out.write_bytes(conv.output_bytes)
+                os.replace(tmp_out, out_target)
+            except Exception:
+                tmp_out.unlink(missing_ok=True)
+                raise
 
-        db.save_downloaded_book(
-            md5=out_md5,
-            title=title,
-            author=author,
-            filename=out_fn,
-            size_bytes=len(conv.output_bytes),
-            format=fmt,
-            download_source=f"fxl_convert:{job.md5}",
-        )
+            db.save_downloaded_book(
+                md5=out_md5,
+                title=title,
+                author=author,
+                filename=out_fn,
+                size_bytes=len(conv.output_bytes),
+                format=fmt,
+                download_source=f"fxl_convert:{job.md5}",
+            )
 
         try:
             cover_dir = _get_cover_cache_dir()

@@ -581,7 +581,7 @@ async def api_convert_book(md5: str, payload: ConvertBookPayload, request: Reque
                         )
                     chunks.append(chunk)
                 raw_bytes = b"".join(chunks)
-                if len(raw_bytes) < 100 or not raw_bytes.startswith(b"PK\x03\x04"):
+                if len(raw_bytes) < 100 or not raw_bytes.startswith(b"PK\x03\x04") or not zipfile.is_zipfile(io.BytesIO(raw_bytes)):
                     raise HTTPException(
                         status_code=502,
                         detail=f"Genhentning fra spejl gav ingen gyldig EPUB (HTTP {resp.status_code}).",

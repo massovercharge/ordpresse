@@ -11,7 +11,12 @@ from typing import Any
 from bs4 import BeautifulSoup
 import httpx
 
-from ordpresse.net_security import SSRFError, validate_outbound_url
+from ordpresse.net_security import (
+    SSRFError,
+    safe_httpx_get,
+    safe_httpx_open_stream,
+    validate_outbound_url,
+)
 from ordpresse.services.metadata_enrichment import (
     BookMetadataEnricher,
     extract_isbn_from_text,
@@ -442,29 +447,38 @@ class MirrorProberService:
         self._search_cache: OrderedDict[str, tuple[Any, ...]] = OrderedDict()
         self._direct_downloads: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
-    def _register_direct_download(self, md5: str, info: dict[str, Any]) -> None:
-        key = (md5 or "").strip().lower()
-        if not key:
+    def _register_direct_downloads_batch(
+        self,
+        items: list[tuple[str, dict[str, Any]]],
+        *,
+        persist_db: bool = True,
+    ) -> None:
+        to_persist: list[tuple[str, dict[str, Any]]] = []
+        for raw_md5, info in items:
+            key = (raw_md5 or "").strip().lower()
+            if not key:
+                continue
+            payload = dict(info)
+            existing = self._direct_downloads.get(key)
+            while len(self._direct_downloads) >= MAX_DIRECT_DOWNLOAD_ENTRIES:
+                self._direct_downloads.popitem(last=False)
+            self._direct_downloads[key] = payload
+            self._direct_downloads.move_to_end(key)
+            if persist_db and existing != payload:
+                to_persist.append((key, payload))
+        if not to_persist:
             return
-        payload = dict(info)
-        while len(self._direct_downloads) >= MAX_DIRECT_DOWNLOAD_ENTRIES:
-            self._direct_downloads.popitem(last=False)
-        self._direct_downloads[key] = payload
-        self._direct_downloads.move_to_end(key)
-        db = None
         try:
             from ordpresse.db import Database
 
-            db = Database()
-            db.save_direct_download(key, str(payload.get("source") or ""), payload)
+            with Database() as db:
+                for key, payload in to_persist:
+                    db.save_direct_download(key, str(payload.get("source") or ""), payload)
         except Exception:
             pass
-        finally:
-            if db is not None:
-                try:
-                    db.close()
-                except Exception:
-                    pass
+
+    def _register_direct_download(self, md5: str, info: dict[str, Any]) -> None:
+        self._register_direct_downloads_batch([(md5, info)], persist_db=True)
 
     async def _fetch_bounded(
         self,
@@ -475,9 +489,13 @@ class MirrorProberService:
         max_bytes: int = MAX_PAGE_BYTES,
         truncate_only: bool = False,
     ) -> tuple[int, httpx.Headers, httpx.Cookies, str, str]:
-        """Fetch URL text with an upper byte bound via streaming on real httpx clients."""
+        """Fetch URL text with SSRF per-hop redirect guard and an upper byte bound."""
         if httpx.AsyncClient.get is not _REAL_HTTPX_GET:
-            resp = await client.get(url, follow_redirects=follow_redirects)
+            if follow_redirects:
+                resp = await safe_httpx_get(client, url, resolve_dns=False)
+            else:
+                safe_url = validate_outbound_url(url, resolve_dns=False)
+                resp = await client.get(safe_url, follow_redirects=False)
             try:
                 final_url = str(resp.url)
             except RuntimeError:
@@ -488,7 +506,15 @@ class MirrorProberService:
                 cookies = httpx.Cookies()
             return resp.status_code, resp.headers, cookies, final_url, resp.text[:max_bytes]
 
-        async with client.stream("GET", url, follow_redirects=follow_redirects) as resp:
+        stream_cm = None
+        stream_exc: tuple[Any, Any, Any] = (None, None, None)
+        try:
+            if follow_redirects:
+                stream_cm, resp = await safe_httpx_open_stream(client, url)
+            else:
+                safe_url = await asyncio.to_thread(validate_outbound_url, url, resolve_dns=True)
+                stream_cm = client.stream("GET", safe_url)
+                resp = await stream_cm.__aenter__()
             chunks: list[bytes] = []
             total = 0
             async for chunk in resp.aiter_bytes(chunk_size=16384):
@@ -508,6 +534,12 @@ class MirrorProberService:
             encoding = resp.encoding or "utf-8"
             text = b"".join(chunks).decode(encoding, errors="replace")
             return resp.status_code, resp.headers, resp.cookies, str(resp.url), text
+        except BaseException as exc:
+            stream_exc = (type(exc), exc, exc.__traceback__)
+            raise
+        finally:
+            if stream_cm is not None:
+                await stream_cm.__aexit__(*stream_exc)
 
     def _is_parked(self, body_lower: str) -> bool:
         return any(marker in body_lower for marker in PARKING_MARKERS)
@@ -699,6 +731,7 @@ class MirrorProberService:
                 timeout=self.timeout,
                 headers={"User-Agent": BROWSER_UA},
                 verify=True,
+                follow_redirects=False,
             ) as client:
                 libgen_raw, welib_raw, annas_raw, gutenberg_raw, archive_raw = await asyncio.gather(
                     asyncio.gather(*(self._probe_libgen(client, u) for u in libgen_candidates)),
@@ -1077,6 +1110,7 @@ class MirrorProberService:
                     results.append(item)
             return all_ok
 
+        any_mirror_ok = False
         for base_url in libgen_mirrors:
             mirror_ok = True
             if lang_codes and fmts:
@@ -1115,11 +1149,13 @@ class MirrorProberService:
                         f"{base_url}/index.php?req={encoded_q}&{topics_qs}&res=50"
                     ]
                     mirror_ok = await _fetch_and_parse(broad_urls, base_url)
-            if results and mirror_ok:
-                overall_ok = True
+            if results:
+                return True, results
+            if mirror_ok:
+                any_mirror_ok = True
                 break
 
-        return overall_ok, results
+        return any_mirror_ok, results
 
     async def _search_annas_like(
         self,
@@ -1231,6 +1267,7 @@ class MirrorProberService:
                 continue
 
             hits: list[dict[str, Any]] = []
+            direct_batch: list[tuple[str, dict[str, Any]]] = []
             for item in raw_results:
                 if not isinstance(item, dict):
                     continue
@@ -1262,7 +1299,7 @@ class MirrorProberService:
 
                 md5 = _deterministic_md5(f"gutenberg:{book_id}:{chosen_fmt}")
                 direct_info = {"source": "gutenberg", "url": chosen_url, "mirror": base_url.rstrip("/")}
-                self._register_direct_download(md5, direct_info)
+                direct_batch.append((md5, direct_info))
 
                 authors_list = item.get("authors") or []
                 author_names = [
@@ -1298,6 +1335,8 @@ class MirrorProberService:
                     entry["cover"] = cover
                 hits.append(entry)
 
+            if direct_batch:
+                self._register_direct_downloads_batch(direct_batch, persist_db=True)
             if hits:
                 return True, hits
 
@@ -1392,6 +1431,7 @@ class MirrorProberService:
                 continue
 
             hits: list[dict[str, Any]] = []
+            direct_batch: list[tuple[str, dict[str, Any]]] = []
             for doc in docs:
                 if not isinstance(doc, dict):
                     continue
@@ -1450,7 +1490,7 @@ class MirrorProberService:
                     "format": fmt,
                     "mirror": root,
                 }
-                self._register_direct_download(md5, direct_info)
+                direct_batch.append((md5, direct_info))
 
                 hits.append({
                     "title": title,
@@ -1474,6 +1514,8 @@ class MirrorProberService:
                     "_direct_info": direct_info,
                 })
 
+            if direct_batch:
+                self._register_direct_downloads_batch(direct_batch, persist_db=True)
             if hits:
                 return True, hits
 
@@ -1533,8 +1575,17 @@ class MirrorProberService:
         cached = self._search_cache.get(cache_key)
         if cached and (now - cached[0]) < self.ttl_seconds:
             self._search_cache.move_to_end(cache_key)
+            missing_direct = [
+                (str(r["md5"]), dict(r["_direct_info"]))
+                for r in cached[1]
+                if isinstance(r.get("_direct_info"), dict)
+                and r.get("md5")
+                and str(r["md5"]).strip().lower() not in self._direct_downloads
+            ]
+            if missing_direct:
+                self._register_direct_downloads_batch(missing_direct, persist_db=True)
             cached_results = [
-                self._finalize_result_copy(r, register_direct=True)
+                self._finalize_result_copy(r, register_direct=False)
                 for r in cached[1]
             ]
             BookMetadataEnricher(mirror_prober=self).overlay_cached_metadata(cached_results)
@@ -1641,6 +1692,7 @@ class MirrorProberService:
                 timeout=20.0,
                 headers={"User-Agent": BROWSER_UA},
                 verify=True,
+                follow_redirects=False,
             ) as client:
                 async def _run_source(src: str) -> tuple[str, bool, list[dict[str, Any]], str]:
                     m_list = source_mirror_map[src]
@@ -1740,7 +1792,8 @@ class MirrorProberService:
         results.sort(key=_sort_key)
 
         # Never cache partial or failed mirror results; evict expired entries and enforce bounded LRU cap (500)
-        if overall_ok and results:
+        all_active_clean = all(source_status.get(s) in ("ok", "empty") for s in active_sources)
+        if overall_ok and all_active_clean and results:
             for k in list(self._search_cache.keys()):
                 if (now - self._search_cache[k][0]) >= self.ttl_seconds:
                     self._search_cache.pop(k, None)
@@ -2015,6 +2068,7 @@ class MirrorProberService:
                     timeout=12.0,
                     headers={"User-Agent": BROWSER_UA},
                     verify=True,
+                    follow_redirects=False,
                 ) as client:
                     resolved = await self._resolve_archive_download(client, cleaned_md5, direct_entry)
                     if resolved:
@@ -2030,6 +2084,7 @@ class MirrorProberService:
             timeout=10.0,
             headers={"User-Agent": BROWSER_UA},
             verify=True,
+            follow_redirects=False,
         ) as client:
             # Step 2: LibGen mirrors
             for base_url in libgen_mirrors:
