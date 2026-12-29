@@ -966,14 +966,16 @@ async def sync_crosspoint_now_admin(payload: Optional[CrossPointSyncPayload] = N
 @router.post("/api/v1/goodreads/crosspoint/books/{document}/sync")
 async def sync_single_crosspoint_book_admin(document: str):
     """Force-sync a single CrossPoint snapshot book to Goodreads."""
-    db = Database()
-    snap = db.get_crosspoint_snapshot(document)
-    if not snap:
-        raise HTTPException(status_code=404, detail="CrossPoint-bog ikke fundet.")
+    with Database() as db:
+        snap = db.get_crosspoint_snapshot(document)
+        if not snap:
+            raise HTTPException(status_code=404, detail="CrossPoint-bog ikke fundet.")
+        gr_cfg = db.get_goodreads_config()
 
+    finish_thresh = float(gr_cfg.get("finish_threshold_pct", 98.0))
     cp_status = str(snap.get("status") or "").lower()
     pct = float(snap.get("percentage") or 0.0)
-    is_finished = cp_status in ("finished", "completed", "read") or pct >= 98.0
+    is_finished = cp_status in ("finished", "completed", "read") or pct >= finish_thresh
     ts = parse_crosspoint_timestamp(snap.get("remote_timestamp"))
     event_date = format_utc_date_from_timestamp(ts)
 
@@ -981,12 +983,13 @@ async def sync_single_crosspoint_book_admin(document: str):
         partial_md5=snap["document"],
         title=snap.get("title", ""),
         author=snap.get("authors", ""),
-        percentage=100.0 if is_finished and pct < 98.0 else pct,
+        percentage=100.0 if is_finished and pct < finish_thresh else pct,
         is_close=True,
         finished=is_finished,
         force=True,
         event_date=event_date,
     )
     if res.get("status") == "synced":
-        db.upsert_crosspoint_snapshot({**snap, "synced_to_goodreads": 1})
+        with Database() as db:
+            db.upsert_crosspoint_snapshot({**snap, "synced_to_goodreads": 1})
     return res

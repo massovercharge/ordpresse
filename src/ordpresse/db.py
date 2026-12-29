@@ -2420,6 +2420,12 @@ class Database:
         now = int(time.time())
         with self._write_lock:
             with self.cache_conn as conn:
+                # A newer finish supersedes any unsent sync_progress rows for the same book
+                if event_type == "finish":
+                    conn.execute(
+                        "DELETE FROM goodreads_sync_queue WHERE book_key = ? AND event_type = 'sync_progress' AND status IN ('pending', 'needs_auth', 'needs_match')",
+                        (book_key,),
+                    )
                 # Coalesce identical queued events for same book_key when not sent yet
                 existing = conn.execute(
                     "SELECT id FROM goodreads_sync_queue WHERE book_key = ? AND event_type = ? AND status IN ('pending', 'needs_auth', 'needs_match') ORDER BY id DESC LIMIT 1",

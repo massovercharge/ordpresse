@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import io
 import json
@@ -1389,6 +1389,10 @@ class GoodreadsSyncService:
             raise GoodreadsAuthError("Goodreads CSRF/session-token er ugyldig.")
         if is_login_response(resp.text, str(resp.url)):
             raise GoodreadsAuthError("Goodreads-sessionen udløb under opdatering (200 OK login-side).")
+        if is_bot_challenge_response(resp.status_code, resp.text):
+            raise GoodreadsSyncError(
+                f"Goodreads blokerede POST {path} med anti-bot-tjek (HTTP {resp.status_code})."
+            )
         if resp.status_code >= 400:
             raise GoodreadsSyncError(f"Goodreads POST {path} fejlede med HTTP {resp.status_code}.")
         return resp
@@ -1437,7 +1441,7 @@ class GoodreadsSyncService:
             await self._mark_session_expired(err)
             return {"valid": False, "error": err}
 
-        now_iso = datetime.now().isoformat()
+        now_iso = datetime.now(timezone.utc).isoformat()
         updated = self.db.save_goodreads_config(
             cookie_header=cookie,
             user_id=user_id,
@@ -2355,6 +2359,67 @@ class GoodreadsSyncService:
                 return False
             raise
 
+    async def _post_optional_read_status(
+        self,
+        client: httpx.AsyncClient,
+        data: dict[str, Any],
+        csrf_token: str,
+        *,
+        user_id: str = "",
+        book_id: str = "",
+        started_at: str = "",
+        finished_at: str = "",
+        fallback_shelf: str = "",
+        fallback_rating: int = 0,
+    ) -> bool:
+        """Post /read_statuses, gracefully falling back to shelf/date/rate routes on HTTP 404."""
+        try:
+            await self._gr_post(client, "/read_statuses", data, csrf_token=csrf_token)
+            return True
+        except GoodreadsAuthError:
+            raise
+        except GoodreadsSyncError as exc:
+            if "HTTP 404" not in str(exc):
+                raise
+            logger.info("Goodreads /read_statuses returnerede 404 — fortsætter med hylde/dato-fallback.")
+            if fallback_shelf and book_id:
+                try:
+                    await self._gr_post(
+                        client,
+                        "/shelf/add_to_shelf",
+                        {"book_id": book_id, "name": fallback_shelf},
+                        csrf_token=csrf_token,
+                    )
+                except GoodreadsAuthError:
+                    raise
+                except Exception as sh_exc:
+                    logger.warning(
+                        f"Goodreads fallback /shelf/add_to_shelf ({fallback_shelf}) fejlede for {book_id}: {sh_exc}"
+                    )
+            if book_id and (started_at or finished_at):
+                await self._post_reading_session_date(
+                    client,
+                    user_id,
+                    book_id,
+                    "",
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    csrf_token=csrf_token,
+                )
+            if book_id and fallback_rating in (1, 2, 3, 4, 5):
+                try:
+                    await self._gr_post(
+                        client,
+                        f"/review/rate/{book_id}",
+                        {"rating": str(fallback_rating)},
+                        csrf_token=csrf_token,
+                    )
+                except GoodreadsAuthError:
+                    raise
+                except Exception as rate_exc:
+                    logger.warning(f"Goodreads fallback /review/rate/{book_id} fejlede: {rate_exc}")
+            return False
+
     async def _is_book_missing_from_shelf(
         self,
         client: httpx.AsyncClient,
@@ -2560,9 +2625,8 @@ class GoodreadsSyncService:
                     )
 
                 if is_reread:
-                    await self._gr_post(
+                    await self._post_optional_read_status(
                         client,
-                        "/read_statuses",
                         {
                             "book_id": book_id,
                             "read_status[status]": "currently-reading",
@@ -2570,6 +2634,10 @@ class GoodreadsSyncService:
                             "reread": "true",
                         },
                         csrf_token=csrf,
+                        user_id=user_id,
+                        book_id=book_id,
+                        started_at=started_at,
+                        fallback_shelf="currently-reading",
                     )
                     actions_taken.append("reread_started")
                 elif review_id:
@@ -2589,14 +2657,13 @@ class GoodreadsSyncService:
                     )
                     actions_taken.append("started")
                 else:
-                    await self._gr_post(
+                    # Shelf is already updated via /shelf/add_to_shelf; persist start date via ReviewEditor fallback
+                    await self._post_reading_session_date(
                         client,
-                        "/read_statuses",
-                        {
-                            "book_id": book_id,
-                            "read_status[status]": "currently-reading",
-                            "read_status[started_at]": started_at,
-                        },
+                        user_id,
+                        book_id,
+                        "",
+                        started_at=started_at,
                         csrf_token=csrf,
                     )
                     actions_taken.append("started")
@@ -2644,8 +2711,18 @@ class GoodreadsSyncService:
 
                 if is_reread:
                     finish_payload["reread"] = "true"
-                    await self._gr_post(client, "/read_statuses", finish_payload, csrf_token=csrf)
-                    if saved_rating in (1, 2, 3, 4, 5) and review_id:
+                    rs_ok = await self._post_optional_read_status(
+                        client,
+                        finish_payload,
+                        csrf_token=csrf,
+                        user_id=user_id,
+                        book_id=book_id,
+                        started_at=started_at,
+                        finished_at=finished_at,
+                        fallback_shelf="read",
+                        fallback_rating=saved_rating,
+                    )
+                    if rs_ok and saved_rating in (1, 2, 3, 4, 5) and review_id:
                         await self._post_optional_review_update(
                             client,
                             f"/review/update/{review_id}",
@@ -2670,7 +2747,28 @@ class GoodreadsSyncService:
                     )
                     actions_taken.append("finished")
                 else:
-                    await self._gr_post(client, "/read_statuses", finish_payload, csrf_token=csrf)
+                    # Shelf is already updated to 'read' via /shelf/add_to_shelf; persist dates + optional rating
+                    await self._post_reading_session_date(
+                        client,
+                        user_id,
+                        book_id,
+                        "",
+                        started_at=started_at,
+                        finished_at=finished_at,
+                        csrf_token=csrf,
+                    )
+                    if saved_rating in (1, 2, 3, 4, 5):
+                        try:
+                            await self._gr_post(
+                                client,
+                                f"/review/rate/{book_id}",
+                                {"rating": str(saved_rating)},
+                                csrf_token=csrf,
+                            )
+                        except GoodreadsAuthError:
+                            raise
+                        except Exception as rate_exc:
+                            logger.warning(f"Goodreads fallback /review/rate/{book_id} fejlede: {rate_exc}")
                     actions_taken.append("finished")
 
                 current_shelf = "read"
@@ -2897,7 +2995,13 @@ class GoodreadsSyncService:
             )
             return {"status": "queued", "detail": str(exc), "mapping": mapping}
 
-    async def flush_queue(self, book_key: Optional[str] = None) -> dict:
+    async def flush_queue(
+        self,
+        book_key: Optional[str] = None,
+        *,
+        respect_backoff: bool = False,
+        now_ts: Optional[int] = None,
+    ) -> dict:
         """Replay pending / needs_auth / needs_match items from the sync queue."""
         async with self._queue_lock:
             items = self.db.list_goodreads_queue(statuses=["pending", "needs_auth", "needs_match"], limit=100)
@@ -2908,11 +3012,31 @@ class GoodreadsSyncService:
             if not cfg.get("enabled"):
                 return {"sent": 0, "deferred": 0, "failed": 0, "remaining": len(items)}
 
+            finish_keys = {
+                str(it.get("book_key") or "")
+                for it in items
+                if it.get("event_type") == "finish"
+            }
+            current_ts = int(now_ts if now_ts is not None else datetime.now(timezone.utc).timestamp())
             sent = 0
             deferred = 0
             failed = 0
 
             for item in items:
+                if item.get("event_type") == "sync_progress" and str(item.get("book_key") or "") in finish_keys:
+                    self.db.update_goodreads_queue_item(item["id"], "sent", last_error="Erstattet af finish", increment_attempts=False)
+                    continue
+                if respect_backoff:
+                    if item.get("status") != "pending":
+                        deferred += 1
+                        continue
+                    attempts = int(item.get("attempts") or 0)
+                    created_ts = int(item.get("created_at") or 0)
+                    if attempts > 0 and created_ts > 0:
+                        backoff_sec = min(3600, 300 * (2 ** min(attempts, 4)))
+                        if (current_ts - created_ts) < backoff_sec:
+                            deferred += 1
+                            continue
                 payload = item.get("payload") or {}
                 res = await self.sync_reading_event(
                     partial_md5=payload.get("partial_md5", ""),

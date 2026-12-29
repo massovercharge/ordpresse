@@ -67,13 +67,18 @@ def _has_valid_worker_token(request: Request, path: str) -> bool:
 
 
 async def _crosspoint_poll_loop():
-    """Periodically poll sync.crosspointreader.com when enabled and keep Goodreads cookies fresh."""
+    """Periodically poll sync.crosspointreader.com, flush pending Goodreads queue, and keep cookies fresh."""
     last_run = 0.0
+    last_queue_flush = 0.0
     last_gr_heartbeat = time.monotonic()
     while True:
         try:
             await asyncio.sleep(30)
-            cfg = Database().get_goodreads_config()
+            with Database() as db:
+                cfg = db.get_goodreads_config()
+                has_pending_queue = bool(
+                    db.list_goodreads_queue(statuses=["pending"], limit=1)
+                )
             now = time.monotonic()
             if (
                 cfg.get("enabled")
@@ -86,6 +91,19 @@ async def _crosspoint_poll_loop():
                     await goodreads_service.verify_session()
                 except Exception as hb_exc:
                     logger.warning(f"Goodreads daglig keep-alive heartbeat fejlede: {hb_exc}")
+
+            if (
+                cfg.get("enabled")
+                and cfg.get("cookie_header")
+                and cfg.get("session_valid")
+                and has_pending_queue
+                and (now - last_queue_flush >= 300)
+            ):
+                last_queue_flush = now
+                try:
+                    await goodreads_service.flush_queue(respect_backoff=True)
+                except Exception as fl_exc:
+                    logger.warning(f"Goodreads automatisk queue-flush fejlede: {fl_exc}")
 
             if not cfg.get("crosspoint_enabled"):
                 continue
@@ -102,8 +120,8 @@ async def _crosspoint_poll_loop():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
-        db = Database()
-        purged = db.clean_corrupted_cached_definitions()
+        with Database() as db:
+            purged = db.clean_corrupted_cached_definitions()
         if purged > 0:
             logger.info(f"Startup: Cleaned {purged} corrupted definition entries from cache.sqlite3")
     except Exception as e:

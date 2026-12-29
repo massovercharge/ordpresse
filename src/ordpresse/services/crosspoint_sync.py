@@ -296,6 +296,13 @@ class CrossPointSyncService:
         needs_auth = 0
         errors = 0
         unchanged = 0
+        queued_backoff_by_key: dict[str, dict[str, Any]] = {}
+        for q_it in self.db.list_goodreads_queue(statuses=["pending", "needs_auth"], limit=200):
+            qk = str(q_it.get("book_key") or "").strip()
+            if qk:
+                prev_q = queued_backoff_by_key.get(qk)
+                if prev_q is None or int(q_it.get("created_at") or 0) > int(prev_q.get("created_at") or 0):
+                    queued_backoff_by_key[qk] = q_it
 
         for item in items:
             try:
@@ -397,6 +404,21 @@ class CrossPointSyncService:
                 if is_ignored:
                     gr_synced_flag = 1
                 elif gr_enabled and eligible:
+                    # Backoff guard: avoid hammering Goodreads every poll cycle for unchanged failing books
+                    if not force_all and existing_snap is not None:
+                        snap_unchanged = (
+                            abs(pct - float(existing_snap.get("percentage") or 0.0)) < 0.5
+                            and cp_status == str(existing_snap.get("status") or "")
+                        )
+                        q_key = (existing_mapping or {}).get("book_key") or doc
+                        q_entry = queued_backoff_by_key.get(str(q_key)) or queued_backoff_by_key.get(doc)
+                        if snap_unchanged and q_entry is not None:
+                            q_attempts = int(q_entry.get("attempts") or 0)
+                            q_created = int(q_entry.get("created_at") or 0)
+                            backoff_sec = min(3600, 300 * (2 ** min(q_attempts, 4)))
+                            if (current_ts - q_created) < backoff_sec:
+                                unchanged += 1
+                                continue
                     event_date = format_utc_date_from_timestamp(remote_ts)
                     gr_res = await goodreads_service.sync_reading_event(
                         partial_md5=doc,
@@ -410,7 +432,8 @@ class CrossPointSyncService:
                     )
                     st = gr_res.get("status")
                     if st == "synced":
-                        synced_count += 1
+                        if gr_res.get("action") != "debounced":
+                            synced_count += 1
                         gr_synced_flag = 1
                     elif st == "needs_review":
                         needs_review += 1

@@ -1814,3 +1814,214 @@ def test_goodreads_smart_sync_migration_upgrades_default_2pct_once(tmp_path):
     db_custom = Database(datasets_path=tmp_path / "datasets2.sqlite3", cache_path=custom_cache)
     assert db_custom.get_goodreads_config()["start_threshold_pct"] == pytest.approx(6.0)
     db_custom.close()
+
+
+def test_goodreads_read_statuses_404_missing_review_id_and_reread_fallback(tmp_path):
+    """Live bug regression: /read_statuses returning HTTP 404 or missing review_id must NOT block progress/finish sync."""
+    asyncio.run(_run_goodreads_read_statuses_404_and_reread_fallback(tmp_path))
+
+
+async def _run_goodreads_read_statuses_404_and_reread_fallback(tmp_path):
+    db = _isolated_db(tmp_path)
+    db.save_goodreads_config(enabled=True, cookie_header="session-id=ok", user_id="424242", session_valid=True)
+    db.upsert_goodreads_mapping({
+        "partial_md5": "md5_404_new",
+        "title": "Mumifars erindringsbog",
+        "author": "Tove Jansson",
+        "goodreads_book_id": "224538",
+        "status": "matched",
+    })
+    db.upsert_goodreads_mapping({
+        "partial_md5": "md5_404_rr",
+        "title": "Guld og vand",
+        "author": "Vilhelm Moberg",
+        "goodreads_book_id": "55376107",
+        "status": "matched",
+    })
+
+    posts: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET":
+            if path == "/book/show/224538":
+                return httpx.Response(200, text='<html><head><meta name="csrf-token" content="tok123"></head><body><h1>Mumifars erindringsbog</h1></body></html>')
+            if path == "/book/show/55376107":
+                return httpx.Response(200, text='<html><head><meta name="csrf-token" content="tok123"></head><body><span data-testid="shelfStatus">Read</span><h1>Guld og vand</h1></body></html>')
+            if path.startswith("/review/list/"):
+                # Simulate Goodreads HTTP 202 anti-bot challenge on shelf list
+                return httpx.Response(202, text="<html><script>window.awsWafCookieDomainList=[]</script></html>")
+            return httpx.Response(404, text="not found")
+
+        from urllib.parse import parse_qs
+        raw_body = request.content.decode("utf-8", errors="ignore")
+        form = {k: v[0] for k, v in parse_qs(raw_body).items()}
+        posts.append((path, form))
+        if path == "/read_statuses":
+            return httpx.Response(404, text="not found")
+        if path == "/shelf/add_to_shelf":
+            return httpx.Response(200, text='{"ok": true}')
+        if path == "/user_status":
+            return httpx.Response(200, text='{"ok": true}')
+        if path.startswith("/review/update/"):
+            return httpx.Response(200, text='{"ok": true}')
+        if path.startswith("/review/rate/"):
+            return httpx.Response(200, text='{"ok": true}')
+        return httpx.Response(404, text="not found")
+
+    svc = GoodreadsSyncService(db=db, transport=httpx.MockTransport(handler), date_provider=lambda: "2026-12-29")
+
+    # 1. Start reading with NO review_id -> must NOT call /read_statuses, must send /shelf/add_to_shelf + /user_status
+    res_start = await svc.sync_reading_event(partial_md5="md5_404_new", percentage=24.9)
+    assert res_start["status"] == "synced"
+    assert res_start["shelf"] == "currently-reading"
+    assert res_start["percentage"] == pytest.approx(24.9)
+    assert not any(p == "/read_statuses" for p, _ in posts)
+    assert any(p == "/shelf/add_to_shelf" and d.get("name") == "currently-reading" for p, d in posts)
+    assert any(p == "/user_status" and d.get("user_status[percent]") == "25" for p, d in posts)
+
+    # 2. Finish with NO review_id -> must NOT call /read_statuses, must persist shelf=read & rating fallback
+    posts.clear()
+    res_fin = await svc.sync_reading_event(partial_md5="md5_404_new", percentage=100.0, finished=True, rating=5)
+    assert res_fin["status"] == "synced"
+    assert res_fin["shelf"] == "read"
+    assert not any(p == "/read_statuses" for p, _ in posts)
+    assert any(p == "/shelf/add_to_shelf" and d.get("name") == "read" for p, d in posts)
+    assert any(p == "/review/rate/224538" and d.get("rating") == "5" for p, d in posts)
+
+    # 3. Reread where /read_statuses returns 404 -> falls back gracefully to shelf + date + /user_status
+    posts.clear()
+    res_rr = await svc.sync_reading_event(partial_md5="md5_404_rr", percentage=40.8)
+    assert res_rr["status"] == "synced"
+    assert res_rr["is_reread"] is True
+    assert any(p == "/read_statuses" for p, _ in posts)
+    assert any(p == "/shelf/add_to_shelf" and d.get("name") == "currently-reading" for p, d in posts)
+    assert any(p == "/user_status" and d.get("user_status[percent]") == "41" for p, d in posts)
+    db.close()
+
+
+def test_goodreads_post_202_queue_coalescing_backoff_and_debounced_stats(tmp_path, monkeypatch):
+    """Regression tests for _gr_post HTTP 202 guard, finish coalescing, backoff in flush_queue/CrossPoint, and debounced counter."""
+    asyncio.run(_run_goodreads_post_202_queue_coalescing_backoff_and_debounced_stats(tmp_path, monkeypatch))
+
+
+async def _run_goodreads_post_202_queue_coalescing_backoff_and_debounced_stats(tmp_path, monkeypatch):
+    db = _isolated_db(tmp_path)
+    db.save_goodreads_config(
+        enabled=True,
+        cookie_header="session-id=ok",
+        user_id="424242",
+        session_valid=True,
+        crosspoint_enabled=True,
+        crosspoint_username="u",
+        crosspoint_auth_key="0" * 32,
+        finish_threshold_pct=90.0,
+    )
+    db.upsert_goodreads_mapping({
+        "partial_md5": "md5_202",
+        "title": "Blocked Book",
+        "author": "Test Author",
+        "goodreads_book_id": "999111",
+        "status": "matched",
+    })
+
+    # 1. _gr_post HTTP 202 anti-bot must raise GoodreadsSyncError (queues instead of fake success)
+    def waf_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, text='<html><head><meta name="csrf-token" content="tok"></head><body><h1>Blocked Book</h1></body></html>')
+        return httpx.Response(202, text="<html><script>window.awsWafCookieDomainList=[]</script></html>")
+
+    svc = GoodreadsSyncService(db=db, transport=httpx.MockTransport(waf_handler), date_provider=lambda: "2026-12-29")
+    res_waf = await svc.sync_reading_event(partial_md5="md5_202", percentage=30.0)
+    assert res_waf["status"] == "queued"
+
+    # 2. enqueue_goodreads_sync with event_type='finish' supersedes pending 'sync_progress'
+    db.enqueue_goodreads_sync("bk_coal", "sync_progress", {"partial_md5": "bk_coal", "title": "Coalesce", "percentage": 94.0}, status="pending")
+    db.enqueue_goodreads_sync("bk_coal", "finish", {"partial_md5": "bk_coal", "title": "Coalesce", "percentage": 100.0, "finished": True}, status="pending")
+    q_coal = [it for it in db.list_goodreads_queue(statuses=["pending"]) if it["book_key"] == "bk_coal"]
+    assert len(q_coal) == 1
+    assert q_coal[0]["event_type"] == "finish"
+    db.cache_conn.execute("DELETE FROM goodreads_sync_queue WHERE book_key = 'bk_coal'")
+    db.cache_conn.commit()
+
+    # 3. flush_queue(respect_backoff=True) defers recently retried items
+    q_waf = [it for it in db.list_goodreads_queue(statuses=["pending"]) if it["book_key"] == "md5_202"][0]
+    db.update_goodreads_queue_item(q_waf["id"], "pending", last_error="HTTP 202", increment_attempts=True)
+    fl_defer = await svc.flush_queue(respect_backoff=True, now_ts=int(q_waf["created_at"]) + 60)
+    assert fl_defer["sent"] == 0
+    assert fl_defer["deferred"] >= 1
+
+    # 4. CrossPoint poller respects backoff for unchanged failing book & does not count debounced as synced
+    now_ts = 1_798_500_000
+    db.upsert_crosspoint_snapshot({
+        "document": "md5_202",
+        "title": "Blocked Book",
+        "authors": "Test Author",
+        "filename": "blocked.epub",
+        "percentage": 30.0,
+        "status": "reading",
+        "device": "CrossPoint",
+        "remote_timestamp": now_ts,
+        "synced_to_goodreads": 0,
+    })
+    db.cache_conn.execute(
+        "UPDATE goodreads_sync_queue SET created_at = ? WHERE id = ?",
+        (now_ts, q_waf["id"]),
+    )
+    db.cache_conn.commit()
+    gr_calls = {"n": 0}
+
+    class SpyGR:
+        def is_book_in_want_to_read_cache(self, **kw):
+            return False
+
+        async def sync_reading_event(self, **kw):
+            gr_calls["n"] += 1
+            return {"status": "synced", "action": "debounced"}
+
+    cp_items = [
+        {"document": "md5_202", "title": "Blocked Book", "authors": "Test Author", "percentage": 0.30, "status": "reading", "timestamp": now_ts},
+        {"document": "md5_deb", "title": "Debounced Book", "authors": "Deb Author", "percentage": 0.20, "status": "reading", "timestamp": now_ts},
+    ]
+    cp_svc = CrossPointSyncService(
+        db=db,
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"items": cp_items})),
+    )
+    cp_res = await cp_svc.poll_and_sync(SpyGR(), now_ts=now_ts + 30)
+    assert gr_calls["n"] == 1  # only md5_deb called; md5_202 skipped due to backoff
+    assert cp_res["synced_to_goodreads"] == 0  # debounced MUST NOT increment synced_to_goodreads
+
+    # 5. sync_single_crosspoint_book_admin respects configured finish_threshold_pct (90.0)
+    import ordpresse.web.routers.goodreads as gr_router
+    from ordpresse.web.auth import create_session_token
+    from ordpresse.web.app import app
+    from starlette.testclient import TestClient
+
+    db.upsert_crosspoint_snapshot({
+        "document": "md5_92",
+        "title": "Almost Done",
+        "authors": "Fin Author",
+        "filename": "done.epub",
+        "percentage": 92.0,
+        "status": "reading",
+        "device": "CrossPoint",
+        "remote_timestamp": now_ts,
+        "synced_to_goodreads": 0,
+    })
+    captured: dict = {}
+
+    async def fake_sync_ev(**kw):
+        captured.update(kw)
+        return {"status": "synced", "action": "finished"}
+
+    monkeypatch.setattr(gr_router.goodreads_service, "sync_reading_event", fake_sync_ev)
+    monkeypatch.setattr(gr_router, "Database", lambda: db)
+    # Prevent TestClient endpoint's `with Database()` from closing our handle early before assertion
+    monkeypatch.setattr(db, "__exit__", lambda *a: None)
+    client = TestClient(app)
+    client.cookies.set("ordpresse_session", create_session_token())
+    r_single = client.post("/api/v1/goodreads/crosspoint/books/md5_92/sync")
+    assert r_single.status_code == 200
+    assert captured["finished"] is True  # 92% >= configured finish_threshold_pct=90%
+    db.close()
+
