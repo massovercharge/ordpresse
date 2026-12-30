@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import html as html_lib
 import json
+import math
 from pathlib import Path
 import re
 import secrets
@@ -455,6 +456,7 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 edition_format TEXT NOT NULL DEFAULT '',
                 cover_url TEXT NOT NULL DEFAULT '',
                 ratings_count INTEGER NOT NULL DEFAULT 0,
+                avg_rating REAL,
                 review_id TEXT NOT NULL DEFAULT '',
                 fetched_at INTEGER NOT NULL DEFAULT 0
             );
@@ -612,6 +614,9 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
                 pub_year INTEGER,
                 cover_url TEXT NOT NULL DEFAULT '',
                 source TEXT NOT NULL DEFAULT 'cf',
+                goodreads_rating REAL,
+                goodreads_ratings_count INTEGER NOT NULL DEFAULT 0,
+                goodreads_rating_checked_at TEXT NOT NULL DEFAULT '',
                 raw_context_json TEXT NOT NULL DEFAULT '{}',
                 profile_json TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT '',
@@ -730,6 +735,18 @@ def init_cache_db(conn: sqlite3.Connection) -> None:
         for col_name, col_def in disc_migrations:
             if col_name not in disc_cols:
                 conn.execute(f"ALTER TABLE discovery_config ADD COLUMN {col_name} {col_def}")
+        wtr_cols = {row[1] for row in conn.execute("PRAGMA table_info(goodreads_want_to_read)").fetchall()}
+        if "avg_rating" not in wtr_cols:
+            conn.execute("ALTER TABLE goodreads_want_to_read ADD COLUMN avg_rating REAL")
+        cand_cols = {row[1] for row in conn.execute("PRAGMA table_info(book_candidates)").fetchall()}
+        cand_migrations = [
+            ("goodreads_rating", "REAL"),
+            ("goodreads_ratings_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("goodreads_rating_checked_at", "TEXT NOT NULL DEFAULT ''"),
+        ]
+        for col_name, col_def in cand_migrations:
+            if col_name not in cand_cols:
+                conn.execute(f"ALTER TABLE book_candidates ADD COLUMN {col_name} {col_def}")
     clean_corrupted_cached_definitions(conn)
 
 
@@ -2228,6 +2245,18 @@ class Database:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    @staticmethod
+    def _sanitize_rating(val: Any) -> Optional[float]:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(fval) or fval <= 0.0 or fval > 5.0:
+            return None
+        return round(fval, 2)
+
     def replace_goodreads_want_to_read(self, items: list[dict]) -> int:
         """Replace cached Want-to-Read shelf entries with freshly fetched items."""
         now = int(time.time())
@@ -2246,8 +2275,8 @@ class Database:
                         INSERT OR REPLACE INTO goodreads_want_to_read (
                             goodreads_book_id, work_id, title, author, norm_key,
                             isbn13, isbn10, num_pages, pub_year, edition_format,
-                            cover_url, ratings_count, review_id, fetched_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            cover_url, ratings_count, avg_rating, review_id, fetched_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             bid,
@@ -2262,6 +2291,7 @@ class Database:
                             str(it.get("edition_format") or "").strip(),
                             str(it.get("cover_url") or "").strip(),
                             int(it.get("ratings_count") or 0),
+                            self._sanitize_rating(it.get("avg_rating")),
                             str(it.get("review_id") or "").strip(),
                             now,
                         ),

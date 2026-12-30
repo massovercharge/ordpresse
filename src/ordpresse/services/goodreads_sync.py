@@ -315,6 +315,223 @@ def _parse_int(text: str) -> int:
     return int(digits) if digits else 0
 
 
+def parse_goodreads_avg_rating(raw: Any) -> Optional[float]:
+    """Parse and validate a Goodreads average star rating strictly within (0.0, 5.0]."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        fval = float(raw)
+        if not math.isfinite(fval) or fval <= 0.0 or fval > 5.0:
+            return None
+        return round(fval, 2)
+    txt = str(raw).strip()
+    if not txt:
+        return None
+    m = re.fullmatch(r"([0-5](?:[.,]\d{1,2})?)", txt)
+    if not m:
+        return None
+    fval = float(m.group(1).replace(",", "."))
+    if not math.isfinite(fval) or fval <= 0.0 or fval > 5.0:
+        return None
+    return round(fval, 2)
+
+
+def _is_inside_excluded_rating_scope(el: Any) -> bool:
+    """Return True if a BeautifulSoup element lives inside a review card or related-works block."""
+    cur = el
+    while cur is not None and getattr(cur, "name", None):
+        tag = str(cur.name).lower()
+        classes = cur.get("class") or []
+        if isinstance(classes, str):
+            classes = classes.split()
+        cls_set = {str(c).lower() for c in classes}
+        testid = str(cur.get("data-testid") or "").lower()
+        el_id = str(cur.get("id") or "").lower()
+        if (
+            (tag == "article" and "reviewcard" in cls_set)
+            or testid in ("reviewcard", "relatedworks")
+            or el_id == "relatedworks"
+            or "bookcarousel" in cls_set
+            or "friendreviews" in cls_set
+            or "reviewcard" in cls_set
+        ):
+            return True
+        cur = cur.parent
+    return False
+
+
+def _extract_next_data_primary_rating(soup: BeautifulSoup, current_book_id: str = "") -> tuple[Optional[float], int]:
+    """Extract (avg_rating, ratings_count) strictly from the primary Book/Work in __NEXT_DATA__ apolloState."""
+    script = soup.find("script", id="__NEXT_DATA__")
+    if not script or not script.string:
+        return None, 0
+    try:
+        data = json.loads(script.string)
+    except Exception:
+        return None, 0
+    if not isinstance(data, dict):
+        return None, 0
+
+    apollo = (((data.get("props") or {}).get("pageProps") or {}).get("apolloState"))
+    if not isinstance(apollo, dict):
+        return None, 0
+
+    def _deref(node: Any) -> Any:
+        if isinstance(node, dict) and "__ref" in node:
+            return apollo.get(str(node["__ref"]))
+        return node
+
+    def _stats_from_obj(obj: Any) -> tuple[Optional[float], int]:
+        if not isinstance(obj, dict):
+            return None, 0
+        stats = obj.get("stats")
+        if not isinstance(stats, dict):
+            return None, 0
+        avg = parse_goodreads_avg_rating(stats.get("averageRating"))
+        cnt_raw = stats.get("ratingsCount")
+        cnt = 0
+        if cnt_raw not in (None, "") and not isinstance(cnt_raw, bool):
+            try:
+                cnt = max(0, int(cnt_raw))
+            except (TypeError, ValueError):
+                cnt = _parse_ratings_count(str(cnt_raw))
+        return avg, cnt
+
+    best_avg: Optional[float] = None
+    best_cnt = 0
+
+    def _consider(obj: Any) -> None:
+        nonlocal best_avg, best_cnt
+        if not isinstance(obj, dict):
+            return
+        avg, cnt = _stats_from_obj(obj)
+        if avg is not None and best_avg is None:
+            best_avg = avg
+        if cnt > 0 and best_cnt == 0:
+            best_cnt = cnt
+        work = _deref(obj.get("work"))
+        if isinstance(work, dict):
+            w_avg, w_cnt = _stats_from_obj(work)
+            if w_avg is not None and best_avg is None:
+                best_avg = w_avg
+            if w_cnt > 0 and best_cnt == 0:
+                best_cnt = w_cnt
+
+    root_q = apollo.get("ROOT_QUERY")
+    if isinstance(root_q, dict):
+        for k, v in root_q.items():
+            kl = str(k)
+            if kl.startswith("getBookByLegacyId") or kl.startswith("getWork"):
+                if (
+                    current_book_id
+                    and kl.startswith("getBookByLegacyId")
+                    and not re.search(rf"(?<!\d){re.escape(str(current_book_id))}(?!\d)", kl)
+                ):
+                    continue
+                _consider(_deref(v))
+                if best_avg is not None:
+                    return best_avg, best_cnt
+
+    if current_book_id:
+        for k, v in apollo.items():
+            if not str(k).startswith("Book:") or not isinstance(v, dict):
+                continue
+            legacy_id = str(v.get("legacyId") or "")
+            if legacy_id == str(current_book_id):
+                _consider(v)
+                if best_avg is not None:
+                    return best_avg, best_cnt
+
+    return best_avg, best_cnt
+
+
+def _extract_book_page_rating(soup: BeautifulSoup, *, current_book_id: str = "") -> tuple[Optional[float], int]:
+    """Extract (avg_rating, ratings_count) for the primary book from a Goodreads book page."""
+    avg_rating: Optional[float] = None
+    ratings_count = 0
+
+    # Priority 1: Schema.org JSON-LD (supports single dict, list, or @graph)
+    def _iter_ld_books(node: Any) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
+        if isinstance(node, list):
+            for el in node:
+                found.extend(_iter_ld_books(el))
+        elif isinstance(node, dict):
+            node_type = node.get("@type")
+            if node_type == "Book" or (isinstance(node_type, list) and "Book" in node_type):
+                found.append(node)
+            graph = node.get("@graph")
+            if isinstance(graph, list):
+                found.extend(_iter_ld_books(graph))
+        return found
+
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            ld_raw = json.loads(script.string or "")
+        except Exception:
+            continue
+        for ld in _iter_ld_books(ld_raw):
+            agg = ld.get("aggregateRating") or {}
+            if isinstance(agg, dict):
+                if avg_rating is None:
+                    avg_rating = parse_goodreads_avg_rating(agg.get("ratingValue"))
+                if ratings_count <= 0 and agg.get("ratingCount") not in (None, ""):
+                    try:
+                        ratings_count = max(0, int(agg.get("ratingCount") or 0))
+                    except (TypeError, ValueError):
+                        ratings_count = _parse_ratings_count(str(agg.get("ratingCount") or ""))
+            if avg_rating is not None and ratings_count > 0:
+                return avg_rating, ratings_count
+
+    # Priority 2: Modern Goodreads book page DOM (excluding review/related cards)
+    for r_el in soup.select(".RatingStatistics__rating"):
+        if _is_inside_excluded_rating_scope(r_el):
+            continue
+        cand_avg = parse_goodreads_avg_rating(r_el.get_text(" ", strip=True))
+        if cand_avg is not None and avg_rating is None:
+            avg_rating = cand_avg
+            break
+    if ratings_count <= 0:
+        for c_el in soup.select("[data-testid='ratingsCount']"):
+            if _is_inside_excluded_rating_scope(c_el):
+                continue
+            parsed_cnt = _parse_ratings_count(c_el.get_text(" ", strip=True))
+            if parsed_cnt > 0:
+                ratings_count = parsed_cnt
+                break
+
+    if avg_rating is not None and ratings_count > 0:
+        return avg_rating, ratings_count
+
+    # Priority 3: Classic Goodreads book page DOM
+    if avg_rating is None:
+        val_el = soup.select_one("span[itemprop='ratingValue']")
+        if val_el and not _is_inside_excluded_rating_scope(val_el):
+            avg_rating = parse_goodreads_avg_rating(val_el.get_text(" ", strip=True))
+    if ratings_count <= 0:
+        meta_cnt = soup.select_one("meta[itemprop='ratingCount']")
+        if meta_cnt and meta_cnt.get("content"):
+            ratings_count = _parse_ratings_count(str(meta_cnt.get("content") or ""))
+        if ratings_count <= 0:
+            rev_link = soup.select_one("a[href='#other_reviews']")
+            if rev_link and not _is_inside_excluded_rating_scope(rev_link):
+                txt = rev_link.get_text(" ", strip=True)
+                if "rating" in txt.lower():
+                    ratings_count = _parse_ratings_count(txt)
+
+    if avg_rating is not None and ratings_count > 0:
+        return avg_rating, ratings_count
+
+    # Priority 4: __NEXT_DATA__ primary Book/Work only
+    next_avg, next_cnt = _extract_next_data_primary_rating(soup, current_book_id=current_book_id)
+    if avg_rating is None and next_avg is not None:
+        avg_rating = next_avg
+    if ratings_count <= 0 and next_cnt > 0:
+        ratings_count = next_cnt
+
+    return avg_rating, ratings_count
+
+
 def _parse_ratings_count(text: str) -> int:
     """Parse integer or human-readable rating counts ('1.3 million ratings', '56.7 thousand', '12,345')."""
     if not text:
@@ -548,6 +765,14 @@ def parse_want_to_read_html(html: str) -> list[dict]:
         ratings_el = tr.select_one("td.field.num_ratings .value") or tr.select_one("td.field.num_ratings")
         ratings_count = _parse_int(ratings_el.get_text(" ", strip=True) if ratings_el else "")
 
+        avg_rating: Optional[float] = None
+        avg_el = tr.select_one("td.field.avg_rating .value") or tr.select_one("td.field.avg_rating")
+        if avg_el:
+            avg_txt = re.sub(r"^avg\s+rating\s*", "", avg_el.get_text(" ", strip=True), flags=re.I).strip()
+            m_avg = re.search(r"\b([0-5](?:\.\d{1,2})?)\b", avg_txt)
+            if m_avg:
+                avg_rating = parse_goodreads_avg_rating(m_avg.group(1))
+
         cover_el = tr.select_one("td.field.cover img")
         cover_url = cover_el.get("src", "") if cover_el else ""
 
@@ -563,6 +788,7 @@ def parse_want_to_read_html(html: str) -> list[dict]:
             "edition_format": edition_format,
             "cover_url": cover_url,
             "ratings_count": ratings_count,
+            "avg_rating": avg_rating,
             "review_id": review_id,
             "in_want_to_read": True,
         })
@@ -687,6 +913,14 @@ def parse_read_shelf_html(html: str) -> list[dict]:
         date_read = _parse_gr_date_to_iso(date_read_el.get_text(" ", strip=True) if date_read_el else "")
         date_updated = _parse_gr_date_to_iso(date_upd_el.get_text(" ", strip=True) if date_upd_el else "")
 
+        avg_rating: Optional[float] = None
+        avg_el = tr.select_one("td.field.avg_rating .value") or tr.select_one("td.field.avg_rating")
+        if avg_el:
+            avg_txt = re.sub(r"^avg\s+rating\s*", "", avg_el.get_text(" ", strip=True), flags=re.I).strip()
+            m_avg = re.search(r"\b([0-5](?:\.\d{1,2})?)\b", avg_txt)
+            if m_avg:
+                avg_rating = parse_goodreads_avg_rating(m_avg.group(1))
+
         items.append({
             "goodreads_book_id": book_id,
             "title": title,
@@ -698,6 +932,7 @@ def parse_read_shelf_html(html: str) -> list[dict]:
             "cover_url": cover_url,
             "review_id": review_id,
             "rating": rating,
+            "avg_rating": avg_rating,
             "review_text": review_text,
             "date_read": date_read,
             "date_updated": date_updated or date_read,
@@ -858,12 +1093,16 @@ def parse_book_page_discovery_context(html: str, *, current_book_id: str = "") -
         if len(positive_reviews) >= 2 and len(critical_reviews) >= 2:
             break
 
+    avg_rating, ratings_count = _extract_book_page_rating(soup, current_book_id=curr_id)
+
     return {
         "description": description,
         "tags": tags,
         "similar_books": similar_books,
         "positive_reviews": positive_reviews,
         "critical_reviews": critical_reviews,
+        "avg_rating": avg_rating,
+        "ratings_count": ratings_count,
     }
 
 
@@ -884,6 +1123,7 @@ def parse_book_page_html(html: str, fallback_book_id: str = "") -> dict:
         "edition_format": "",
         "cover_url": "",
         "ratings_count": 0,
+        "avg_rating": None,
         "review_id": "",
         "shelf": "",
         "started_at": "",
@@ -919,8 +1159,20 @@ def parse_book_page_html(html: str, fallback_book_id: str = "") -> dict:
             elif isinstance(authors, dict):
                 info["author"] = str(authors.get("name") or "").strip()
             agg = ld.get("aggregateRating") or {}
-            if isinstance(agg, dict) and agg.get("ratingCount"):
-                info["ratings_count"] = int(agg.get("ratingCount") or 0)
+            if isinstance(agg, dict):
+                if info["avg_rating"] is None:
+                    info["avg_rating"] = parse_goodreads_avg_rating(agg.get("ratingValue"))
+                if not info["ratings_count"] and agg.get("ratingCount") not in (None, ""):
+                    try:
+                        info["ratings_count"] = max(0, int(agg.get("ratingCount") or 0))
+                    except (TypeError, ValueError):
+                        info["ratings_count"] = _parse_ratings_count(str(agg.get("ratingCount") or ""))
+
+    ext_avg, ext_cnt = _extract_book_page_rating(soup, current_book_id=info["goodreads_book_id"])
+    if info["avg_rating"] is None and ext_avg is not None:
+        info["avg_rating"] = ext_avg
+    if not info["ratings_count"] and ext_cnt > 0:
+        info["ratings_count"] = ext_cnt
 
     # 2. Classic / Modern DOM fallbacks
     if not info["title"]:
@@ -1078,6 +1330,13 @@ def parse_search_results_html(html: str) -> list[dict]:
         row_text = tr.get_text(" ", strip=True)
         ratings_count = _parse_ratings_count(row_text) if "rating" in row_text.lower() else 0
 
+        avg_rating: Optional[float] = None
+        minirating_el = tr.select_one("span.minirating")
+        rating_src_text = minirating_el.get_text(" ", strip=True) if minirating_el else row_text
+        m_avg = re.search(r"([0-5](?:\.\d{1,2})?)\s+avg\s+rating", rating_src_text, re.I)
+        if m_avg:
+            avg_rating = parse_goodreads_avg_rating(m_avg.group(1))
+
         pub_year = ""
         m_yr = re.search(r"published\s+(1[0-9]{3}|20[0-9]{2})", row_text, re.I)
         if m_yr:
@@ -1112,6 +1371,7 @@ def parse_search_results_html(html: str) -> list[dict]:
             "edition_format": edition_format,
             "cover_url": cover_url,
             "ratings_count": ratings_count,
+            "avg_rating": avg_rating,
             "in_want_to_read": False,
         })
 
@@ -1137,6 +1397,17 @@ def parse_search_results_html(html: str) -> list[dict]:
             stats_text = stats_el.get_text(" ", strip=True) if stats_el else ""
             ratings_count = _parse_ratings_count(stats_text) if "rating" in stats_text.lower() else 0
 
+            avg_rating = None
+            m_avg_mod = re.search(r"([0-5](?:\.\d{1,2})?)\s+avg\s+rating", stats_text, re.I)
+            if not m_avg_mod:
+                m_avg_mod = re.search(
+                    r"(?:^|\s)([0-5]\.\d{1,2})(?!\s*(?:million|thousand|m|k)\b)(?:\s*(?:·|•|—|-|\|)|\s|$)",
+                    stats_text,
+                    re.I,
+                )
+            if m_avg_mod:
+                avg_rating = parse_goodreads_avg_rating(m_avg_mod.group(1))
+
             outer = card.parent.parent if card.parent and card.parent.parent else card.parent
             img_el = outer.select_one("img") if outer else None
             cover_url = str(img_el.get("src") or "").strip() if img_el else ""
@@ -1154,6 +1425,7 @@ def parse_search_results_html(html: str) -> list[dict]:
                 "edition_format": "",
                 "cover_url": cover_url,
                 "ratings_count": ratings_count,
+                "avg_rating": avg_rating,
                 "in_want_to_read": False,
             })
 

@@ -321,3 +321,60 @@ console.log('ADMIN_ERR_OK');
 """
         proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
         assert "ADMIN_ERR_OK" in proc.stdout
+
+
+def test_discovery_js_goodreads_rating_badge_and_xss_safety(auth_client):
+    """Verify discovery.js exposes Goodreads rating slot/hydration and rejects unsafe URLs."""
+    disc_js = auth_client.get("/static/js/discovery.js").text
+    assert "/api/discovery/goodreads-ratings" in disc_js
+    assert "data-gr-rating-slot" in disc_js
+    assert "_safeGoodreadsBookUrl" in disc_js
+    assert "_formatCompactRatingsCount" in disc_js
+    assert "ratingHydrationToken" in disc_js
+
+    if shutil.which("node"):
+        script = r"""
+const fs = require('fs');
+const utilsSrc = fs.readFileSync('src/ordpresse/web/static/js/utils.js', 'utf8');
+const discSrc = fs.readFileSync('src/ordpresse/web/static/js/discovery.js', 'utf8');
+const rendered = {};
+global.window = {};
+global.document = {
+    addEventListener: () => {},
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+};
+global.fetch = async () => ({ ok: true, json: async () => ({ ratings: {} }) });
+eval(utilsSrc);
+// Extract pure helpers directly for unit check
+const mCompact = discSrc.match(/function _formatCompactRatingsCount[\s\S]*?\n    \}/);
+const mSafe = discSrc.match(/function _safeGoodreadsBookUrl[\s\S]*?\n    \}/);
+const mInner = discSrc.match(/function _renderGoodreadsRatingInner[\s\S]*?\n    \}/);
+if (!mCompact || !mSafe || !mInner) throw new Error('Missing rating helpers');
+const helpers = new Function('escapeHtml', 'safeHttpUrl', `${mCompact[0]}\n${mSafe[0]}\n${mInner[0]}\nreturn { _formatCompactRatingsCount, _safeGoodreadsBookUrl, _renderGoodreadsRatingInner };`)(window.escapeHtml || ((s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))), window.safeHttpUrl || ((u) => /^https?:\/\//i.test(u) ? u : ''));
+
+const badge = helpers._renderGoodreadsRatingInner({
+    goodreads_rating: 4.32,
+    goodreads_ratings_count: 142310,
+    goodreads_url: 'https://www.goodreads.com/book/show/44767458',
+});
+if (!badge.includes('★ 4,32 (142k)') || !badge.includes('href="https://www.goodreads.com/book/show/44767458"')) {
+    throw new Error('Unexpected badge HTML: ' + badge);
+}
+const xssBadge = helpers._renderGoodreadsRatingInner({
+    goodreads_rating: 4.5,
+    goodreads_ratings_count: 100,
+    goodreads_url: 'javascript:alert(1)',
+});
+if (xssBadge.includes('javascript:') || xssBadge.includes('<a ')) {
+    throw new Error('XSS URL was not rejected: ' + xssBadge);
+}
+const badUrl = helpers._safeGoodreadsBookUrl('https://evil.example/book/show/123');
+if (badUrl !== '') throw new Error('Non-goodreads URL accepted: ' + badUrl);
+if (helpers._renderGoodreadsRatingInner({ goodreads_rating: 0 }) !== '') throw new Error('0 rating rendered');
+if (helpers._renderGoodreadsRatingInner({ goodreads_rating: 5.5 }) !== '') throw new Error('>5 rating rendered');
+console.log('DISC_RATING_UI_OK');
+"""
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        assert "DISC_RATING_UI_OK" in proc.stdout

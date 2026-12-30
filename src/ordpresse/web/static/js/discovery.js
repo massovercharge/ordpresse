@@ -24,9 +24,134 @@
         autoFetchEnabled: false,
         autoFetchMinScore: 85,
         pollToken: 0,
+        ratingHydrationToken: 0,
+        ratingInFlight: new Set(),
+        ratingRateLimitedUntil: 0,
         markReadRating: null,
         markReadDateMode: 'unknown',
     };
+
+    function _formatCompactRatingsCount(count) {
+        const n = Number(count || 0);
+        if (!Number.isFinite(n) || n <= 0) return '';
+        if (n >= 1000000) {
+            return `${(n / 1000000).toFixed(1).replace('.', ',')} mio.`;
+        }
+        if (n >= 10000) {
+            return `${Math.round(n / 1000)}k`;
+        }
+        if (n >= 1000) {
+            return `${(n / 1000).toFixed(1).replace('.', ',')}k`;
+        }
+        return String(Math.round(n));
+    }
+
+    function _safeGoodreadsBookUrl(url) {
+        const cleaned = typeof safeHttpUrl === 'function' ? safeHttpUrl(url || '') : String(url || '');
+        if (!cleaned) return '';
+        return /^https:\/\/www\.goodreads\.com\/book\/show\/\d+$/.test(cleaned) ? cleaned : '';
+    }
+
+    function _renderGoodreadsRatingInner(item) {
+        if (!item) return '';
+        const rating = Number(item.goodreads_rating);
+        if (!Number.isFinite(rating) || rating <= 0 || rating > 5) return '';
+        const ratingStr = rating.toFixed(2).replace('.', ',');
+        const cnt = Number(item.goodreads_ratings_count || 0);
+        const hasCnt = Number.isFinite(cnt) && cnt > 0;
+        const compactCnt = hasCnt ? _formatCompactRatingsCount(cnt) : '';
+        const fullCnt = hasCnt ? Math.round(cnt).toLocaleString('da-DK') : '';
+        const tip = hasCnt
+            ? `Goodreads-rating: ${ratingStr} / 5 (${fullCnt} bedømmelser)`
+            : `Goodreads-rating: ${ratingStr} / 5`;
+        const label = compactCnt ? `★ ${ratingStr} (${compactCnt})` : `★ ${ratingStr}`;
+        const safeUrl = _safeGoodreadsBookUrl(item.goodreads_url || '');
+        const cls = 'px-1.5 py-0.5 bg-[#D4A359]/15 text-[#E6BC73] border border-[#D4A359]/35 rounded font-medium tabular-nums inline-flex items-center gap-0.5';
+        if (safeUrl) {
+            return `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" data-tip="${escapeHtml(tip)}" class="${cls} hover:bg-[#D4A359]/25">${escapeHtml(label)}</a>`;
+        }
+        return `<span data-tip="${escapeHtml(tip)}" class="${cls}">${escapeHtml(label)}</span>`;
+    }
+
+    function _renderGoodreadsRatingSlot(item) {
+        const inner = _renderGoodreadsRatingInner(item);
+        const cid = escapeHtml(item && item.id);
+        return `<span data-gr-rating-slot="${cid}" class="${inner ? 'contents' : 'hidden'}">${inner}</span>`;
+    }
+
+    async function _hydrateMissingGoodreadsRatings(items, token) {
+        if (!Array.isArray(items) || !items.length) return;
+        if (Date.now() < state.ratingRateLimitedUntil) return;
+        const missing = [];
+        const seen = new Set();
+        for (const it of items) {
+            if (!it) continue;
+            const cid = Number(it.id);
+            if (!Number.isInteger(cid) || cid <= 0 || seen.has(cid)) continue;
+            if (it.goodreads_rating != null && Number(it.goodreads_rating) > 0) continue;
+            if (it.goodreads_rating_checked) continue;
+            if (state.ratingInFlight.has(cid)) continue;
+            seen.add(cid);
+            missing.push(cid);
+        }
+        if (!missing.length) return;
+
+        for (let i = 0; i < missing.length; i += 10) {
+            if (token !== state.ratingHydrationToken) return;
+            if (Date.now() < state.ratingRateLimitedUntil) return;
+            const chunk = missing.slice(i, i + 10);
+            chunk.forEach(cid => state.ratingInFlight.add(cid));
+            try {
+                const res = await fetch('/api/discovery/goodreads-ratings', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ candidate_ids: chunk }),
+                });
+                if (!res.ok) {
+                    if (res.status === 429) {
+                        state.ratingRateLimitedUntil = Date.now() + 5 * 60 * 1000;
+                        return;
+                    }
+                    continue;
+                }
+                const data = await res.json().catch(() => ({}));
+                if (token !== state.ratingHydrationToken) return;
+                const ratingsMap = (data && data.ratings && typeof data.ratings === 'object') ? data.ratings : {};
+                Object.keys(ratingsMap).forEach(key => {
+                    const cidNum = Number(key);
+                    if (!Number.isInteger(cidNum) || cidNum <= 0) return;
+                    const info = ratingsMap[key];
+                    if (!info || typeof info !== 'object') return;
+                    const idx = state.items.findIndex(x => Number(x.id) === cidNum);
+                    if (idx !== -1) {
+                        state.items[idx] = {
+                            ...state.items[idx],
+                            goodreads_rating: info.goodreads_rating,
+                            goodreads_ratings_count: info.goodreads_ratings_count,
+                            goodreads_id: info.goodreads_id || state.items[idx].goodreads_id,
+                            goodreads_url: info.goodreads_url || state.items[idx].goodreads_url,
+                            goodreads_rating_checked: !!info.goodreads_rating_checked,
+                        };
+                    }
+                    const slot = document.querySelector(`[data-gr-rating-slot="${String(cidNum)}"]`);
+                    if (!slot) return;
+                    const inner = _renderGoodreadsRatingInner(info);
+                    if (inner) {
+                        slot.innerHTML = inner;
+                        slot.className = 'contents';
+                    }
+                });
+                if (data && data.rate_limited) {
+                    state.ratingRateLimitedUntil = Date.now() + 5 * 60 * 1000;
+                    return;
+                }
+            } catch (_) {
+                // Silent background hydration failure
+            } finally {
+                chunk.forEach(cid => state.ratingInFlight.delete(cid));
+            }
+        }
+    }
 
     function _syncLanguageFilterDropdown(huntOverride = null) {
         const sel = document.getElementById('discovery-filter-lang');
@@ -270,6 +395,7 @@
                                 class="px-2 py-0.5 rounded-full text-[11px] font-semibold border shrink-0 ${scoreCls}">${score}</span>
                         </div>
                         <div class="flex flex-wrap items-center gap-1.5 text-[10px] text-[#9E978D]">
+                            ${_renderGoodreadsRatingSlot(item)}
                             ${metaBits.map(b => `<span class="px-1.5 py-0.5 bg-[#12110F] border border-[#2C2823] rounded">${b}</span>`).join('')}
                             ${item.is_wildcard_rescue ? '<span data-tip="Wildcard-redning: Et utraditionelt AI-forslag der slog batch-medianen og scorede mindst 70." class="px-1.5 py-0.5 bg-[#9C89C4]/15 text-[#C4B5E0] border border-[#9C89C4]/30 rounded font-medium">✨ Uden for boksen</span>' : ''}
                             ${item.in_archive
@@ -379,6 +505,9 @@
                 }
             });
         });
+
+        const hydrationToken = ++state.ratingHydrationToken;
+        _hydrateMissingGoodreadsRatings(items, hydrationToken);
     }
 
     async function loadActiveFeed(_didRetryAfterLangReset = false) {

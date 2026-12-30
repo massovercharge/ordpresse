@@ -2025,3 +2025,185 @@ async def _run_goodreads_post_202_queue_coalescing_backoff_and_debounced_stats(t
     assert captured["finished"] is True  # 92% >= configured finish_threshold_pct=90%
     db.close()
 
+
+def test_parse_goodreads_avg_ratings_across_all_html_formats():
+    from ordpresse.services.goodreads_sync import (
+        parse_book_page_discovery_context,
+        parse_goodreads_avg_rating,
+        parse_want_to_read_html,
+    )
+
+    assert parse_goodreads_avg_rating("4.32") == 4.32
+    assert parse_goodreads_avg_rating("4,15") == 4.15
+    assert parse_goodreads_avg_rating(5) == 5.0
+    assert parse_goodreads_avg_rating(0) is None
+    assert parse_goodreads_avg_rating(-1.2) is None
+    assert parse_goodreads_avg_rating(5.1) is None
+    assert parse_goodreads_avg_rating(float("nan")) is None
+    assert parse_goodreads_avg_rating(float("inf")) is None
+    assert parse_goodreads_avg_rating(True) is None
+    assert parse_goodreads_avg_rating("4.32 avg rating") is None
+
+    # Want-to-Read shelf HTML with avg_rating
+    wtr_html = """
+    <html><body><table id="books"><tbody id="booksBody">
+      <tr id="review_501" class="bookalike">
+        <td class="field title"><a href="/book/show/777111-lykke-per">Lykke-Per</a></td>
+        <td class="field author"><a href="/author/show/1">Pontoppidan, Henrik</a></td>
+        <td class="field avg_rating"><div class="value">avg rating 4.21</div></td>
+        <td class="field num_ratings"><div class="value">12,345</div></td>
+      </tr>
+      <tr id="review_502" class="bookalike">
+        <td class="field title"><a href="/book/show/777222-no-rating">No Rating Book</a></td>
+        <td class="field author"><a href="/author/show/2">Anon</a></td>
+        <td class="field avg_rating"><div class="value">0.00</div></td>
+        <td class="field num_ratings"><div class="value">0</div></td>
+      </tr>
+    </tbody></table></body></html>
+    """
+    wtr = parse_want_to_read_html(wtr_html)
+    assert wtr[0]["avg_rating"] == 4.21
+    assert wtr[0]["ratings_count"] == 12345
+    assert wtr[1]["avg_rating"] is None
+
+    # JSON-LD book page
+    ld_html = """
+    <html><head><script type="application/ld+json">
+      {"@type": "Book", "name": "Dune", "aggregateRating": {"ratingValue": "4.27", "ratingCount": 1450000}}
+    </script></head><body></body></html>
+    """
+    ld_info = parse_book_page_html(ld_html, fallback_book_id="44767458")
+    assert ld_info["avg_rating"] == 4.27
+    assert ld_info["ratings_count"] == 1450000
+    ld_ctx = parse_book_page_discovery_context(ld_html, current_book_id="44767458")
+    assert ld_ctx["avg_rating"] == 4.27
+    assert ld_ctx["ratings_count"] == 1450000
+
+    # Modern DOM ignores review card / relatedWorks ratings
+    mod_html = """
+    <html><body>
+      <article class="ReviewCard"><div class="RatingStatistics__rating">1.11</div></article>
+      <div data-testid="relatedWorks"><div class="RatingStatistics__rating">2.22</div></div>
+      <div class="RatingStatistics__rating">4.51</div>
+      <span data-testid="ratingsCount">98,765 ratings</span>
+    </body></html>
+    """
+    mod_info = parse_book_page_html(mod_html, fallback_book_id="12345")
+    assert mod_info["avg_rating"] == 4.51
+    assert mod_info["ratings_count"] == 98765
+
+    # Classic DOM
+    classic_html = """
+    <html><body>
+      <span itemprop="ratingValue">3.94</span>
+      <meta itemprop="ratingCount" content="42100"/>
+    </body></html>
+    """
+    cl_info = parse_book_page_html(classic_html, fallback_book_id="999")
+    assert cl_info["avg_rating"] == 3.94
+    assert cl_info["ratings_count"] == 42100
+
+    # __NEXT_DATA__ primary Book/Work only (never similarBooks!)
+    next_html = """
+    <html><head><script id="__NEXT_DATA__" type="application/json">
+    {
+      "props": {
+        "pageProps": {
+          "apolloState": {
+            "Book:other": {"legacyId": 888, "stats": {"averageRating": 1.23, "ratingsCount": 10}},
+            "Book:primary": {"legacyId": 555, "stats": {"averageRating": 4.18, "ratingsCount": 5500}},
+            "ROOT_QUERY": {"getBookByLegacyId({\\"id\\":\\"555\\"})": {"__ref": "Book:primary"}}
+          }
+        }
+      }
+    }
+    </script></head><body></body></html>
+    """
+    nx_info = parse_book_page_html(next_html, fallback_book_id="555")
+    assert nx_info["avg_rating"] == 4.18
+    assert nx_info["ratings_count"] == 5500
+
+    # Search results: classic tableList + modern React cards without false-matching title "1984"
+    search_classic = """
+    <html><body><table class="tableList">
+      <tr>
+        <td>
+          <a class="bookTitle" href="/book/show/61439040-1984">1984</a>
+          <a class="authorName">George Orwell</a>
+          <span class="minirating">4.19 avg rating — 4,800,000 ratings</span>
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <a class="bookTitle" href="/book/show/61439041-1984">1984 Annotated</a>
+          <a class="authorName">George Orwell</a>
+          <span>312 pages</span>
+        </td>
+      </tr>
+    </table></body></html>
+    """
+    sc = parse_search_results_html(search_classic)
+    assert sc[0]["avg_rating"] == 4.19
+    assert sc[0]["ratings_count"] == 4800000
+    assert sc[1]["avg_rating"] is None
+
+    search_modern = """
+    <html><body>
+      <div data-testid="book-item-content">
+        <div data-testid="book-item-title"><a href="/book/show/22222-hail-mary">Project Hail Mary</a></div>
+        <div data-testid="book-item-contributors"><span data-testid="name">Andy Weir</span></div>
+        <div data-testid="book-item-stats">4.51 · 650,000 ratings</div>
+      </div>
+    </body></html>
+    """
+    sm = parse_search_results_html(search_modern)
+    assert sm[0]["avg_rating"] == 4.51
+    assert sm[0]["ratings_count"] == 650000
+
+    # Regression: __NEXT_DATA__ ROOT_QUERY must not substring-match book id "123" against "12345"
+    next_collision_html = """
+    <html><head><script id="__NEXT_DATA__" type="application/json">
+    {
+      "props": {
+        "pageProps": {
+          "apolloState": {
+            "Book:wrong": {"legacyId": 12345, "stats": {"averageRating": 1.11, "ratingsCount": 9}},
+            "Book:right": {"legacyId": 123, "stats": {"averageRating": 4.42, "ratingsCount": 2100}},
+            "ROOT_QUERY": {
+              "getBookByLegacyId({\\"id\\":\\"12345\\"})": {"__ref": "Book:wrong"},
+              "getBookByLegacyId({\\"id\\":\\"123\\"})": {"__ref": "Book:right"}
+            }
+          }
+        }
+      }
+    }
+    </script></head><body></body></html>
+    """
+    col_info = parse_book_page_html(next_collision_html, fallback_book_id="123")
+    assert col_info["avg_rating"] == 4.42
+    assert col_info["ratings_count"] == 2100
+
+    # Regression: JSON-LD @graph + comma-formatted ratingCount must parse cleanly
+    graph_html = """
+    <html><head><script type="application/ld+json">
+      {"@context":"https://schema.org","@graph":[{"@type":"WebPage"},{"@type":"Book","name":"Graph Book","aggregateRating":{"ratingValue":"4.05","ratingCount":"1,234"}}]}
+    </script></head><body></body></html>
+    """
+    gr_info = parse_book_page_html(graph_html, fallback_book_id="777")
+    assert gr_info["avg_rating"] == 4.05
+    assert gr_info["ratings_count"] == 1234
+
+    # Regression: modern search card with "2.50 million ratings" and no avg rating must NOT match 2.50
+    search_million_only = """
+    <html><body>
+      <div data-testid="book-item-content">
+        <div data-testid="book-item-title"><a href="/book/show/33333-big">Big Book</a></div>
+        <div data-testid="book-item-contributors"><span data-testid="name">A. Author</span></div>
+        <div data-testid="book-item-stats">2.50 million ratings</div>
+      </div>
+    </body></html>
+    """
+    sm_mil = parse_search_results_html(search_million_only)
+    assert sm_mil[0]["avg_rating"] is None
+    assert sm_mil[0]["ratings_count"] == 2500000
+

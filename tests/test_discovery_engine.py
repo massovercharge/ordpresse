@@ -3850,3 +3850,257 @@ def test_round2_diacritic_english_titles_and_hunt_lang_validation_and_filters(tm
         )
     assert [x["id"] for x in get_hunt_feed(db, hunt_m3["id"], language="en")] == [c_en_clean["id"]]
     assert [x["id"] for x in get_hunt_feed(db, hunt_m3["id"], language="da")] == [c_da_untagged["id"]]
+
+
+# ---------------------------------------------------------------------
+# Goodreads Star Ratings (DB migration, CSV/WTR hydration, Enrichment & API)
+# ---------------------------------------------------------------------
+
+
+def test_goodreads_ratings_migration_csv_wtr_and_feeds(tmp_path, monkeypatch):
+    import sqlite3
+    from ordpresse.services.discovery.store import replace_or_upsert_recommendations, upsert_hunt_match
+
+    # 1. Pre-existing legacy schema migrates cleanly on Database init
+    legacy_cache = tmp_path / "legacy_cache.sqlite3"
+    legacy_datasets = tmp_path / "legacy_datasets.sqlite3"
+    conn = sqlite3.connect(str(legacy_cache))
+    conn.executescript(
+        """
+        CREATE TABLE goodreads_want_to_read (
+            goodreads_book_id TEXT PRIMARY KEY,
+            work_id TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            author TEXT NOT NULL DEFAULT '',
+            norm_key TEXT NOT NULL DEFAULT '',
+            isbn13 TEXT NOT NULL DEFAULT '',
+            isbn10 TEXT NOT NULL DEFAULT '',
+            num_pages INTEGER NOT NULL DEFAULT 0,
+            pub_year TEXT NOT NULL DEFAULT '',
+            edition_format TEXT NOT NULL DEFAULT '',
+            cover_url TEXT NOT NULL DEFAULT '',
+            ratings_count INTEGER NOT NULL DEFAULT 0,
+            review_id TEXT NOT NULL DEFAULT '',
+            fetched_at INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE book_candidates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            goodreads_id TEXT UNIQUE,
+            hardcover_id TEXT NOT NULL DEFAULT '',
+            openlibrary_key TEXT NOT NULL DEFAULT '',
+            isbn13 TEXT NOT NULL DEFAULT '',
+            normalized_key TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            author TEXT NOT NULL DEFAULT '',
+            language TEXT NOT NULL DEFAULT '',
+            pages INTEGER NOT NULL DEFAULT 0,
+            pub_year INTEGER,
+            cover_url TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'cf',
+            raw_context_json TEXT NOT NULL DEFAULT '{}',
+            profile_json TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(ordpresse_config, "DATASETS_DB_PATH", legacy_datasets)
+    monkeypatch.setattr(ordpresse_config, "CACHE_DB_PATH", legacy_cache)
+    with Database(datasets_path=legacy_datasets, cache_path=legacy_cache) as mig_db:
+        wtr_cols = {r[1] for r in mig_db.cache_conn.execute("PRAGMA table_info(goodreads_want_to_read)").fetchall()}
+        cand_cols = {r[1] for r in mig_db.cache_conn.execute("PRAGMA table_info(book_candidates)").fetchall()}
+        assert "avg_rating" in wtr_cols
+        assert {"goodreads_rating", "goodreads_ratings_count", "goodreads_rating_checked_at"}.issubset(cand_cols)
+
+    # 2. CSV import persists Average Rating to book_candidates + goodreads_want_to_read
+    db = _make_isolated_db(tmp_path, monkeypatch)
+    csv_text = (
+        "Book Id,Title,Author,ISBN,ISBN13,My Rating,Average Rating,Number of Pages,Original Publication Year,Exclusive Shelf,My Review\n"
+        '12345,"Project Hail Mary","Andy Weir","=""0593135202""","=""9780593135204""",0,4.51,496,2021,to-read,""\n'
+        '67890,"The Martian","Andy Weir","","",5,4.42,384,2014,read,"Great"\n'
+    )
+    csv_res = import_goodreads_csv(db, csv_text)
+    assert csv_res["status"] == "ok"
+    wtr_rows = db.list_goodreads_want_to_read()
+    assert wtr_rows[0]["avg_rating"] == 4.51
+
+    tbr_cands = [c for c in list_book_candidates(db, source="tbr") if c["goodreads_id"] == "12345"]
+    assert len(tbr_cands) == 1
+    assert tbr_cands[0]["goodreads_rating"] == 4.51
+
+    # 3. Feed zero-HTTP hydration from WTR index (for_you, tbr, hunt)
+    db.replace_goodreads_want_to_read([{
+        "goodreads_book_id": "99001",
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "isbn13": "9780441172719",
+        "num_pages": 688,
+        "ratings_count": 1500000,
+        "avg_rating": 4.27,
+    }])
+    dune_cand = upsert_book_candidate(db, {
+        "title": "Dune",
+        "author": "Frank Herbert",
+        "language": "en",
+        "source": "cf",
+    })
+    replace_or_upsert_recommendations(db, "for_you", [
+        {"candidate_id": dune_cand["id"], "rerank_score": 92, "match_reason": "Klassiker"},
+    ])
+    replace_or_upsert_recommendations(db, "tbr", [
+        {"candidate_id": tbr_cands[0]["id"], "rerank_score": 90, "match_reason": "TBR top"},
+    ])
+    hunt = create_hunt(db, name="Sci-Fi", description="Hard sci-fi", languages=["en"])
+    upsert_hunt_match(db, hunt_id=hunt["id"], candidate_id=dune_cand["id"], concept_score=90, taste_score=90)
+
+    fy_items = get_recommendation_feed(db, "for_you")
+    assert fy_items[0]["goodreads_rating"] == 4.27
+    assert fy_items[0]["goodreads_ratings_count"] == 1500000
+    assert fy_items[0]["goodreads_url"] == "https://www.goodreads.com/book/show/99001"
+    assert fy_items[0]["goodreads_rating_checked"] is True
+
+    tbr_items = get_recommendation_feed(db, "tbr")
+    assert tbr_items[0]["goodreads_rating"] == 4.51
+    assert tbr_items[0]["goodreads_url"] == "https://www.goodreads.com/book/show/12345"
+
+    hunt_items = get_hunt_feed(db, hunt["id"])
+    assert hunt_items[0]["goodreads_rating"] == 4.27
+    assert hunt_items[0]["goodreads_url"] == "https://www.goodreads.com/book/show/99001"
+
+
+def test_goodreads_rating_enrichment_matching_unique_backoff_and_api(tmp_path, monkeypatch):
+    from ordpresse.services.discovery.enrichment import (
+        enrich_candidates_goodreads_ratings,
+        fetch_goodreads_rating_for_book,
+        reset_goodreads_rating_backoff,
+    )
+    from ordpresse.services.discovery.store import get_book_candidate
+
+    reset_goodreads_rating_backoff()
+    db = _make_isolated_db(tmp_path, monkeypatch)
+
+    c_direct = upsert_book_candidate(db, {"goodreads_id": "111222", "title": "Direct Book", "author": "Jane Doe", "source": "cf"})
+    c_isbn = upsert_book_candidate(db, {"title": "ISBN Book", "author": "John Roe", "isbn13": "9780306406157", "source": "cf"})
+    c_search = upsert_book_candidate(db, {"title": "The Craft", "author": "M. Builder", "source": "tbr"})
+    # Candidate that collides on goodreads_id with c_direct -> must still save rating without IntegrityError
+    c_dup = upsert_book_candidate(db, {"title": "Direct Book Alt", "author": "Jane Doe", "source": "cf"})
+    c_miss = upsert_book_candidate(db, {"title": "Totally Nonexistent XYZ", "author": "Nobody Real", "source": "cf"})
+
+    calls: list[str] = []
+
+    def mock_gr(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if "/book/show/111222" in url:
+            return httpx.Response(200, text='<script type="application/ld+json">{"@type":"Book","name":"Direct Book","aggregateRating":{"ratingValue":4.12,"ratingCount":3200}}</script>')
+        if "/search" in url and "9780306406157" in url:
+            return httpx.Response(302, headers={"Location": "https://www.goodreads.com/book/show/333444-isbn-book"})
+        if "/book/show/333444" in url:
+            return httpx.Response(200, text='<script type="application/ld+json">{"@type":"Book","name":"ISBN Book","isbn":"9780306406157","aggregateRating":{"ratingValue":4.44,"ratingCount":8900}}</script>')
+        if "/search" in url and "Craft" in url:
+            return httpx.Response(
+                200,
+                text="""<table class="tableList">
+                  <tr><td>
+                    <a class="bookTitle" href="/book/show/555666-study-guide">The Craft Study Guide</a>
+                    <a class="authorName">M. Builder</a>
+                    <span class="minirating">1.50 avg rating — 50 ratings</span>
+                  </td></tr>
+                  <tr><td>
+                    <a class="bookTitle" href="/book/show/555667-wrong-author">The Craft</a>
+                    <a class="authorName">Other Person</a>
+                    <span class="minirating">4.99 avg rating — 900000 ratings</span>
+                  </td></tr>
+                  <tr><td>
+                    <a class="bookTitle" href="/book/show/555668-the-craft">The Craft</a>
+                    <a class="authorName">M. Builder</a>
+                    <span class="minirating">4.36 avg rating — 12,340 ratings</span>
+                  </td></tr>
+                </table>""",
+            )
+        if "/search" in url and "Direct+Book+Alt" in url:
+            return httpx.Response(
+                200,
+                text="""<table class="tableList">
+                  <tr><td>
+                    <a class="bookTitle" href="/book/show/111222-direct">Direct Book Alt</a>
+                    <a class="authorName">Jane Doe</a>
+                    <span class="minirating">4.12 avg rating — 3,200 ratings</span>
+                  </td></tr>
+                </table>""",
+            )
+        if "/search" in url and "Nonexistent" in url:
+            return httpx.Response(200, text='<table class="tableList"></table>')
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(mock_gr)
+    res = asyncio.run(enrich_candidates_goodreads_ratings(
+        db,
+        [c_direct["id"], c_isbn["id"], c_search["id"], c_dup["id"], c_miss["id"]],
+        transport=transport,
+    ))
+    assert res["rate_limited"] is False
+    assert res["fetched"] == 4
+    assert res["ratings"][str(c_direct["id"])]["goodreads_rating"] == 4.12
+    assert res["ratings"][str(c_isbn["id"])]["goodreads_rating"] == 4.44
+    assert res["ratings"][str(c_search["id"])]["goodreads_rating"] == 4.36
+    assert res["ratings"][str(c_search["id"])]["goodreads_ratings_count"] == 12340
+    # UNIQUE collision handled safely: rating saved, goodreads_id NOT stolen
+    assert res["ratings"][str(c_dup["id"])]["goodreads_rating"] == 4.12
+    assert get_book_candidate(db, c_dup["id"])["goodreads_id"] == ""
+    # Genuine miss is negatively cached
+    assert res["ratings"][str(c_miss["id"])]["goodreads_rating"] is None
+    assert res["ratings"][str(c_miss["id"])]["goodreads_rating_checked"] is True
+
+    # Re-running within 7-day TTL makes ZERO HTTP calls
+    calls.clear()
+    res_cached = asyncio.run(enrich_candidates_goodreads_ratings(
+        db,
+        [c_direct["id"], c_miss["id"]],
+        transport=transport,
+    ))
+    assert calls == []
+    assert res_cached["fetched"] == 0
+    assert res_cached["ratings"][str(c_direct["id"])]["goodreads_rating"] == 4.12
+
+    # Bot challenge (HTTP 202) triggers rate_limited and does NOT negatively cache
+    c_bot = upsert_book_candidate(db, {"goodreads_id": "999888", "title": "Bot Book", "author": "Bot Auth", "source": "cf"})
+    bot_res = asyncio.run(enrich_candidates_goodreads_ratings(
+        db,
+        [c_bot["id"]],
+        transport=httpx.MockTransport(lambda req: httpx.Response(202, text="challenge")),
+    ))
+    assert bot_res["rate_limited"] is True
+    assert get_book_candidate(db, c_bot["id"])["goodreads_rating_checked_at"] == ""
+
+    # API endpoint two-zone security & validation
+    with TestClient(app) as client:
+        assert client.post("/api/discovery/goodreads-ratings", json={"candidate_ids": [1]}, headers={"CF-Connecting-IP": "1.2.3.4"}).status_code == 404
+        client.cookies.clear()
+        assert client.post("/api/discovery/goodreads-ratings", json={"candidate_ids": [1]}).status_code == 401
+        client.cookies.set("ordpresse_session", create_session_token(db))
+        assert client.post("/api/discovery/goodreads-ratings", json={"candidate_ids": []}).status_code == 422
+        assert client.post("/api/discovery/goodreads-ratings", json={"candidate_ids": [-5]}).status_code == 422
+        assert client.post("/api/discovery/goodreads-ratings", json={"candidate_ids": list(range(1, 30))}).status_code == 422
+        r_ok = client.post("/api/discovery/goodreads-ratings", json={"candidate_ids": [c_direct["id"]]})
+        assert r_ok.status_code == 200
+        assert r_ok.json()["ratings"][str(c_direct["id"])]["goodreads_rating"] == 4.12
+
+    # Regression: transient HTTP 500 on fallback title+author search must NOT negatively cache
+    c_trans = upsert_book_candidate(db, {"title": "Transient Book", "author": "Retry Author", "isbn13": "9780306406157", "source": "cf"})
+
+    def mock_transient(request: httpx.Request) -> httpx.Response:
+        if "9780306406157" in str(request.url):
+            return httpx.Response(200, text='<table class="tableList"></table>')
+        return httpx.Response(500, text="server error")
+
+    tr_res = asyncio.run(enrich_candidates_goodreads_ratings(
+        db, [c_trans["id"]], transport=httpx.MockTransport(mock_transient)
+    ))
+    assert tr_res["rate_limited"] is False
+    assert tr_res["ratings"][str(c_trans["id"])]["goodreads_rating"] is None
+    assert tr_res["ratings"][str(c_trans["id"])]["goodreads_rating_checked"] is False
+    assert get_book_candidate(db, c_trans["id"])["goodreads_rating_checked_at"] == ""

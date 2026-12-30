@@ -13,7 +13,10 @@ import httpx
 
 from ordpresse.db import Database
 from ordpresse.services.discovery.autofetch import run_auto_fetch_across_feeds, run_auto_fetch_for_feed
-from ordpresse.services.discovery.enrichment import add_hardcover_want_to_read
+from ordpresse.services.discovery.enrichment import (
+    add_hardcover_want_to_read,
+    enrich_candidates_goodreads_ratings,
+)
 from ordpresse.services.discovery.hunts import run_book_hunt
 from ordpresse.services.discovery.llm_client import LLMRateLimitError, validate_llm_base_url
 from ordpresse.services.discovery.pipeline import run_discovery_pipeline
@@ -22,6 +25,7 @@ from ordpresse.services.discovery.schemas import (
     CalibrationRespondItem,
     CandidateMarkReadPayload,
     DiscoveryConfigPatchPayload,
+    GoodreadsRatingsLookupPayload,
     HuntCreatePayload,
     HuntPatchPayload,
     SignalKeyPatchPayload,
@@ -1046,3 +1050,13 @@ def api_get_hunt_feed(
             "count": len(items),
             "items": items,
         }
+
+
+@router.post("/goodreads-ratings")
+async def api_lookup_goodreads_ratings(payload: GoodreadsRatingsLookupPayload):
+    with Database() as db:
+        return await enrich_candidates_goodreads_ratings(
+            db,
+            payload.candidate_ids,
+            force=payload.force,
+        )

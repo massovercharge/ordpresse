@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class AuthorProfile(BaseModel):
@@ -169,3 +169,23 @@ class CandidateMarkReadPayload(BaseModel):
     month: Optional[int] = Field(default=None, ge=1, le=12)
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
+
+
+class GoodreadsRatingsLookupPayload(BaseModel):
+    candidate_ids: list[int] = Field(..., min_length=1, max_length=25)
+    force: bool = False
+
+    @field_validator("candidate_ids")
+    @classmethod
+    def _validate_positive_unique_ids(cls, value: list[int]) -> list[int]:
+        out: list[int] = []
+        seen: set[int] = set()
+        for cid in value:
+            if cid <= 0:
+                raise ValueError("candidate_ids skal være positive heltal.")
+            if cid not in seen:
+                seen.add(cid)
+                out.append(cid)
+        if not out:
+            raise ValueError("Mindst ét gyldigt candidate_id kræves.")
+        return out

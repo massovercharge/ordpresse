@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import json
+import math
 import os
 import re
 import sqlite3
@@ -16,6 +17,47 @@ from ordpresse.db import Database
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+GOODREADS_RATING_MISS_TTL_DAYS = 7
+GOODREADS_RATING_HIT_TTL_DAYS = 30
+
+
+def sanitize_goodreads_rating(val: Any) -> Optional[float]:
+    """Return a finite rating strictly within (0.0, 5.0], rounded to 2 decimals, or None."""
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fval) or fval <= 0.0 or fval > 5.0:
+        return None
+    return round(fval, 2)
+
+
+def is_goodreads_rating_check_fresh(checked_at: str, *, has_rating: bool) -> bool:
+    """Return True if the last Goodreads rating lookup timestamp is still within TTL."""
+    raw = str(checked_at or "").strip()
+    if not raw:
+        return False
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    age_days = (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0
+    ttl = GOODREADS_RATING_HIT_TTL_DAYS if has_rating else GOODREADS_RATING_MISS_TTL_DAYS
+    return age_days < ttl
+
+
+def build_goodreads_url(goodreads_id: str) -> str:
+    """Return canonical public Goodreads book URL iff goodreads_id is strictly numeric."""
+    gid = str(goodreads_id or "").strip()
+    if gid and gid.isdigit():
+        return f"https://www.goodreads.com/book/show/{gid}"
+    return ""
 
 
 def normalize_author_key(author: str) -> str:
@@ -1044,6 +1086,14 @@ def upsert_author_profile(
 
 
 def _candidate_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    keys = set(row.keys())
+    raw_rating = row["goodreads_rating"] if "goodreads_rating" in keys else None
+    raw_cnt = row["goodreads_ratings_count"] if "goodreads_ratings_count" in keys else 0
+    raw_chk = row["goodreads_rating_checked_at"] if "goodreads_rating_checked_at" in keys else ""
+    try:
+        ratings_count = max(0, int(raw_cnt or 0))
+    except (TypeError, ValueError):
+        ratings_count = 0
     return {
         "id": int(row["id"]),
         "goodreads_id": str(row["goodreads_id"] or "") if row["goodreads_id"] else "",
@@ -1058,6 +1108,9 @@ def _candidate_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "pub_year": int(row["pub_year"]) if row["pub_year"] is not None else None,
         "cover_url": str(row["cover_url"] or ""),
         "source": str(row["source"] or "cf"),
+        "goodreads_rating": sanitize_goodreads_rating(raw_rating),
+        "goodreads_ratings_count": ratings_count,
+        "goodreads_rating_checked_at": str(raw_chk or ""),
         "raw_context": _parse_json_dict(row["raw_context_json"]),
         "profile": _parse_json_dict(row["profile_json"]) if row["profile_json"] else None,
         "created_at": str(row["created_at"] or ""),
@@ -1088,6 +1141,12 @@ def upsert_book_candidate(db: Database, data: dict[str, Any]) -> dict[str, Any]:
             pub_year = int(m_yr.group(1))
     cover_url = str(data.get("cover_url") or "").strip()
     source = str(data.get("source") or "cf").strip()
+    gr_rating = sanitize_goodreads_rating(data.get("goodreads_rating"))
+    try:
+        gr_ratings_count = max(0, int(data.get("goodreads_ratings_count") or 0))
+    except (TypeError, ValueError):
+        gr_ratings_count = 0
+    gr_checked_at = str(data.get("goodreads_rating_checked_at") or "").strip()
     raw_ctx = data.get("raw_context") if isinstance(data.get("raw_context"), dict) else None
     profile = data.get("profile") if isinstance(data.get("profile"), dict) else None
     now = utc_now_iso()
@@ -1148,6 +1207,9 @@ def upsert_book_candidate(db: Database, data: dict[str, Any]) -> dict[str, Any]:
                         pub_year = COALESCE(pub_year, ?),
                         cover_url = CASE WHEN cover_url = '' THEN ? ELSE cover_url END,
                         source = ?,
+                        goodreads_rating = COALESCE(?, goodreads_rating),
+                        goodreads_ratings_count = CASE WHEN ? > 0 THEN ? ELSE goodreads_ratings_count END,
+                        goodreads_rating_checked_at = CASE WHEN ? != '' THEN ? ELSE goodreads_rating_checked_at END,
                         raw_context_json = ?,
                         profile_json = ?,
                         updated_at = ?
@@ -1169,6 +1231,11 @@ def upsert_book_candidate(db: Database, data: dict[str, Any]) -> dict[str, Any]:
                         pub_year,
                         cover_url,
                         eff_source,
+                        gr_rating,
+                        gr_ratings_count,
+                        gr_ratings_count,
+                        gr_checked_at,
+                        gr_checked_at,
                         json.dumps(merged_ctx, ensure_ascii=False),
                         eff_profile_json,
                         now,
@@ -1185,8 +1252,9 @@ def upsert_book_candidate(db: Database, data: dict[str, Any]) -> dict[str, Any]:
                     INSERT INTO book_candidates (
                         goodreads_id, hardcover_id, openlibrary_key, isbn13, normalized_key,
                         title, author, language, pages, pub_year, cover_url, source,
+                        goodreads_rating, goodreads_ratings_count, goodreads_rating_checked_at,
                         raw_context_json, profile_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         gr_id,
@@ -1201,6 +1269,9 @@ def upsert_book_candidate(db: Database, data: dict[str, Any]) -> dict[str, Any]:
                         pub_year,
                         cover_url,
                         source,
+                        gr_rating,
+                        gr_ratings_count,
+                        gr_checked_at,
                         json.dumps(raw_ctx or {}, ensure_ascii=False),
                         json.dumps(profile, ensure_ascii=False) if profile else "",
                         now,
@@ -1252,6 +1323,10 @@ def update_candidate_context_and_profile(
         ol_key = str(existing["openlibrary_key"] or "")
         hc_id = str(existing["hardcover_id"] or "")
         isbn13 = str(existing["isbn13"] or "")
+        gr_id = str(existing["goodreads_id"] or "") if existing["goodreads_id"] else ""
+        gr_rating = sanitize_goodreads_rating(existing["goodreads_rating"])
+        gr_ratings_count = max(0, int(existing["goodreads_ratings_count"] or 0))
+        gr_checked_at = str(existing["goodreads_rating_checked_at"] or "")
         if extra_meta:
             new_lang = normalize_lang_code(str(extra_meta.get("language") or ""))
             if new_lang and (not lang or (len(lang) > 2 and new_lang in SUPPORTED_DISCOVERY_LANGUAGES)):
@@ -1273,6 +1348,26 @@ def update_candidate_context_and_profile(
                 hc_id = str(extra_meta["hardcover_id"]).strip()
             if not isbn13 and extra_meta.get("isbn13"):
                 isbn13 = str(extra_meta["isbn13"]).strip()
+            cand_gr_id = str(extra_meta.get("goodreads_id") or "").strip()
+            if not gr_id and cand_gr_id and cand_gr_id.isdigit():
+                other = db.cache_conn.execute(
+                    "SELECT id FROM book_candidates WHERE goodreads_id = ? AND id != ?",
+                    (cand_gr_id, int(candidate_id)),
+                ).fetchone()
+                if other is None:
+                    gr_id = cand_gr_id
+            new_gr_rating = sanitize_goodreads_rating(extra_meta.get("goodreads_rating"))
+            if new_gr_rating is not None:
+                gr_rating = new_gr_rating
+            if extra_meta.get("goodreads_ratings_count"):
+                try:
+                    new_cnt = max(0, int(extra_meta["goodreads_ratings_count"]))
+                    if new_cnt > 0:
+                        gr_ratings_count = new_cnt
+                except (TypeError, ValueError):
+                    pass
+            if extra_meta.get("goodreads_rating_checked_at"):
+                gr_checked_at = str(extra_meta["goodreads_rating_checked_at"]).strip()
 
         with db.cache_conn:
             db.cache_conn.execute(
@@ -1287,6 +1382,10 @@ def update_candidate_context_and_profile(
                     openlibrary_key = ?,
                     hardcover_id = ?,
                     isbn13 = ?,
+                    goodreads_id = ?,
+                    goodreads_rating = ?,
+                    goodreads_ratings_count = ?,
+                    goodreads_rating_checked_at = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -1300,6 +1399,10 @@ def update_candidate_context_and_profile(
                     ol_key,
                     hc_id,
                     isbn13,
+                    gr_id or None,
+                    gr_rating,
+                    gr_ratings_count,
+                    gr_checked_at,
                     now,
                     int(candidate_id),
                 ),
@@ -1308,6 +1411,131 @@ def update_candidate_context_and_profile(
             "SELECT * FROM book_candidates WHERE id = ?", (int(candidate_id),)
         ).fetchone()
     return _candidate_row_to_dict(row) if row else None
+
+
+def update_candidate_goodreads_rating(
+    db: Database,
+    candidate_id: int,
+    *,
+    rating: Optional[float] = None,
+    ratings_count: int = 0,
+    goodreads_id: str = "",
+    checked_at: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Atomically persist Goodreads average rating metadata onto a book_candidates row."""
+    clean_rating = sanitize_goodreads_rating(rating)
+    try:
+        clean_cnt = max(0, int(ratings_count or 0))
+    except (TypeError, ValueError):
+        clean_cnt = 0
+    clean_gid = str(goodreads_id or "").strip()
+    eff_checked = str(checked_at).strip() if checked_at is not None else utc_now_iso()
+    now = utc_now_iso()
+
+    with db._write_lock:
+        existing = db.cache_conn.execute(
+            "SELECT id, goodreads_id, goodreads_rating, goodreads_ratings_count FROM book_candidates WHERE id = ?",
+            (int(candidate_id),),
+        ).fetchone()
+        if existing is None:
+            return None
+        safe_gid: Optional[str] = None
+        if clean_gid and clean_gid.isdigit() and not existing["goodreads_id"]:
+            other = db.cache_conn.execute(
+                "SELECT id FROM book_candidates WHERE goodreads_id = ? AND id != ?",
+                (clean_gid, int(candidate_id)),
+            ).fetchone()
+            if other is None:
+                safe_gid = clean_gid
+        with db.cache_conn:
+            db.cache_conn.execute(
+                """
+                UPDATE book_candidates SET
+                    goodreads_id = COALESCE(goodreads_id, ?),
+                    goodreads_rating = COALESCE(?, goodreads_rating),
+                    goodreads_ratings_count = CASE WHEN ? > 0 THEN ? ELSE goodreads_ratings_count END,
+                    goodreads_rating_checked_at = CASE WHEN ? != '' THEN ? ELSE goodreads_rating_checked_at END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    safe_gid,
+                    clean_rating,
+                    clean_cnt,
+                    clean_cnt,
+                    eff_checked,
+                    eff_checked,
+                    now,
+                    int(candidate_id),
+                ),
+            )
+        row = db.cache_conn.execute(
+            "SELECT * FROM book_candidates WHERE id = ?", (int(candidate_id),)
+        ).fetchone()
+    return _candidate_row_to_dict(row) if row else None
+
+
+def _build_wtr_rating_index(db: Database) -> dict[str, dict[str, dict[str, Any]]]:
+    """Build a zero-HTTP lookup index of Goodreads ratings from cached Want-to-Read rows."""
+    by_gid: dict[str, dict[str, Any]] = {}
+    by_isbn: dict[str, dict[str, Any]] = {}
+    by_norm: dict[str, dict[str, Any]] = {}
+    rows = db.cache_conn.execute(
+        """
+        SELECT goodreads_book_id, isbn13, norm_key, avg_rating, ratings_count
+        FROM goodreads_want_to_read
+        WHERE avg_rating IS NOT NULL AND avg_rating > 0
+        """
+    ).fetchall()
+    for r in rows:
+        rating = sanitize_goodreads_rating(r["avg_rating"])
+        if rating is None:
+            continue
+        gid = str(r["goodreads_book_id"] or "").strip()
+        isbn = str(r["isbn13"] or "").strip()
+        nk = str(r["norm_key"] or "").strip()
+        entry = {
+            "goodreads_id": gid if gid.isdigit() else "",
+            "avg_rating": rating,
+            "ratings_count": max(0, int(r["ratings_count"] or 0)),
+        }
+        if gid and gid.isdigit() and gid not in by_gid:
+            by_gid[gid] = entry
+        if isbn and isbn not in by_isbn:
+            by_isbn[isbn] = entry
+        if nk and nk not in by_norm:
+            by_norm[nk] = entry
+    return {"by_gid": by_gid, "by_isbn": by_isbn, "by_norm": by_norm}
+
+
+def _lookup_wtr_rating(cand: dict[str, Any], wtr_rating_index: dict[str, dict[str, dict[str, Any]]]) -> Optional[dict[str, Any]]:
+    gid = str(cand.get("goodreads_id") or "").strip()
+    if gid and gid in wtr_rating_index["by_gid"]:
+        return wtr_rating_index["by_gid"][gid]
+    isbn = str(cand.get("isbn13") or "").strip()
+    if isbn and isbn in wtr_rating_index["by_isbn"]:
+        return wtr_rating_index["by_isbn"][isbn]
+    nk = str(cand.get("normalized_key") or "").strip()
+    if nk and nk in wtr_rating_index["by_norm"]:
+        return wtr_rating_index["by_norm"][nk]
+    return None
+
+
+def _hydrate_feed_item_rating(cand: dict[str, Any], wtr_rating_index: dict[str, dict[str, dict[str, Any]]]) -> None:
+    """Attach Goodreads rating, URL, and checked flag to a feed item (zero HTTP)."""
+    if cand.get("goodreads_rating") is None:
+        wtr_hit = _lookup_wtr_rating(cand, wtr_rating_index)
+        if wtr_hit is not None:
+            cand["goodreads_rating"] = wtr_hit["avg_rating"]
+            if int(cand.get("goodreads_ratings_count") or 0) <= 0 and int(wtr_hit.get("ratings_count") or 0) > 0:
+                cand["goodreads_ratings_count"] = int(wtr_hit["ratings_count"])
+            if not cand.get("goodreads_id") and wtr_hit.get("goodreads_id"):
+                cand["goodreads_id"] = str(wtr_hit["goodreads_id"])
+    cand["goodreads_url"] = build_goodreads_url(str(cand.get("goodreads_id") or ""))
+    cand["goodreads_rating_checked"] = bool(
+        cand.get("goodreads_rating") is not None
+        or is_goodreads_rating_check_fresh(str(cand.get("goodreads_rating_checked_at") or ""), has_rating=False)
+    )
 
 
 def list_book_candidates(
@@ -2177,6 +2405,7 @@ def get_recommendation_feed(
     blocked_genres = {g.lower() for g in cfg["blocked_genres"]}
     excl_index = get_exclusion_index(db)
     wtr_gr, wtr_norm = _get_wtr_sets(db)
+    wtr_rating_index = _build_wtr_rating_index(db)
     archive_index = build_archive_index(db)
     af_map = get_auto_fetch_map(db)
     lang_filter = normalize_lang_code(language) if language and language.lower() != "all" else ""
@@ -2253,6 +2482,7 @@ def get_recommendation_feed(
         cand["is_wildcard_rescue"] = bool(row["is_wildcard_rescue"])
         cand["updated_at"] = str(row["rec_updated_at"] or cand["updated_at"])
         cand["in_want_to_read"] = bool((gr_id and gr_id in wtr_gr) or (nk and nk in wtr_norm))
+        _hydrate_feed_item_rating(cand, wtr_rating_index)
         af = af_map.get(int(cand["id"]))
         af_md5 = str(af["md5"]) if af else ""
         cand["in_archive"] = find_archive_book_match(
@@ -2539,6 +2769,7 @@ def get_hunt_feed(
     blocked_genres = {g.lower() for g in cfg["blocked_genres"]}
     excl_index = get_exclusion_index(db)
     wtr_gr, wtr_norm = _get_wtr_sets(db)
+    wtr_rating_index = _build_wtr_rating_index(db)
     archive_index = build_archive_index(db)
     af_map = get_auto_fetch_map(db)
     hunt_row = db.cache_conn.execute("SELECT languages_json FROM book_hunts WHERE id = ?", (int(hunt_id),)).fetchone()
@@ -2619,6 +2850,7 @@ def get_hunt_feed(
         cand["match_reason"] = cand["evidence_summary"] or cand["taste_match_reason"]
         cand["evaluated_at"] = str(row["evaluated_at"] or "")
         cand["in_want_to_read"] = bool((gr_id and gr_id in wtr_gr) or (nk and nk in wtr_norm))
+        _hydrate_feed_item_rating(cand, wtr_rating_index)
         af = af_map.get(int(cand["id"]))
         af_md5 = str(af["md5"]) if af else ""
         cand["in_archive"] = find_archive_book_match(

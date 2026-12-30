@@ -6,9 +6,11 @@ import asyncio
 from difflib import SequenceMatcher
 import json
 import logging
+import math
 import re
+import time
 from typing import Any, Optional
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 
 import httpx
 
@@ -22,14 +24,30 @@ from ordpresse.services.discovery.llm_client import (
 )
 from ordpresse.services.discovery.schemas import AuthorProfile, BookProfile
 from ordpresse.services.discovery.store import (
+    _build_wtr_rating_index,
+    _lookup_wtr_rating,
+    build_goodreads_url,
     detect_title_language_hint,
     get_author_profile,
+    get_book_candidate,
+    is_goodreads_rating_check_fresh,
     normalize_lang_code,
     normalize_preferred_languages,
+    sanitize_goodreads_rating,
     update_candidate_context_and_profile,
+    update_candidate_goodreads_rating,
     upsert_author_profile,
+    utc_now_iso,
 )
-from ordpresse.services.goodreads_sync import parse_book_page_discovery_context
+from ordpresse.services.goodreads_sync import (
+    BROWSER_USER_AGENT,
+    is_bot_challenge_response,
+    is_login_response,
+    normalize_isbn,
+    parse_book_page_discovery_context,
+    parse_book_page_html,
+    parse_search_results_html,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -876,6 +894,293 @@ async def add_hardcover_want_to_read(
         return {"synced": False, "hardcover_id": str(book_id_int), "detail": str(exc)[:200]}
 
 
+GOODREADS_RATING_BACKOFF_SECONDS = 300.0
+_GR_RATING_BACKOFF_UNTIL: float = 0.0
+
+_DERIVATIVE_KEYWORDS = (
+    "study guide",
+    "summary",
+    "workbook",
+    "teacher's guide",
+    "cliffsnotes",
+    "sparknotes",
+    "box set",
+    "boxed set",
+    "omnibus",
+)
+
+
+def reset_goodreads_rating_backoff() -> None:
+    """Reset the in-process Goodreads public rating backoff timer (used in tests)."""
+    global _GR_RATING_BACKOFF_UNTIL
+    _GR_RATING_BACKOFF_UNTIL = 0.0
+
+
+def _is_derivative_book(hit_title: str, hit_format: str, target_title: str) -> bool:
+    hay = f"{hit_title} {hit_format}".lower()
+    target_low = (target_title or "").lower()
+    return any(kw in hay and kw not in target_low for kw in _DERIVATIVE_KEYWORDS)
+
+
+def _clean_gr_search_title(title: str) -> str:
+    t = re.sub(r"\[[^\]]*\]", " ", str(title or "").strip())
+    t = re.sub(
+        r"\((?:[^)]*(?:edition|ed\.|udgave|epub|pdf|mobi|azw3|unabridged|abridged|illustrated)[^)]*)\)",
+        " ",
+        t,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _clean_gr_search_author(author: str) -> str:
+    a = re.sub(r"\s*\((?:author|auth\.|ed\.|editor|translator)\)", "", str(author or "").strip(), flags=re.I)
+    if a.lower() in ("unknown", "unknown author", "ukendt", "ukendt forfatter", "n/a"):
+        return ""
+    return re.sub(r"\s+", " ", a).strip()
+
+
+def _is_gr_rate_limited(resp: httpx.Response) -> bool:
+    if resp.status_code in (202, 429, 403):
+        return True
+    if is_bot_challenge_response(resp.status_code, resp.text or ""):
+        return True
+    if resp.status_code == 200 and is_login_response(resp.text or "", str(resp.url)):
+        return True
+    return False
+
+
+async def fetch_goodreads_rating_for_book(
+    client: httpx.AsyncClient,
+    *,
+    goodreads_id: str = "",
+    isbn13: str = "",
+    title: str = "",
+    author: str = "",
+) -> dict[str, Any]:
+    """Fetch public Goodreads average star rating & count with strict matching (no cookies)."""
+    headers = {
+        "User-Agent": BROWSER_USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9,da;q=0.8",
+    }
+    gid = str(goodreads_id or "").strip()
+    gid_num = gid if gid.isdigit() else ""
+    valid_isbn13, _ = normalize_isbn(str(isbn13 or ""))
+    clean_title = _clean_gr_search_title(title)
+    clean_author = _clean_gr_search_author(author)
+    had_authoritative_200 = False
+    had_transient_error = False
+
+    def _result(
+        *,
+        out_gid: str = "",
+        avg_rating: Optional[float] = None,
+        ratings_count: int = 0,
+        checked: bool = False,
+        rate_limited: bool = False,
+    ) -> dict[str, Any]:
+        clean_out_gid = out_gid if (out_gid and out_gid.isdigit()) else gid_num
+        return {
+            "goodreads_id": clean_out_gid,
+            "avg_rating": sanitize_goodreads_rating(avg_rating),
+            "ratings_count": max(0, int(ratings_count or 0)),
+            "checked": bool(checked),
+            "rate_limited": bool(rate_limited),
+        }
+
+    # Step 1: Direct book page when numeric goodreads_id is known
+    if gid_num:
+        try:
+            resp = await client.get(
+                f"https://www.goodreads.com/book/show/{gid_num}",
+                headers=headers,
+                follow_redirects=True,
+                timeout=6.0,
+            )
+            if _is_gr_rate_limited(resp):
+                return _result(rate_limited=True)
+            if resp.status_code == 200 and resp.text:
+                info = parse_book_page_html(resp.text, fallback_book_id=gid_num)
+                avg = sanitize_goodreads_rating(info.get("avg_rating"))
+                cnt = max(0, int(info.get("ratings_count") or 0))
+                out_gid = str(info.get("goodreads_book_id") or gid_num).strip()
+                if avg is not None:
+                    return _result(out_gid=out_gid, avg_rating=avg, ratings_count=cnt, checked=True)
+                if info.get("title"):
+                    had_authoritative_200 = True
+            elif resp.status_code >= 500:
+                had_transient_error = True
+        except Exception:
+            had_transient_error = True
+
+    async def _match_search_hits(hits: list[dict[str, Any]], *, is_isbn_search: bool) -> dict[str, Any] | None:
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for hit in hits:
+            if not isinstance(hit, dict):
+                continue
+            h_gid = str(hit.get("goodreads_book_id") or "").strip()
+            h_title = str(hit.get("title") or "").strip()
+            h_author = str(hit.get("author") or "").strip()
+            h_fmt = str(hit.get("edition_format") or "").strip()
+            if not h_gid or not h_gid.isdigit() or not h_title:
+                continue
+            if _is_derivative_book(h_title, h_fmt, clean_title):
+                continue
+            if not is_isbn_search:
+                t_sim = _title_similarity(clean_title, h_title)
+                if t_sim < 0.72:
+                    continue
+                if clean_author:
+                    a_sim = _author_match_score(clean_author, h_author)
+                    if a_sim < 0.55:
+                        continue
+                else:
+                    a_sim = 0.7
+            else:
+                if clean_title:
+                    t_sim = _title_similarity(clean_title, h_title)
+                    if t_sim < 0.55:
+                        continue
+                else:
+                    t_sim = 1.0
+                if clean_author and h_author:
+                    a_sim = _author_match_score(clean_author, h_author)
+                else:
+                    a_sim = 0.8
+            cnt = max(0, int(hit.get("ratings_count") or 0))
+            is_audio = any(kw in f"{h_title} {h_fmt}".lower() for kw in ("audiobook", "audible", "audio cd"))
+            score = (
+                t_sim * 0.65
+                + a_sim * 0.35
+                + (0.05 if not is_audio else 0.0)
+                + min(0.05, math.log10(cnt + 1) * 0.008)
+            )
+            scored.append((score, hit))
+
+        if not scored:
+            return None
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        best = scored[0][1]
+        best_gid = str(best.get("goodreads_book_id") or "").strip()
+        best_avg = sanitize_goodreads_rating(best.get("avg_rating"))
+        best_cnt = max(0, int(best.get("ratings_count") or 0))
+        if best_avg is not None:
+            return _result(out_gid=best_gid, avg_rating=best_avg, ratings_count=best_cnt, checked=True)
+
+        # Fetch book page once to extract JSON-LD/DOM rating
+        try:
+            b_resp = await client.get(
+                f"https://www.goodreads.com/book/show/{best_gid}",
+                headers=headers,
+                follow_redirects=True,
+                timeout=6.0,
+            )
+            if _is_gr_rate_limited(b_resp):
+                return _result(rate_limited=True)
+            if b_resp.status_code == 200 and b_resp.text:
+                b_info = parse_book_page_html(b_resp.text, fallback_book_id=best_gid)
+                b_avg = sanitize_goodreads_rating(b_info.get("avg_rating"))
+                b_cnt = max(best_cnt, int(b_info.get("ratings_count") or 0))
+                b_gid = str(b_info.get("goodreads_book_id") or best_gid).strip()
+                return _result(
+                    out_gid=b_gid,
+                    avg_rating=b_avg,
+                    ratings_count=b_cnt,
+                    checked=(b_avg is not None or bool(b_info.get("title"))),
+                )
+        except Exception:
+            pass
+        return None
+
+    # Step 2: ISBN-13 search when no rating found yet
+    if valid_isbn13:
+        try:
+            resp = await client.get(
+                f"https://www.goodreads.com/search?q={quote_plus(valid_isbn13)}",
+                headers=headers,
+                follow_redirects=True,
+                timeout=6.0,
+            )
+            if _is_gr_rate_limited(resp):
+                return _result(rate_limited=True)
+            if resp.status_code == 200 and resp.text:
+                had_authoritative_200 = True
+                if "/book/show/" in str(resp.url):
+                    m_url = re.search(r"/book/show/(\d+)", str(resp.url))
+                    info = parse_book_page_html(resp.text, fallback_book_id=m_url.group(1) if m_url else "")
+                    parsed_isbn, _ = normalize_isbn(str(info.get("isbn13") or ""))
+                    parsed_title = str(info.get("title") or "")
+                    parsed_author = str(info.get("author") or "")
+                    if parsed_isbn and parsed_isbn == valid_isbn13:
+                        isbn_match_ok = True
+                    elif parsed_isbn and parsed_isbn != valid_isbn13:
+                        t_ok = bool(clean_title) and (_title_similarity(clean_title, parsed_title) >= 0.72)
+                        a_ok = (not clean_author) or (_author_match_score(clean_author, parsed_author) >= 0.55)
+                        isbn_match_ok = t_ok and a_ok
+                    else:
+                        isbn_match_ok = (not clean_title) or (_title_similarity(clean_title, parsed_title) >= 0.55)
+                    if isbn_match_ok:
+                        avg = sanitize_goodreads_rating(info.get("avg_rating"))
+                        if avg is not None:
+                            return _result(
+                                out_gid=str(info.get("goodreads_book_id") or ""),
+                                avg_rating=avg,
+                                ratings_count=int(info.get("ratings_count") or 0),
+                                checked=True,
+                            )
+                else:
+                    hits = parse_search_results_html(resp.text)
+                    matched = await _match_search_hits(hits, is_isbn_search=True)
+                    if matched is not None:
+                        return matched
+            elif resp.status_code >= 500:
+                had_transient_error = True
+        except Exception:
+            had_transient_error = True
+
+    # Step 3: Title + Author search when no rating found yet
+    if clean_title:
+        query = f"{clean_title} {clean_author}".strip()
+        try:
+            resp = await client.get(
+                f"https://www.goodreads.com/search?q={quote_plus(query)}",
+                headers=headers,
+                follow_redirects=True,
+                timeout=6.0,
+            )
+            if _is_gr_rate_limited(resp):
+                return _result(rate_limited=True)
+            if resp.status_code == 200 and resp.text:
+                had_authoritative_200 = True
+                if "/book/show/" in str(resp.url):
+                    m_url = re.search(r"/book/show/(\d+)", str(resp.url))
+                    info = parse_book_page_html(resp.text, fallback_book_id=m_url.group(1) if m_url else "")
+                    parsed_title = str(info.get("title") or "")
+                    parsed_author = str(info.get("author") or "")
+                    t_ok = _title_similarity(clean_title, parsed_title) >= 0.72
+                    a_ok = (not clean_author) or (_author_match_score(clean_author, parsed_author) >= 0.55)
+                    if t_ok and a_ok:
+                        avg = sanitize_goodreads_rating(info.get("avg_rating"))
+                        return _result(
+                            out_gid=str(info.get("goodreads_book_id") or ""),
+                            avg_rating=avg,
+                            ratings_count=int(info.get("ratings_count") or 0),
+                            checked=True,
+                        )
+                else:
+                    hits = parse_search_results_html(resp.text)
+                    matched = await _match_search_hits(hits, is_isbn_search=False)
+                    if matched is not None:
+                        return matched
+            elif resp.status_code >= 500:
+                had_transient_error = True
+        except Exception:
+            had_transient_error = True
+
+    return _result(checked=(had_authoritative_200 and not had_transient_error), rate_limited=False)
+
+
 async def fetch_goodreads_book_context(
     client: httpx.AsyncClient,
     goodreads_id: str,
@@ -887,11 +1192,11 @@ async def fetch_goodreads_book_context(
     try:
         resp = await client.get(
             f"https://www.goodreads.com/book/show/{gid}",
-            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/126.0.0.0 Safari/537.36"},
+            headers={"User-Agent": BROWSER_USER_AGENT},
             follow_redirects=True,
             timeout=6.0,
         )
-        if resp.status_code != 200 or not resp.text:
+        if _is_gr_rate_limited(resp) or resp.status_code != 200 or not resp.text:
             return {}
         return parse_book_page_discovery_context(resp.text, current_book_id=gid)
     except Exception:
@@ -1149,6 +1454,43 @@ async def gather_book_raw_context(
                     ctx["critical_reviews"] = gr_ctx["critical_reviews"][:2]
                 if gr_ctx.get("similar_books"):
                     ctx["similar_books"] = gr_ctx["similar_books"][:10]
+                gr_avg = sanitize_goodreads_rating(gr_ctx.get("avg_rating"))
+                if gr_avg is not None:
+                    meta_updates["goodreads_rating"] = gr_avg
+                    meta_updates["goodreads_rating_checked_at"] = utc_now_iso()
+                    if int(gr_ctx.get("ratings_count") or 0) > 0:
+                        meta_updates["goodreads_ratings_count"] = int(gr_ctx["ratings_count"])
+
+        # Fallback public Goodreads rating lookup when still missing and not freshly checked
+        global _GR_RATING_BACKOFF_UNTIL
+        existing_gr_rating = sanitize_goodreads_rating(
+            meta_updates.get("goodreads_rating") or candidate.get("goodreads_rating")
+        )
+        already_checked = is_goodreads_rating_check_fresh(
+            str(candidate.get("goodreads_rating_checked_at") or ""),
+            has_rating=(existing_gr_rating is not None),
+        )
+        backoff_open = transport is None and time.monotonic() < _GR_RATING_BACKOFF_UNTIL
+        if existing_gr_rating is None and not already_checked and not backoff_open:
+            gr_res = await fetch_goodreads_rating_for_book(
+                client,
+                goodreads_id=gr_id,
+                isbn13=str(meta_updates.get("isbn13") or isbn13 or ""),
+                title=title,
+                author=author,
+            )
+            if gr_res.get("rate_limited"):
+                if transport is None:
+                    _GR_RATING_BACKOFF_UNTIL = time.monotonic() + GOODREADS_RATING_BACKOFF_SECONDS
+            else:
+                if gr_res.get("avg_rating") is not None:
+                    meta_updates["goodreads_rating"] = gr_res["avg_rating"]
+                    if int(gr_res.get("ratings_count") or 0) > 0:
+                        meta_updates["goodreads_ratings_count"] = int(gr_res["ratings_count"])
+                if gr_res.get("goodreads_id"):
+                    meta_updates["goodreads_id"] = str(gr_res["goodreads_id"])
+                if gr_res.get("checked"):
+                    meta_updates["goodreads_rating_checked_at"] = utc_now_iso()
 
         if not ctx.get("wikipedia_extract"):
             wiki = await fetch_wikipedia_book_sections(client, title, author)
@@ -1443,3 +1785,141 @@ async def profile_candidates_concurrently(
                 out_by_id[int(updated["id"])] = updated
 
         return [out_by_id.get(int(c["id"]), c) for c in candidates]
+
+
+async def enrich_candidates_goodreads_ratings(
+    db: Database,
+    candidate_ids: list[int],
+    *,
+    force: bool = False,
+    concurrency: int = 3,
+    transport: Optional[httpx.AsyncBaseTransport] = None,
+) -> dict[str, Any]:
+    """Hydrate missing Goodreads average ratings for a bounded list of candidate IDs."""
+    global _GR_RATING_BACKOFF_UNTIL
+    dedup_ids: list[int] = []
+    seen: set[int] = set()
+    for raw_id in candidate_ids or []:
+        try:
+            cid = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if cid > 0 and cid not in seen:
+            seen.add(cid)
+            dedup_ids.append(cid)
+        if len(dedup_ids) >= 25:
+            break
+
+    if not dedup_ids:
+        return {"ratings": {}, "fetched": 0, "rate_limited": False}
+
+    wtr_rating_index = _build_wtr_rating_index(db)
+    ratings_out: dict[str, dict[str, Any]] = {}
+    to_fetch: list[dict[str, Any]] = []
+
+    def _entry_from_cand(c: dict[str, Any]) -> dict[str, Any]:
+        gid = str(c.get("goodreads_id") or "").strip()
+        avg = sanitize_goodreads_rating(c.get("goodreads_rating"))
+        cnt = max(0, int(c.get("goodreads_ratings_count") or 0))
+        chk_at = str(c.get("goodreads_rating_checked_at") or "")
+        return {
+            "goodreads_rating": avg,
+            "goodreads_ratings_count": cnt,
+            "goodreads_id": gid,
+            "goodreads_url": build_goodreads_url(gid),
+            "goodreads_rating_checked": bool(
+                avg is not None or is_goodreads_rating_check_fresh(chk_at, has_rating=False)
+            ),
+        }
+
+    for cid in dedup_ids:
+        cand = get_book_candidate(db, cid)
+        if cand is None:
+            continue
+        if cand.get("goodreads_rating") is None:
+            wtr_hit = _lookup_wtr_rating(cand, wtr_rating_index)
+            if wtr_hit is not None:
+                updated = update_candidate_goodreads_rating(
+                    db,
+                    cid,
+                    rating=wtr_hit["avg_rating"],
+                    ratings_count=int(wtr_hit.get("ratings_count") or 0),
+                    goodreads_id=str(wtr_hit.get("goodreads_id") or ""),
+                    checked_at=utc_now_iso(),
+                )
+                cand = updated or cand
+        entry = _entry_from_cand(cand)
+        ratings_out[str(cid)] = entry
+
+        has_fresh_rating = (
+            cand.get("goodreads_rating") is not None
+            and is_goodreads_rating_check_fresh(
+                str(cand.get("goodreads_rating_checked_at") or ""),
+                has_rating=True,
+            )
+        )
+        has_fresh_miss = (
+            cand.get("goodreads_rating") is None
+            and is_goodreads_rating_check_fresh(
+                str(cand.get("goodreads_rating_checked_at") or ""),
+                has_rating=False,
+            )
+        )
+        if not force and (cand.get("goodreads_rating") is not None or has_fresh_rating or has_fresh_miss):
+            continue
+        to_fetch.append(cand)
+
+    if not to_fetch:
+        return {"ratings": ratings_out, "fetched": 0, "rate_limited": False}
+
+    if transport is None and time.monotonic() < _GR_RATING_BACKOFF_UNTIL:
+        return {"ratings": ratings_out, "fetched": 0, "rate_limited": True}
+
+    sem = asyncio.Semaphore(max(1, int(concurrency)))
+    stop_event = asyncio.Event()
+    fetched_count = 0
+    rate_limited = False
+
+    kwargs: dict[str, Any] = {"timeout": httpx.Timeout(8.0, connect=5.0), "follow_redirects": True}
+    if transport is not None:
+        kwargs["transport"] = transport
+
+    async with httpx.AsyncClient(**kwargs) as client:
+        async def _lookup_one(cand: dict[str, Any]) -> None:
+            nonlocal fetched_count, rate_limited
+            if stop_event.is_set():
+                return
+            async with sem:
+                if stop_event.is_set():
+                    return
+                res = await fetch_goodreads_rating_for_book(
+                    client,
+                    goodreads_id=str(cand.get("goodreads_id") or ""),
+                    isbn13=str(cand.get("isbn13") or ""),
+                    title=str(cand.get("title") or ""),
+                    author=str(cand.get("author") or ""),
+                )
+                if res.get("rate_limited"):
+                    rate_limited = True
+                    stop_event.set()
+                    if transport is None:
+                        _GR_RATING_BACKOFF_UNTIL = time.monotonic() + GOODREADS_RATING_BACKOFF_SECONDS
+                    return
+                cid = int(cand["id"])
+                if res.get("checked") or res.get("avg_rating") is not None:
+                    updated = update_candidate_goodreads_rating(
+                        db,
+                        cid,
+                        rating=res.get("avg_rating"),
+                        ratings_count=int(res.get("ratings_count") or 0),
+                        goodreads_id=str(res.get("goodreads_id") or ""),
+                        checked_at=utc_now_iso(),
+                    )
+                    if updated is not None:
+                        ratings_out[str(cid)] = _entry_from_cand(updated)
+                        if res.get("avg_rating") is not None:
+                            fetched_count += 1
+
+        await asyncio.gather(*(_lookup_one(c) for c in to_fetch))
+
+    return {"ratings": ratings_out, "fetched": fetched_count, "rate_limited": rate_limited}

@@ -21,6 +21,7 @@ from ordpresse.services.discovery.store import (
     upsert_book_candidate,
     upsert_signal,
 )
+from ordpresse.services.goodreads_sync import parse_goodreads_avg_rating
 
 logger = logging.getLogger(__name__)
 
@@ -706,6 +707,8 @@ async def sync_discovery_signals(
                 "pages": int(wtr.get("num_pages") or 0),
                 "pub_year": wtr.get("pub_year"),
                 "cover_url": str(wtr.get("cover_url") or ""),
+                "goodreads_rating": parse_goodreads_avg_rating(wtr.get("avg_rating")),
+                "goodreads_ratings_count": int(wtr.get("ratings_count") or 0),
                 "source": "tbr",
             },
         )
@@ -820,6 +823,7 @@ def import_goodreads_csv(db: Database, csv_text: str) -> dict[str, Any]:
             pages = 0
         pub_year_raw = str(row.get("Original Publication Year") or row.get("Year Published") or "").strip()
         sig_date = str(row.get("Date Read") or row.get("Date Added") or "").strip().replace("/", "-")
+        avg_rating = parse_goodreads_avg_rating(row.get("Average Rating"))
         raw_rating = str(row.get("My Rating") or "0").strip()
         mapped = _float_rating_to_signal(raw_rating)
         norm_key = db.normalize_book_key(title, author)
@@ -845,6 +849,7 @@ def import_goodreads_csv(db: Database, csv_text: str) -> dict[str, Any]:
                         "language": infer_language_hint(title, review_text),
                         "pages": pages,
                         "pub_year": pub_year_raw or None,
+                        "goodreads_rating": avg_rating,
                         "source": "signal",
                         "raw_context": {"user_review": review_text} if review_text else None,
                     },
@@ -883,6 +888,7 @@ def import_goodreads_csv(db: Database, csv_text: str) -> dict[str, Any]:
                         "language": infer_language_hint(title),
                         "pages": pages,
                         "pub_year": pub_year_raw or None,
+                        "goodreads_rating": avg_rating,
                         "source": "signal",
                     },
                 )
@@ -913,6 +919,7 @@ def import_goodreads_csv(db: Database, csv_text: str) -> dict[str, Any]:
                     "language": infer_language_hint(title),
                     "pages": pages,
                     "pub_year": pub_year_raw or None,
+                    "goodreads_rating": avg_rating,
                     "source": "tbr",
                 },
             )
@@ -923,8 +930,8 @@ def import_goodreads_csv(db: Database, csv_text: str) -> dict[str, Any]:
                             """
                             INSERT INTO goodreads_want_to_read (
                                 goodreads_book_id, work_id, title, author, norm_key, isbn13, isbn10,
-                                num_pages, pub_year, edition_format, cover_url, ratings_count, review_id, fetched_at
-                            ) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, '', '', 0, '', ?)
+                                num_pages, pub_year, edition_format, cover_url, ratings_count, avg_rating, review_id, fetched_at
+                            ) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, '', '', 0, ?, '', ?)
                             ON CONFLICT(goodreads_book_id) DO UPDATE SET
                                 title = excluded.title,
                                 author = excluded.author,
@@ -932,6 +939,7 @@ def import_goodreads_csv(db: Database, csv_text: str) -> dict[str, Any]:
                                 isbn13 = COALESCE(NULLIF(excluded.isbn13, ''), goodreads_want_to_read.isbn13),
                                 num_pages = CASE WHEN excluded.num_pages > 0 THEN excluded.num_pages ELSE goodreads_want_to_read.num_pages END,
                                 pub_year = COALESCE(NULLIF(excluded.pub_year, ''), goodreads_want_to_read.pub_year),
+                                avg_rating = COALESCE(excluded.avg_rating, goodreads_want_to_read.avg_rating),
                                 fetched_at = excluded.fetched_at
                             """,
                             (
@@ -943,6 +951,7 @@ def import_goodreads_csv(db: Database, csv_text: str) -> dict[str, Any]:
                                 isbn10,
                                 pages,
                                 pub_year_raw,
+                                avg_rating,
                                 now_ts,
                             ),
                         )
