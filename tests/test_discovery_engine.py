@@ -4104,3 +4104,82 @@ def test_goodreads_rating_enrichment_matching_unique_backoff_and_api(tmp_path, m
     assert tr_res["ratings"][str(c_trans["id"])]["goodreads_rating"] is None
     assert tr_res["ratings"][str(c_trans["id"])]["goodreads_rating_checked"] is False
     assert get_book_candidate(db, c_trans["id"])["goodreads_rating_checked_at"] == ""
+
+
+def test_goodreads_rating_autocomplete_json_matching_and_no_false_backoff(tmp_path, monkeypatch):
+    from ordpresse.services.discovery.enrichment import (
+        enrich_candidates_goodreads_ratings,
+        reset_goodreads_rating_backoff,
+    )
+    from ordpresse.services.discovery.store import get_book_candidate
+
+    reset_goodreads_rating_backoff()
+    db = _make_isolated_db(tmp_path, monkeypatch)
+
+    c_isbn = upsert_book_candidate(db, {"title": "Project Hail Mary", "author": "Andy Weir", "isbn13": "9780593135204", "source": "tbr"})
+    c_diac = upsert_book_candidate(db, {"title": "The Bridge on the Drina", "author": "Ivo Andric", "source": "cf"})
+    c_series = upsert_book_candidate(db, {"title": "The Armor of Light (Kingsbridge, #4)", "author": "Ken Follett", "goodreads_id": "81067992", "source": "cf"})
+    c_suffix = upsert_book_candidate(db, {"title": "The Thousand Autumns of Jacob de Zoet", "author": "David Mitchell", "source": "cf"})
+    c_colon = upsert_book_candidate(db, {"title": "The master of Hestviken: The axe, The snake pit, In the wilderness, The son avenger", "author": "Sigrid Undset", "source": "cf"})
+    c_miss_ac = upsert_book_candidate(db, {"title": "Unmatched Ghost Book", "author": "Ghost Author", "source": "cf"})
+    c_all_202 = upsert_book_candidate(db, {"title": "All Blocked Book", "author": "Blocked Auth", "goodreads_id": "444555", "source": "cf"})
+
+    def mock_ac(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/book/auto_complete" in url:
+            q = (request.url.params.get("q") or "").strip()
+            if q == "9780593135204":
+                return httpx.Response(200, json=[{
+                    "bookId": "54493401", "bookTitleBare": "Project Hail Mary", "title": "Project Hail Mary",
+                    "avgRating": "4.51", "ratingsCount": 1993525, "numPages": 496, "author": {"name": "Andy Weir"},
+                }])
+            if q == "The Bridge on the Drina":
+                return httpx.Response(200, json=[
+                    {"bookId": "9793629", "bookTitleBare": "The Bridge on the Drina by Ivo Andrić Summary Study Guide", "title": "The Bridge on the Drina by Ivo Andrić Summary Study Guide", "avgRating": "4.61", "ratingsCount": 88, "author": {"name": "BookRags"}},
+                    {"bookId": "3140", "bookTitleBare": "The Bridge on the Drina", "title": "The Bridge on the Drina", "avgRating": "4.33", "ratingsCount": 27311, "author": {"name": "Ivo Andrić"}},
+                ])
+            if q == "The Armor of Light":
+                return httpx.Response(200, json=[
+                    {"bookId": "248163188", "bookTitleBare": "Kingsbridge Series by Ken Follett 5 Books Collection Set", "title": "Kingsbridge Series by Ken Follett 5 Books Collection Set", "avgRating": "4.80", "ratingsCount": 500, "author": {"name": "Ken Follett"}},
+                    {"bookId": "81067992", "bookTitleBare": "The Armor of Light", "title": "The Armor of Light (Kingsbridge, #4)", "avgRating": "4.22", "ratingsCount": 67073, "author": {"name": "Ken Follett"}},
+                ])
+            if q == "The Thousand Autumns of Jacob de Zoet":
+                return httpx.Response(200, json=[
+                    {"bookId": "24823425", "bookTitleBare": "Summary & Study Guide The Thousand Autumns of Jacob de Zoet by David Mitchell", "title": "Summary & Study Guide The Thousand Autumns of Jacob de Zoet by David Mitchell", "avgRating": "3.58", "ratingsCount": 12, "author": {"name": "BookRags"}},
+                    {"bookId": "160000968", "bookTitleBare": "The Thousand Autumns of Jacob de Zoet by David Mitchell (17-Mar-2011) Paperback", "title": "The Thousand Autumns of Jacob de Zoet by David Mitchell (17-Mar-2011) Paperback", "avgRating": "4.03", "ratingsCount": 69373, "author": {"name": "David  Mitchell"}},
+                ])
+            if q == "The master of Hestviken":
+                return httpx.Response(200, json=[{
+                    "bookId": "50501", "bookTitleBare": "The Master of Hestviken", "title": "The Master of Hestviken",
+                    "avgRating": "4.15", "ratingsCount": 1400, "author": {"name": "Sigrid Undset"},
+                }])
+            if q.startswith("Unmatched Ghost Book"):
+                return httpx.Response(200, json=[])
+            if q.startswith("All Blocked Book"):
+                return httpx.Response(202, text="")
+            return httpx.Response(200, json=[])
+        # HTML routes return AWS WAF HTTP 202 (just like production!)
+        return httpx.Response(202, text="")
+
+    transport = httpx.MockTransport(mock_ac)
+    res = asyncio.run(enrich_candidates_goodreads_ratings(
+        db,
+        [c_isbn["id"], c_diac["id"], c_series["id"], c_suffix["id"], c_colon["id"], c_miss_ac["id"]],
+        transport=transport,
+    ))
+    assert res["rate_limited"] is False
+    assert res["fetched"] == 5
+    assert res["ratings"][str(c_isbn["id"])]["goodreads_rating"] == 4.51
+    assert res["ratings"][str(c_diac["id"])]["goodreads_rating"] == 4.33
+    assert res["ratings"][str(c_diac["id"])]["goodreads_id"] == "3140"
+    assert res["ratings"][str(c_series["id"])]["goodreads_rating"] == 4.22
+    assert res["ratings"][str(c_series["id"])]["goodreads_id"] == "81067992"
+    assert res["ratings"][str(c_suffix["id"])]["goodreads_rating"] == 4.03
+    assert res["ratings"][str(c_colon["id"])]["goodreads_rating"] == 4.15
+    assert res["ratings"][str(c_miss_ac["id"])]["goodreads_rating"] is None
+    assert res["ratings"][str(c_miss_ac["id"])]["goodreads_rating_checked"] is True
+
+    # When auto_complete AND HTML both return HTTP 202, rate_limited IS True and not negatively cached
+    res_blk = asyncio.run(enrich_candidates_goodreads_ratings(db, [c_all_202["id"]], transport=transport))
+    assert res_blk["rate_limited"] is True
+    assert get_book_candidate(db, c_all_202["id"])["goodreads_rating_checked_at"] == ""

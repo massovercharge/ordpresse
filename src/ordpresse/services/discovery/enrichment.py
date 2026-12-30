@@ -10,6 +10,7 @@ import math
 import re
 import time
 from typing import Any, Optional
+import unicodedata
 from urllib.parse import quote, quote_plus
 
 import httpx
@@ -46,6 +47,7 @@ from ordpresse.services.goodreads_sync import (
     normalize_isbn,
     parse_book_page_discovery_context,
     parse_book_page_html,
+    parse_goodreads_avg_rating,
     parse_search_results_html,
 )
 
@@ -906,7 +908,18 @@ _DERIVATIVE_KEYWORDS = (
     "sparknotes",
     "box set",
     "boxed set",
+    "box-set",
+    "books set",
+    "book set",
+    "collection set",
+    "books collection",
     "omnibus",
+    "estuche",
+)
+
+_GR_EDITION_TAIL_RE = re.compile(
+    r"\s+\b(?:paperback|hardcover|kindle\s+edition|ebook|mass\s+market(?:\s+paperback)?)\b\s*$",
+    re.IGNORECASE,
 )
 
 
@@ -916,14 +929,67 @@ def reset_goodreads_rating_backoff() -> None:
     _GR_RATING_BACKOFF_UNTIL = 0.0
 
 
-def _is_derivative_book(hit_title: str, hit_format: str, target_title: str) -> bool:
-    hay = f"{hit_title} {hit_format}".lower()
+def _norm_gr_compare(text: str) -> str:
+    """Normalize text for Goodreads matching, keeping æ/ø/å and folding other diacritics."""
+    s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(text or ""))
+    s = re.sub(r"\s*:\s*.*$", "", s)
+    out_chars: list[str] = []
+    for ch in s.lower():
+        if ch in ("æ", "ø", "å"):
+            out_chars.append(ch)
+        else:
+            decomp = unicodedata.normalize("NFKD", ch)
+            out_chars.append("".join(c for c in decomp if not unicodedata.combining(c)))
+    folded = re.sub(r"[^a-z0-9æøå]+", " ", "".join(out_chars))
+    return " ".join(folded.split())
+
+
+def _gr_title_similarity(target: str, candidate: str, author: str = "") -> float:
+    cand_clean = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", str(candidate or "")).strip()
+    if author:
+        author_pat = re.escape(re.sub(r"\s+", " ", author).strip())
+        if author_pat:
+            cand_clean = re.sub(rf"\s+by\s+{author_pat}\b.*$", "", cand_clean, flags=re.IGNORECASE).strip()
+    # Also strip generic trailing " by First [Middle] Last" before edition suffixes
+    cand_clean = re.sub(r"\s+by\s+[A-ZÀ-Ž][^:()]+$", "", cand_clean).strip()
+    cand_clean = _GR_EDITION_TAIL_RE.sub("", cand_clean).strip()
+    na = _norm_gr_compare(target)
+    nb = _norm_gr_compare(cand_clean)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    if na in nb or nb in na:
+        return max(0.84, min(len(na), len(nb)) / max(1, max(len(na), len(nb))))
+    return SequenceMatcher(None, na, nb).ratio()
+
+
+def _gr_author_match_score(target: str, candidate: str) -> float:
+    ta_list = [t for t in _norm_gr_compare(target).split() if len(t) > 1]
+    ca_list = [t for t in _norm_gr_compare(candidate).split() if len(t) > 1]
+    if not ta_list or not ca_list:
+        return 0.0
+    ta = set(ta_list)
+    ca = set(ca_list)
+    if ta == ca:
+        return 1.0
+    inter = len(ta & ca)
+    if inter == 0:
+        return 0.0
+    if ta_list[-1] in ca:
+        return max(0.75, inter / max(len(ta), len(ca)))
+    return inter / max(len(ta), len(ca))
+
+
+def _is_derivative_book(hit_title: str, hit_format: str, target_title: str, raw_title: str = "") -> bool:
+    hay = f"{hit_title} {raw_title} {hit_format}".lower()
     target_low = (target_title or "").lower()
     return any(kw in hay and kw not in target_low for kw in _DERIVATIVE_KEYWORDS)
 
 
 def _clean_gr_search_title(title: str) -> str:
     t = re.sub(r"\[[^\]]*\]", " ", str(title or "").strip())
+    t = re.sub(r"\([^)]*#\d+[^)]*\)", " ", t)
     t = re.sub(
         r"\((?:[^)]*(?:edition|ed\.|udgave|epub|pdf|mobi|azw3|unabridged|abridged|illustrated)[^)]*)\)",
         " ",
@@ -931,6 +997,56 @@ def _clean_gr_search_title(title: str) -> str:
         flags=re.IGNORECASE,
     )
     return re.sub(r"\s+", " ", t).strip()
+
+
+def _short_gr_search_title(title: str) -> str:
+    clean = _clean_gr_search_title(title)
+    if ":" not in clean:
+        return ""
+    main = clean.split(":", 1)[0].strip()
+    if len(main) <= 2 or main.lower() == clean.lower():
+        return ""
+    return main
+
+
+def _parse_goodreads_autocomplete_json(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, list):
+        return []
+    hits: list[dict[str, Any]] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        book_id = str(item.get("bookId") or "").strip()
+        if not book_id.isdigit():
+            continue
+        raw_title = str(item.get("title") or "").strip()
+        bare_title = str(item.get("bookTitleBare") or "").strip()
+        author_obj = item.get("author")
+        author_name = (
+            str(author_obj.get("name") or "").strip()
+            if isinstance(author_obj, dict)
+            else str(author_obj or "").strip()
+        )
+        avg_rating = parse_goodreads_avg_rating(item.get("avgRating"))
+        try:
+            ratings_count = max(0, int(item.get("ratingsCount") or 0))
+        except (TypeError, ValueError):
+            ratings_count = 0
+        try:
+            num_pages = max(0, int(item.get("numPages") or 0))
+        except (TypeError, ValueError):
+            num_pages = 0
+        hits.append({
+            "goodreads_book_id": book_id,
+            "title": bare_title or raw_title,
+            "raw_title": raw_title,
+            "author": author_name,
+            "avg_rating": avg_rating,
+            "ratings_count": ratings_count,
+            "num_pages": num_pages,
+            "edition_format": "",
+        })
+    return hits
 
 
 def _clean_gr_search_author(author: str) -> str:
@@ -958,19 +1074,22 @@ async def fetch_goodreads_rating_for_book(
     title: str = "",
     author: str = "",
 ) -> dict[str, Any]:
-    """Fetch public Goodreads average star rating & count with strict matching (no cookies)."""
+    """Fetch public Goodreads average star rating & count via JSON auto_complete with HTML fallback (no cookies)."""
     headers = {
         "User-Agent": BROWSER_USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        "Accept": "application/json,text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9,da;q=0.8",
     }
     gid = str(goodreads_id or "").strip()
     gid_num = gid if gid.isdigit() else ""
     valid_isbn13, _ = normalize_isbn(str(isbn13 or ""))
     clean_title = _clean_gr_search_title(title)
+    short_title = _short_gr_search_title(title)
     clean_author = _clean_gr_search_author(author)
     had_authoritative_200 = False
     had_transient_error = False
+    ac_succeeded_200 = False
+    ac_rate_limited = False
 
     def _result(
         *,
@@ -989,70 +1108,53 @@ async def fetch_goodreads_rating_for_book(
             "rate_limited": bool(rate_limited),
         }
 
-    # Step 1: Direct book page when numeric goodreads_id is known
-    if gid_num:
-        try:
-            resp = await client.get(
-                f"https://www.goodreads.com/book/show/{gid_num}",
-                headers=headers,
-                follow_redirects=True,
-                timeout=6.0,
-            )
-            if _is_gr_rate_limited(resp):
-                return _result(rate_limited=True)
-            if resp.status_code == 200 and resp.text:
-                info = parse_book_page_html(resp.text, fallback_book_id=gid_num)
-                avg = sanitize_goodreads_rating(info.get("avg_rating"))
-                cnt = max(0, int(info.get("ratings_count") or 0))
-                out_gid = str(info.get("goodreads_book_id") or gid_num).strip()
-                if avg is not None:
-                    return _result(out_gid=out_gid, avg_rating=avg, ratings_count=cnt, checked=True)
-                if info.get("title"):
-                    had_authoritative_200 = True
-            elif resp.status_code >= 500:
-                had_transient_error = True
-        except Exception:
-            had_transient_error = True
-
-    async def _match_search_hits(hits: list[dict[str, Any]], *, is_isbn_search: bool) -> dict[str, Any] | None:
+    async def _match_search_hits(
+        hits: list[dict[str, Any]],
+        *,
+        is_isbn_search: bool,
+        allow_page_fetch: bool = True,
+    ) -> dict[str, Any] | None:
         scored: list[tuple[float, dict[str, Any]]] = []
         for hit in hits:
             if not isinstance(hit, dict):
                 continue
             h_gid = str(hit.get("goodreads_book_id") or "").strip()
             h_title = str(hit.get("title") or "").strip()
+            h_raw_title = str(hit.get("raw_title") or "").strip()
             h_author = str(hit.get("author") or "").strip()
             h_fmt = str(hit.get("edition_format") or "").strip()
             if not h_gid or not h_gid.isdigit() or not h_title:
                 continue
-            if _is_derivative_book(h_title, h_fmt, clean_title):
+            if _is_derivative_book(h_title, h_fmt, clean_title, raw_title=h_raw_title):
                 continue
             if not is_isbn_search:
-                t_sim = _title_similarity(clean_title, h_title)
+                t_sim = _gr_title_similarity(clean_title, h_title, author=clean_author)
                 if t_sim < 0.72:
                     continue
                 if clean_author:
-                    a_sim = _author_match_score(clean_author, h_author)
+                    a_sim = _gr_author_match_score(clean_author, h_author)
                     if a_sim < 0.55:
                         continue
                 else:
                     a_sim = 0.7
             else:
                 if clean_title:
-                    t_sim = _title_similarity(clean_title, h_title)
+                    t_sim = _gr_title_similarity(clean_title, h_title, author=clean_author)
                     if t_sim < 0.55:
                         continue
                 else:
                     t_sim = 1.0
                 if clean_author and h_author:
-                    a_sim = _author_match_score(clean_author, h_author)
+                    a_sim = _gr_author_match_score(clean_author, h_author)
                 else:
                     a_sim = 0.8
             cnt = max(0, int(hit.get("ratings_count") or 0))
-            is_audio = any(kw in f"{h_title} {h_fmt}".lower() for kw in ("audiobook", "audible", "audio cd"))
+            is_audio = any(kw in f"{h_title} {h_raw_title} {h_fmt}".lower() for kw in ("audiobook", "audible", "audio cd"))
+            gid_boost = 0.15 if (gid_num and h_gid == gid_num) else 0.0
             score = (
                 t_sim * 0.65
                 + a_sim * 0.35
+                + gid_boost
                 + (0.05 if not is_audio else 0.0)
                 + min(0.05, math.log10(cnt + 1) * 0.008)
             )
@@ -1067,6 +1169,9 @@ async def fetch_goodreads_rating_for_book(
         best_cnt = max(0, int(best.get("ratings_count") or 0))
         if best_avg is not None:
             return _result(out_gid=best_gid, avg_rating=best_avg, ratings_count=best_cnt, checked=True)
+
+        if not allow_page_fetch:
+            return None
 
         # Fetch book page once to extract JSON-LD/DOM rating
         try:
@@ -1093,7 +1198,81 @@ async def fetch_goodreads_rating_for_book(
             pass
         return None
 
-    # Step 2: ISBN-13 search when no rating found yet
+    # Primary Path: Public JSON /book/auto_complete (bypasses AWS WAF 202 on HTML routes)
+    ac_queries: list[tuple[str, bool]] = []
+    seen_q: set[str] = set()
+    for q_text, is_isbn in (
+        (valid_isbn13, True),
+        (clean_title, False),
+        (f"{clean_title} {clean_author}".strip() if (clean_title and clean_author) else "", False),
+        (short_title, False),
+    ):
+        q_clean = str(q_text or "").strip()
+        q_key = f"{int(is_isbn)}:{q_clean.lower()}"
+        if q_clean and q_key not in seen_q:
+            seen_q.add(q_key)
+            ac_queries.append((q_clean, is_isbn))
+
+    for q_text, is_isbn in ac_queries:
+        try:
+            resp = await client.get(
+                "https://www.goodreads.com/book/auto_complete",
+                params={"format": "json", "q": q_text},
+                headers=headers,
+                follow_redirects=True,
+                timeout=6.0,
+            )
+            if _is_gr_rate_limited(resp):
+                ac_rate_limited = True
+                break
+            if resp.status_code == 200:
+                ac_succeeded_200 = True
+                had_authoritative_200 = True
+                try:
+                    payload = resp.json()
+                except Exception:
+                    continue
+                hits = _parse_goodreads_autocomplete_json(payload)
+                matched = await _match_search_hits(hits, is_isbn_search=is_isbn, allow_page_fetch=False)
+                if matched is not None and matched.get("avg_rating") is not None:
+                    return matched
+            elif resp.status_code >= 500:
+                had_transient_error = True
+        except Exception:
+            had_transient_error = True
+
+    if ac_rate_limited:
+        return _result(rate_limited=True)
+
+    # Fallback Path: HTML /book/show/{gid} and /search?q=...
+    # Step 1: Direct book page when numeric goodreads_id is known
+    if gid_num:
+        try:
+            resp = await client.get(
+                f"https://www.goodreads.com/book/show/{gid_num}",
+                headers=headers,
+                follow_redirects=True,
+                timeout=6.0,
+            )
+            if _is_gr_rate_limited(resp):
+                if ac_succeeded_200:
+                    return _result(checked=(had_authoritative_200 and not had_transient_error), rate_limited=False)
+                return _result(rate_limited=True)
+            if resp.status_code == 200 and resp.text:
+                info = parse_book_page_html(resp.text, fallback_book_id=gid_num)
+                avg = sanitize_goodreads_rating(info.get("avg_rating"))
+                cnt = max(0, int(info.get("ratings_count") or 0))
+                out_gid = str(info.get("goodreads_book_id") or gid_num).strip()
+                if avg is not None:
+                    return _result(out_gid=out_gid, avg_rating=avg, ratings_count=cnt, checked=True)
+                if info.get("title"):
+                    had_authoritative_200 = True
+            elif resp.status_code >= 500:
+                had_transient_error = True
+        except Exception:
+            had_transient_error = True
+
+    # Step 2: ISBN-13 HTML search when no rating found yet
     if valid_isbn13:
         try:
             resp = await client.get(
@@ -1103,6 +1282,8 @@ async def fetch_goodreads_rating_for_book(
                 timeout=6.0,
             )
             if _is_gr_rate_limited(resp):
+                if ac_succeeded_200:
+                    return _result(checked=(had_authoritative_200 and not had_transient_error), rate_limited=False)
                 return _result(rate_limited=True)
             if resp.status_code == 200 and resp.text:
                 had_authoritative_200 = True
@@ -1115,11 +1296,11 @@ async def fetch_goodreads_rating_for_book(
                     if parsed_isbn and parsed_isbn == valid_isbn13:
                         isbn_match_ok = True
                     elif parsed_isbn and parsed_isbn != valid_isbn13:
-                        t_ok = bool(clean_title) and (_title_similarity(clean_title, parsed_title) >= 0.72)
-                        a_ok = (not clean_author) or (_author_match_score(clean_author, parsed_author) >= 0.55)
+                        t_ok = bool(clean_title) and (_gr_title_similarity(clean_title, parsed_title, author=clean_author) >= 0.72)
+                        a_ok = (not clean_author) or (_gr_author_match_score(clean_author, parsed_author) >= 0.55)
                         isbn_match_ok = t_ok and a_ok
                     else:
-                        isbn_match_ok = (not clean_title) or (_title_similarity(clean_title, parsed_title) >= 0.55)
+                        isbn_match_ok = (not clean_title) or (_gr_title_similarity(clean_title, parsed_title, author=clean_author) >= 0.55)
                     if isbn_match_ok:
                         avg = sanitize_goodreads_rating(info.get("avg_rating"))
                         if avg is not None:
@@ -1133,13 +1314,15 @@ async def fetch_goodreads_rating_for_book(
                     hits = parse_search_results_html(resp.text)
                     matched = await _match_search_hits(hits, is_isbn_search=True)
                     if matched is not None:
+                        if matched.get("rate_limited") and ac_succeeded_200:
+                            return _result(checked=(had_authoritative_200 and not had_transient_error), rate_limited=False)
                         return matched
             elif resp.status_code >= 500:
                 had_transient_error = True
         except Exception:
             had_transient_error = True
 
-    # Step 3: Title + Author search when no rating found yet
+    # Step 3: Title + Author HTML search when no rating found yet
     if clean_title:
         query = f"{clean_title} {clean_author}".strip()
         try:
@@ -1150,6 +1333,8 @@ async def fetch_goodreads_rating_for_book(
                 timeout=6.0,
             )
             if _is_gr_rate_limited(resp):
+                if ac_succeeded_200:
+                    return _result(checked=(had_authoritative_200 and not had_transient_error), rate_limited=False)
                 return _result(rate_limited=True)
             if resp.status_code == 200 and resp.text:
                 had_authoritative_200 = True
@@ -1158,8 +1343,8 @@ async def fetch_goodreads_rating_for_book(
                     info = parse_book_page_html(resp.text, fallback_book_id=m_url.group(1) if m_url else "")
                     parsed_title = str(info.get("title") or "")
                     parsed_author = str(info.get("author") or "")
-                    t_ok = _title_similarity(clean_title, parsed_title) >= 0.72
-                    a_ok = (not clean_author) or (_author_match_score(clean_author, parsed_author) >= 0.55)
+                    t_ok = _gr_title_similarity(clean_title, parsed_title, author=clean_author) >= 0.72
+                    a_ok = (not clean_author) or (_gr_author_match_score(clean_author, parsed_author) >= 0.55)
                     if t_ok and a_ok:
                         avg = sanitize_goodreads_rating(info.get("avg_rating"))
                         return _result(
@@ -1172,6 +1357,8 @@ async def fetch_goodreads_rating_for_book(
                     hits = parse_search_results_html(resp.text)
                     matched = await _match_search_hits(hits, is_isbn_search=False)
                     if matched is not None:
+                        if matched.get("rate_limited") and ac_succeeded_200:
+                            return _result(checked=(had_authoritative_200 and not had_transient_error), rate_limited=False)
                         return matched
             elif resp.status_code >= 500:
                 had_transient_error = True
